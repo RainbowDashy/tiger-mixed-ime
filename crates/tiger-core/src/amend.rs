@@ -1459,6 +1459,7 @@ mod tests {
                 amend_span_index: None,
                 is_regime_fallback: false,
                 genuine_score: None,
+                is_synthetic_draft: false,
             },
             CandidateView {
                 text: "比如说俄用二码打奇蛋物语".into(),
@@ -1471,6 +1472,7 @@ mod tests {
                 amend_span_index: None,
                 is_regime_fallback: false,
                 genuine_score: None,
+                is_synthetic_draft: false,
             },
         ];
         let plan_a = compute_plan_a_suspects(&cands, 24, &[], InputScheme::Tiger, "", &dict, &lm, &overlay);
@@ -1497,6 +1499,7 @@ mod tests {
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }];
         let healthy_plan = compute_plan_a_suspects(&healthy_cands, 10, &[], InputScheme::Tiger, "", &dict, &lm, &overlay);
         assert_eq!(healthy_plan.top_suspect, None);
@@ -1523,6 +1526,7 @@ mod tests {
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         };
         let resegs = build_resegment_candidates(
             &top1, 0, &[], &DecodeConfig::default(), InputScheme::Tiger, &dict, &lm, &store, "", &overlay,
@@ -1564,6 +1568,7 @@ mod tests {
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         };
         assert!(is_resegmentable_cjk_span(&top1.spans[1]));
         for focus_idx in [0usize, 1usize] {

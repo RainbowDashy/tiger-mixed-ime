@@ -211,6 +211,11 @@ pub struct CandidateView {
     /// so selection learning computes the true score gap without a separate side-channel table.
     #[serde(skip)]
     pub genuine_score: Option<f64>,
+    /// Marks presentation-only synthesized embedded draft runner-ups that were not present in the
+    /// beam, so promotion learning preserves the staged `pending_jump` (floored at 2.2 nats)
+    /// instead of subtracting a synthetic display score from `#1`.
+    #[serde(skip)]
+    pub is_synthetic_draft: bool,
 }
 
 /// Current inline FSM input mode of the session.

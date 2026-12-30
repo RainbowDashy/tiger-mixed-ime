@@ -44,6 +44,7 @@ mod tests {
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }
     }
 

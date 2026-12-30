@@ -2183,6 +2183,7 @@ fn decode_lattice_impl(
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 });
             }
         }
@@ -2210,7 +2211,7 @@ fn decode_lattice_impl(
         candidates.push(CandidateView {
             text, score: h.score, confidence, comment, spans, consumed_keys: total_keys,
             diff_ranges: Vec::new(), amend_span_index: None, is_regime_fallback: h.is_regime_fallback,
-            genuine_score: h.genuine_score,
+            genuine_score: h.genuine_score, is_synthetic_draft: false,
         });
     }
     candidates.extend(partial_candidates);
@@ -2222,10 +2223,25 @@ fn decode_lattice_impl(
             );
         }
     }
-    if store.has_candidate_overrides() {
-        apply_candidate_overrides(
+    let has_overrides = store.has_candidate_overrides();
+    let prev_top0_before_overrides = has_overrides.then(|| candidates.first().map(|c| c.text.clone())).flatten();
+    if has_overrides {
+        apply_candidate_hides(
+            full_dual_code, total_keys, active_scheme, config, store, &mut candidates,
+        );
+    }
+    inject_embedded_draft_runner_up(
+        &env,
+        used_two_code_pass,
+        full_dual_code,
+        total_keys,
+        &mut candidates,
+    );
+    if has_overrides {
+        apply_candidate_pins_and_finalize(
             full_dual_code, total_keys, active_scheme, config, dict, lm, store,
             extras.amend_constraints.is_empty(), scan.trailing_empty_verbatim, scan.trailing_empty_pinyin,
+            prev_top0_before_overrides.as_deref(),
             &mut candidates, &mut preedit_segments,
         );
     }
@@ -2355,6 +2371,7 @@ fn apply_fast_phrases(
         amend_span_index: None,
         is_regime_fallback: false,
         genuine_score: None,
+        is_synthetic_draft: false,
     };
 
     let pin1_entries: Vec<&str> = entries.iter().filter(|e| e.pin_slot == 1).map(|e| e.text.as_str()).collect();
@@ -2624,11 +2641,30 @@ fn synthesize_pinned_candidate(
         amend_span_index: None,
         is_regime_fallback: false,
         genuine_score: None,
+        is_synthetic_draft: false,
+    }
+}
+
+fn apply_candidate_hides(
+    full_dual_code: Option<&str>,
+    total_keys: usize,
+    scheme: InputScheme,
+    config: &DecodeConfig,
+    store: &UserStore,
+    candidates: &mut Vec<CandidateView>,
+) {
+    let len_before_hide = candidates.len();
+    candidates.retain(|c| {
+        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
+    });
+    if candidates.len() < len_before_hide {
+        let full_len = candidates.iter().take_while(|c| c.consumed_keys == total_keys).count();
+        recompute_softmax_confidences(&mut candidates[..full_len]);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_candidate_overrides(
+fn apply_candidate_pins_and_finalize(
     full_dual_code: Option<&str>,
     total_keys: usize,
     scheme: InputScheme,
@@ -2639,17 +2675,10 @@ fn apply_candidate_overrides(
     allow_pins: bool,
     trailing_empty_verbatim: bool,
     trailing_empty_pinyin: bool,
+    prev_top0_text: Option<&str>,
     candidates: &mut Vec<CandidateView>,
     preedit_segments: &mut Vec<PreeditSegment>,
 ) {
-    let prev_top0_text = candidates.first().map(|c| c.text.clone());
-    let len_before_hide = candidates.len();
-    candidates.retain(|c| {
-        !is_candidate_view_hidden_for_store(store, scheme, full_dual_code, total_keys, config.pangu_spacing, c)
-    });
-    let hid_any = candidates.len() < len_before_hide;
-    let mut recomputed_conf = false;
-
     if let Some(keys) = full_dual_code.filter(|_| allow_pins) {
         let pins = store.active_pins_for_code(scheme, keys);
         if !pins.is_empty() {
@@ -2686,6 +2715,7 @@ fn apply_candidate_overrides(
                 }
                 let mut cand = match matched {
                     Some(mut c) => {
+                        c.is_synthetic_draft = false;
                         if c.comment.is_none() { c.comment = Some("📌".into()); }
                         c
                     }
@@ -2741,16 +2771,10 @@ fn apply_candidate_overrides(
             recompute_softmax_confidences(&mut merged_full);
             merged_full.extend(partial_cands);
             *candidates = merged_full;
-            recomputed_conf = true;
         }
     }
 
-    if hid_any && !recomputed_conf {
-        let full_len = candidates.iter().take_while(|c| c.consumed_keys == total_keys).count();
-        recompute_softmax_confidences(&mut candidates[..full_len]);
-    }
-
-    if candidates.first().map(|c| c.text.as_str()) != prev_top0_text.as_deref() {
+    if candidates.first().map(|c| c.text.as_str()) != prev_top0_text {
         if let Some(top0) = candidates.first().filter(|c| !c.spans.is_empty()) {
             *preedit_segments = rebuild_preedit_segments_from_top1(
                 &top0.spans, trailing_empty_verbatim, trailing_empty_pinyin,
@@ -2874,6 +2898,7 @@ fn decode_standalone_pinyin(
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }]
     } else {
         let sum_exp = (0..py_cands.len()).map(|i| (-0.42 * (i as f64)).exp()).sum::<f64>().max(1e-12);
@@ -2907,6 +2932,7 @@ fn decode_standalone_pinyin(
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 }
             })
             .collect()
@@ -2948,6 +2974,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
             amend_span_index: None,
             is_regime_fallback: false,
             genuine_score: None,
+            is_synthetic_draft: false,
         }]
     } else {
         let sum_exp = (0..syms.len()).map(|i| (-(i as f64) * 0.6).exp()).sum::<f64>().max(1e-12);
@@ -2978,6 +3005,7 @@ fn decode_symbol_trigger(trigger: &str, config: &DecodeConfig, companion: &Compa
                     amend_span_index: None,
                     is_regime_fallback: false,
                     genuine_score: None,
+                    is_synthetic_draft: false,
                 }
             })
             .collect()
@@ -3175,10 +3203,11 @@ fn populate_dual_edges(
     let key_bytes = keys.as_bytes();
     let keys_all_lower = key_bytes.iter().all(u8::is_ascii_lowercase);
     let no_pack_en = env.pack_overlay.en_exact.is_empty();
+    let has_personal_entities = env.config.enable_user_learning && env.store.has_any_personal_entities();
     let max_other_len = 4usize
         .max(if env.has_custom_phrases { 8 } else { 0 })
         .max(env.pack_overlay.max_phrase_code_len)
-        .max(if env.config.enable_user_learning { 24 } else { 0 });
+        .max(if has_personal_entities { 24 } else { 0 });
 
     for start in 0..n {
         let max_end = (start + 24).min(n);
@@ -3192,6 +3221,69 @@ fn populate_dual_edges(
             && (!no_pack_en
                 || !tail_all_lower
                 || env.lexicon.has_prefix(&keys[start..start + 2]));
+        let mut projected_entities: Vec<(String, String, usize, f64, u32)> = Vec::new();
+        if !env.two_code_pass
+            && has_personal_entities
+            && start + 4 <= max_end
+            && key_bytes[start].is_ascii_lowercase()
+            && key_bytes[start + 1].is_ascii_lowercase()
+        {
+            // Query confirmed personal entities once per `start` using strictly `&keys[start..start+2]`
+            // (never peeking past `start+2` so `PrefixReuse` stays 100% bit-exact).
+            let first2 = &keys[start..start + 2];
+            let prefix_key = scheme_code_key(env.scheme, first2);
+            projected_entities = env
+                .store
+                .lookup_personal_entities_by_first2_prefix_with_half_life_ticks(
+                    &prefix_key,
+                    env.config.habit_half_life_ticks,
+                )
+                .into_iter()
+                .filter_map(|(rc, surf, w, conf)| {
+                    let plen = surf.chars().count();
+                    (2..=6).contains(&plen).then_some((rc, surf, plen, w, conf))
+                })
+                .collect();
+            if env.scheme == InputScheme::Tiger {
+                let mut first_chars: Vec<char> = Vec::new();
+                for (_, entry) in env.dict.active_entries(first2, false) {
+                    if !first_chars.contains(&entry.ch) {
+                        first_chars.push(entry.ch);
+                    }
+                }
+                if !first_chars.is_empty() {
+                    let mut extended = false;
+                    for (rc, surf, w, conf) in env
+                        .store
+                        .lookup_personal_entities_by_first_chars_with_half_life_ticks(
+                            InputScheme::Tiger,
+                            &first_chars,
+                            env.config.habit_half_life_ticks,
+                        )
+                    {
+                        let plen = surf.chars().count();
+                        if !(2..=6).contains(&plen) {
+                            continue;
+                        }
+                        if !projected_entities
+                            .iter()
+                            .any(|(erc, esurf, _, _, _)| erc == &rc && esurf == &surf)
+                        {
+                            projected_entities.push((rc, surf, plen, w, conf));
+                            extended = true;
+                        }
+                    }
+                    if extended {
+                        projected_entities.sort_by(|a, b| {
+                            b.3.total_cmp(&a.3)
+                                .then_with(|| b.4.cmp(&a.4))
+                                .then_with(|| a.0.cmp(&b.0))
+                                .then_with(|| a.1.cmp(&b.1))
+                        });
+                    }
+                }
+            }
+        }
 
         for end in end_lo..=max_end {
             let slen = end - start;
@@ -3564,26 +3656,50 @@ fn populate_dual_edges(
                 }
             }
 
-            if env.config.enable_user_learning && (2..=24).contains(&slen) {
+            if has_personal_entities && (4..=24).contains(&slen) {
                 // B9: inject ONLY confirmed `personal_entities` into DP (`edges_by_start`).
                 // Unconfirmed 1-hit drafts NEVER enter DP or Stage-2 inputs; they are surfaced
-                // presentation-only strictly below `#1` after Stage-2 via `collect_standalone_draft_hyps`.
+                // presentation-only strictly below `#1` after Stage-2 via `collect_standalone_draft_hyps`
+                // and `inject_embedded_draft_runner_up`.
                 let ent_key = scheme_code_key(env.scheme, slice);
-                for (surface, weight, confirmations) in env.store.lookup_personal_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks) {
-                    if is_edge_hidden_pre_dp(env, slice, &surface, g_start, g_end, total_keys) {
-                        continue;
+                let exact_hits = env
+                    .store
+                    .lookup_personal_entities_with_half_life_ticks(&ent_key, env.config.habit_half_life_ticks);
+                let mut emitted_surfaces: Vec<String> = Vec::new();
+                let mut emit_entity_edge = |surface: &str, weight: f64, confirmations: u32, require_dict_chars: bool| {
+                    let mut chars_buf = ['\0'; 6];
+                    let mut plen = 0usize;
+                    for ch in surface.chars() {
+                        if plen >= 6 {
+                            return;
+                        }
+                        chars_buf[plen] = ch;
+                        plen += 1;
                     }
-                    let chars: Vec<char> = surface.chars().collect();
-                    let plen = chars.len();
-                    if !(2..=6).contains(&plen) {
-                        continue;
+                    if plen < 2 || slen < 2 * plen || slen > 4 * plen {
+                        return;
+                    }
+                    if emitted_surfaces.iter().any(|s| s == surface) {
+                        return;
+                    }
+                    if is_edge_hidden_pre_dp(env, slice, surface, g_start, g_end, total_keys) {
+                        return;
+                    }
+                    let chars = &chars_buf[..plen];
+                    if require_dict_chars && !chars.iter().all(|&c| env.dict.contains_char(c)) {
+                        return;
                     }
                     // P1-4a Gate 1: confirmed (`!is_draft`) personal entities may align through
                     // `cruise_only_prefix` (preserving `Tiger jx:您` rejection).
-                    let Some(steps) = align_personal_entity_steps(slice, &chars, env.dict, total_keys, env.two_code_pass, has_fivegram, env.lm, env.config, true) else {
-                        continue;
+                    let Some(steps) = align_personal_entity_steps(
+                        slice, chars, env.dict, total_keys, env.two_code_pass, has_fivegram, env.lm, env.config, true,
+                    ) else {
+                        return;
                     };
-                    let is_known_phrase = env.lm.is_partitionable_known_phrase(&chars, Some(env.pack_overlay));
+                    if has_unlocked_nin_step(env.scheme, slice, &steps[..plen]) {
+                        return;
+                    }
+                    let is_known_phrase = env.lm.is_partitionable_known_phrase(chars, Some(env.pack_overlay));
                     let raw_boost = (env.config.user_learning_scale * weight).max(0.0);
                     let (entity_user_boost, standalone_topup) = if is_known_phrase {
                         // Static known words (`排查`, `费劲`, `公历`, `期盼`): 0.0 context-free DP boost
@@ -3605,8 +3721,10 @@ fn populate_dual_edges(
                     let intrinsic = entity_user_boost + steps[..plen].iter().map(|st| {
                         env.dict.fallback_unigram_ln_prob(st.ch) + st.tier_delta + st.rank_penalty + char_rew
                     }).sum::<f64>();
+                    let owned_surface = surface.to_string();
+                    emitted_surfaces.push(owned_surface.clone());
                     dst.push(CandidateEdge::new(
-                        g_start, g_end, slice, surface, steps[0].kind, steps[0].dict_rank as usize,
+                        g_start, g_end, slice, owned_surface, steps[0].kind, steps[0].dict_rank as usize,
                         intrinsic, None,
                         EdgePayload::ZhPhrase {
                             steps: Box::new(steps),
@@ -3619,6 +3737,17 @@ fn populate_dual_edges(
                             confirmations,
                         },
                     ));
+                };
+                for (surface, weight, confirmations) in exact_hits {
+                    emit_entity_edge(surface.as_str(), weight, confirmations, false);
+                }
+                if !env.two_code_pass && !projected_entities.is_empty() {
+                    for (ent_raw_code, surface, plen, weight, confirmations) in &projected_entities {
+                        if slen < 2 * *plen || slen > 4 * *plen || ent_raw_code == &ent_key {
+                            continue;
+                        }
+                        emit_entity_edge(surface.as_str(), *weight, *confirmations, true);
+                    }
                 }
             }
         }
@@ -4118,7 +4247,7 @@ fn align_personal_entity_steps(
     allow_confirmed_cruise: bool,
 ) -> Option<[ZhPhraseStep; 6]> {
     let plen = chars.len();
-    if !(2..=6).contains(&plen) || slice.len() < plen * 2 || slice.len() > u8::MAX as usize {
+    if !(2..=6).contains(&plen) || slice.len() < plen * 2 || slice.len() > plen * 4 || slice.len() > u8::MAX as usize {
         return None;
     }
     let mut raw_align = [(0u8, 0u8, SpanKind::Primary2, false, false, 64u16); 6];
@@ -4966,6 +5095,222 @@ fn run_beam_dp(
 
     let dp_snapshot = capture_prefix_snapshot.then_some((arena, dp_ranges));
     (unique_hyps, dp_snapshot)
+}
+
+fn inject_embedded_draft_runner_up(
+    env: &DecodeEnv<'_>,
+    used_two_code_pass: bool,
+    full_dual_code: Option<&str>,
+    total_keys: usize,
+    candidates: &mut Vec<CandidateView>,
+) {
+    if !env.config.enable_user_learning
+        || !env.store.has_any_draft_phrases()
+        || !env.extras.amend_constraints.is_empty()
+        || env.extras.fast_preedit
+        || candidates.is_empty()
+    {
+        return;
+    }
+    let top1 = &candidates[0];
+    let n_spans = top1.spans.len();
+    if n_spans < 4 || top1.consumed_keys != total_keys {
+        return;
+    }
+
+    let has_fg = env.has_fg();
+    let allow_tiger_cruise = env.scheme != InputScheme::MohuZrm;
+    let mut span_key_starts: Vec<usize> = Vec::with_capacity(n_spans + 1);
+    let mut acc_keys = 0usize;
+    for sp in &top1.spans {
+        span_key_starts.push(acc_keys);
+        acc_keys += sp.raw_code.len();
+    }
+    span_key_starts.push(acc_keys);
+
+    let mut canon_2code = String::with_capacity(12);
+    let mut orig_sub_surface = String::with_capacity(18);
+    let mut orig_sub_raw = String::with_capacity(24);
+    let mut best: Option<(u32, String, Vec<SpanDebug>)> = None;
+
+    for wlen in (3..=6).rev() {
+        if wlen >= n_spans {
+            continue;
+        }
+        for w_start in 0..=(n_spans - wlen) {
+            let w_end = w_start + wlen;
+            if crate::learning::fill_canonical_2code(
+                &top1.spans[w_start..w_end],
+                env.scheme,
+                &mut canon_2code,
+                &mut orig_sub_surface,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let ent_key = scheme_code_key(env.scheme, &canon_2code);
+            let drafts = env.store.lookup_draft_phrases(&ent_key);
+            if drafts.is_empty() {
+                continue;
+            }
+            orig_sub_raw.clear();
+            for sp in &top1.spans[w_start..w_end] {
+                for b in sp.raw_code.bytes() {
+                    orig_sub_raw.push(b.to_ascii_lowercase() as char);
+                }
+            }
+            let g_start = span_key_starts[w_start];
+            let g_end = span_key_starts[w_end];
+            for draft in drafts {
+                if draft.surface == orig_sub_surface {
+                    continue;
+                }
+                let draft_chars: Vec<char> = draft.surface.chars().collect();
+                let dlen = draft_chars.len();
+                if !(3..=6).contains(&dlen) || dlen >= n_spans {
+                    continue;
+                }
+                if !draft_chars.iter().all(|&c| env.dict.contains_char(c)) {
+                    continue;
+                }
+                if env.lm.is_partitionable_known_phrase(&draft_chars, Some(env.pack_overlay)) {
+                    continue;
+                }
+                if crate::learning::is_symmetry_only_diff(&orig_sub_surface, &draft.surface) {
+                    continue;
+                }
+                if is_edge_hidden_pre_dp(env, &orig_sub_raw, &draft.surface, g_start, g_end, total_keys)
+                    || (orig_sub_raw != canon_2code
+                        && is_edge_hidden_pre_dp(env, &canon_2code, &draft.surface, g_start, g_end, total_keys))
+                {
+                    continue;
+                }
+                let Some(steps) = align_personal_entity_steps(
+                    &orig_sub_raw,
+                    &draft_chars,
+                    env.dict,
+                    total_keys,
+                    used_two_code_pass,
+                    has_fg,
+                    env.lm,
+                    env.config,
+                    allow_tiger_cruise,
+                ) else {
+                    continue;
+                };
+                if has_unlocked_nin_step(env.scheme, &orig_sub_raw, &steps[..dlen]) {
+                    continue;
+                }
+                let mut spliced_spans = Vec::with_capacity(n_spans - wlen + dlen);
+                spliced_spans.extend_from_slice(&top1.spans[..w_start]);
+                for st in &steps[..dlen] {
+                    let sub_code = &orig_sub_raw[st.code_start as usize..st.code_end as usize];
+                    spliced_spans.push(SpanDebug {
+                        raw_code: sub_code.to_string(),
+                        surface: st.ch.to_string(),
+                        kind: st.kind,
+                        dict_rank: st.dict_rank as usize,
+                        lm_score: 0.0,
+                        tier_delta: st.tier_delta,
+                        rank_penalty: st.rank_penalty,
+                        cs_delta: 0.0,
+                        user_delta: 0.0,
+                        annotation: None,
+                        total_span_score: 0.0,
+                    });
+                }
+                spliced_spans.extend_from_slice(&top1.spans[w_end..]);
+                let spliced_text = render_spans_text(&spliced_spans, env.config.pangu_spacing);
+                if spliced_text == top1.text {
+                    continue;
+                }
+                if env.store.has_candidate_overrides()
+                    && is_spans_hidden_canon(
+                        env.store,
+                        env.scheme,
+                        full_dual_code,
+                        &spliced_text,
+                        &spliced_spans,
+                        env.config.pangu_spacing,
+                    )
+                {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(best_hits, _, _)| draft.confirmations > *best_hits) {
+                    best = Some((draft.confirmations, spliced_text, spliced_spans));
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+
+    let Some((_, spliced_text, spliced_spans)) = best else {
+        return;
+    };
+    if candidates.get(1).is_some_and(|c| c.text == spliced_text) {
+        return;
+    }
+
+    let top1_score = candidates[0].score;
+    let top1_conf = candidates[0].confidence;
+    let top1_consumed = candidates[0].consumed_keys;
+    let existing_cand = candidates
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find_map(|(idx, c)| (c.consumed_keys == top1_consumed && c.text == spliced_text).then_some(idx))
+        .map(|idx| candidates.remove(idx));
+
+    let eps = (top1_score.abs() * 1e-9).max(1e-6);
+    let next_score = candidates.get(1).map(|c| c.score);
+    let runner_up_score = match next_score {
+        None => top1_score - 0.01,
+        Some(s1) if s1 < top1_score => {
+            let mid = ((top1_score + s1) * 0.5).min(top1_score - 0.01);
+            if mid >= s1 {
+                mid
+            } else {
+                let tight = (top1_score + s1) * 0.5;
+                if tight < top1_score && tight >= s1 {
+                    tight
+                } else {
+                    top1_score - eps
+                }
+            }
+        }
+        Some(_) => top1_score - eps,
+    };
+    for tail in candidates.iter_mut().skip(1) {
+        if tail.score > runner_up_score {
+            tail.genuine_score.get_or_insert(tail.score);
+            tail.score = runner_up_score;
+        }
+    }
+
+    let inserted = match existing_cand {
+        Some(mut existing) => {
+            existing.genuine_score.get_or_insert(existing.score);
+            existing.score = runner_up_score;
+            existing
+        }
+        None => CandidateView {
+            text: spliced_text,
+            score: runner_up_score,
+            confidence: ((runner_up_score - top1_score).exp() * top1_conf).clamp(0.0, 1.0),
+            comment: None,
+            spans: spliced_spans,
+            consumed_keys: top1_consumed,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+            is_synthetic_draft: true,
+        },
+    };
+    candidates.insert(1, inserted);
 }
 
 fn collect_standalone_draft_hyps(
@@ -7901,5 +8246,212 @@ mod tests {
         for _ in 0..2 { fx3.store.record_personal_entity(&k1, "晴跟打", Some(0.5)); }
         let u2 = fx3.decode_keys("woqygfda");
         assert_eq!((u2.telemetry.stage1_top1_text.as_deref(), u2.candidates[0].text.as_str()), (Some("我请跟打"), "我晴跟打"));
+    }
+
+    #[test]
+    fn test_multicode_entity_projection_safety_and_prefix_reuse_parity() {
+        // Tiger dictionary with `茶` (lje/ljeh, 2-prefix lj), `夹` (hhb, 2-prefix hh),
+        // `心` (hx), `卷` (hh), competing `落` (ljz), `家` (hhb), `新` (hx), `倦` (hh),
+        // `班` (np explicit short, pnnw full -> stem2 pn), and `您` (jxy/jxyh, never jx).
+        let dict_yaml = concat!(
+            "...\n",
+            "茶\t10000\tljeh\n",
+            "茶\t10000\tlje\n",
+            "落\t50000\tljzh\n",
+            "落\t50000\tljz\n",
+            "草\t60000\tlje\n",
+            "夹\t10000\thhbh\n",
+            "夹\t10000\thhb\n",
+            "家\t60000\thhb\n",
+            "心\t30000\thx\n",
+            "新\t60000\thx\n",
+            "卷\t10000\thh\n",
+            "倦\t60000\thh\n",
+            "吃\t80000\tchi\n",
+            "班\t40000\tnp\tpn\n",
+            "班\t40000\tpnnw\n",
+            "盘\t80000\tnp\n",
+            "你\t90000\tjx\n",
+            "您\t50000\tjxyh\n",
+        );
+        let lm_tsv = concat!(
+            "U\t茶\t-4.2\nU\t落\t-3.5\nU\t草\t-3.5\nU\t夹\t-4.2\nU\t家\t-3.5\n",
+            "U\t心\t-4.0\nU\t新\t-3.5\nU\t卷\t-4.2\nU\t倦\t-3.5\nU\t吃\t-3.0\n",
+            "U\t班\t-4.5\nU\t盘\t-3.2\nU\t你\t-2.5\nU\t您\t-4.0\n",
+            "B\t草家\t-2.8\nB\t家新\t-2.8\nB\t新倦\t-2.8\nB\t落家\t-2.8\nB\t吃草\t-2.8\nB\t盘心\t-2.8\n",
+        );
+        let mut fx = TestFixture::parts(dict_yaml, "", lm_tsv);
+
+        // Store confirmed personal entity under canonical 2-code `ljhhhxhh -> 茶夹心卷`.
+        fx.store.record_personal_entity("ljhhhxhh", "茶夹心卷", Some(4.5));
+        // Store stem2-keyed entity `pnhx -> 班心` (entered via 4-code `pnnw` + `hx`, queried via `np` + `hx`).
+        fx.store.record_personal_entity("pnhx", "班心", Some(4.5));
+
+        // 1. NOLEARN baseline: `ljehhbhxhh` stays on static LM winner `草家新倦`.
+        fx.config.enable_user_learning = false;
+        let out_nl = fx.decode_keys("ljehhbhxhh");
+        assert_eq!(out_nl.candidates[0].text, "草家新倦");
+
+        // 2. Learning enabled: standard 3/4-code `ljehhbhxhh` projects to 2-code entity `茶夹心卷` -> `#1`!
+        fx.config.enable_user_learning = true;
+        let out_std = fx.decode_keys("ljehhbhxhh");
+        assert_eq!(out_std.candidates[0].text, "茶夹心卷");
+
+        // 3. Embedded inside a longer standard-code sentence `chiljehhbhxhh` -> `吃茶夹心卷`!
+        let out_long = fx.decode_keys("chiljehhbhxhh");
+        assert_eq!(out_long.candidates[0].text, "吃茶夹心卷");
+
+        // 4. Explicit 3-code for a DIFFERENT char (`ljz` = `落`, not `茶`): MUST NOT match `茶夹心卷`!
+        let out_diff = fx.decode_keys("ljzhhbhxhh");
+        assert!(out_diff.candidates.iter().all(|c| c.text != "茶夹心卷"));
+        assert_eq!(out_diff.candidates[0].text, "落家新倦");
+
+        // 5. Tiger multi-prefix bidirectional projection (`班: np / pnnw`):
+        //    - `pnhx -> 班心` hit by `nphx` (short 2-code)
+        //    - `nphx -> 班心` hit by `pnnwhx` (4-code)
+        let out_stem = fx.decode_keys("nphx");
+        assert_eq!(out_stem.candidates[0].text, "班心");
+        fx.store.forget_habit_for_scheme("班心", Some(InputScheme::Tiger)).unwrap();
+        fx.store.record_personal_entity("nphx", "班心", Some(4.5));
+        let out_full4 = fx.decode_keys("pnnwhx");
+        assert_eq!(out_full4.candidates[0].text, "班心");
+
+        // 6. M6 red line: 2-code negative_feedback on `ljhhhxhh` does NOT bleed into 3-code `ljehhbhxhh`.
+        let score_before_neg = fx.decode_keys("ljehhbhxhh").candidates[0].score;
+        fx.store.record_paired_correction("ljhhhxhh", "茶夹心卷", "草家新倦");
+        let score_after_neg = fx.decode_keys("ljehhbhxhh").candidates[0].score;
+        assert!((score_before_neg - score_after_neg).abs() < 1e-9);
+
+        // 7. PrefixReuse incremental key-by-key parity with cold decode.
+        let mut inc_cache = IncrementalDecodeCache::new();
+        let full_keys = "chiljehhbhxhh";
+        let mut inc_out = None;
+        for len in 1..=full_keys.len() {
+            inc_out = Some(fx.decode(&[dual(&full_keys[..len])], Some(&mut inc_cache)));
+        }
+        let inc_out = inc_out.unwrap();
+        let cold_out = fx.decode_keys(full_keys);
+        let inc_top: Vec<(&str, i64)> = inc_out.candidates.iter().take(5).map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64)).collect();
+        let cold_top: Vec<(&str, i64)> = cold_out.candidates.iter().take(5).map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64)).collect();
+        assert_eq!(inc_top, cold_top);
+    }
+
+    #[test]
+    fn test_embedded_draft_runner_up_in_long_sentences_and_guards() {
+        let dict_yaml = concat!(
+            "...\n",
+            "昨\t90000\tzf\n",
+            "天\t90000\ttj\n",
+            "看\t90000\tkj\n",
+            "了\t90000\tle\n",
+            "起\t80000\tmz\n",
+            "起\t80000\tmza\n",
+            "奇\t10000\tmz\n",
+            "奇\t10000\tmza\n",
+            "淡\t80000\ttc\n",
+            "蛋\t10000\ttc\n",
+            "无\t80000\tqn\n",
+            "物\t10000\tqn\n",
+            "语\t80000\tsw\n",
+            "雨\t10000\tsw\n",
+            "马\t20000\tma\n",
+            "码\t80000\tma\n",
+            "标\t20000\tbc\n",
+            "表\t80000\tbc\n",
+            "他\t90000\tta\n",
+            "塔\t70000\tta\n",
+            "她\t20000\tta\n",
+        );
+        let lm_tsv = concat!(
+            "U\t昨\t-3.0\nU\t天\t-3.0\nU\t看\t-3.0\nU\t了\t-2.5\n",
+            "U\t起\t-3.2\nU\t奇\t-6.5\nU\t淡\t-3.2\nU\t蛋\t-6.5\n",
+            "U\t无\t-3.2\nU\t物\t-6.5\nU\t语\t-3.2\nU\t雨\t-6.5\n",
+            "U\t马\t-6.0\nU\t码\t-3.0\nU\t标\t-6.0\nU\t表\t-3.0\n",
+            "U\t他\t-2.8\nU\t塔\t-3.2\nU\t她\t-6.0\n",
+            "B\t昨天\t-1.5\nB\t天看\t-2.0\nB\t看了\t-1.5\n",
+            "B\t了起\t-2.0\nB\t起淡\t-2.0\nB\t淡无\t-2.0\nB\t无语\t-1.5\n",
+            "B\t了码\t-2.0\nB\t码表\t-1.5\nB\t他看\t-2.0\n",
+            "W\t昨天\t2.5\nW\t看了\t2.5\nW\t无语\t2.5\nW\t码表\t2.5\n",
+        );
+        let mut fx = TestFixture::parts(dict_yaml, "", lm_tsv);
+        fx.config.enable_user_learning = true;
+
+        // Stage a 1-hit 4-char OOV draft `mztcqnsw -> 奇蛋物语`.
+        fx.store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(2.5), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+        assert!(fx.store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+        // 1. Long sentence (2-code): `#1` stays `昨天看了起淡无语`, `#2` surfaces `昨天看了奇蛋物语` strictly `< #1`.
+        let out_2c = fx.decode_keys("zftjkjlemztcqnsw");
+        assert_eq!(out_2c.candidates[0].text, "昨天看了起淡无语");
+        assert_eq!(out_2c.candidates[1].text, "昨天看了奇蛋物语");
+        assert!(out_2c.candidates[1].score < out_2c.candidates[0].score);
+        assert!(!out_2c.candidates[1].is_regime_fallback);
+        assert!(!out_2c.candidates[1].diff_ranges.is_empty());
+        for w in out_2c.candidates.windows(2) {
+            assert!(w[0].score >= w[1].score, "scores must be monotonically non-increasing: {} < {}", w[0].score, w[1].score);
+        }
+
+        // 2. Mixed 3-code inside long sentence (`mza` for `起/奇` + `tcqnsw`): also surfaces at `#2` strictly `< #1`!
+        let out_mix = fx.decode_keys("zftjkjlemzatcqnsw");
+        assert_eq!(out_mix.candidates[0].text, "昨天看了起淡无语");
+        assert_eq!(out_mix.candidates[1].text, "昨天看了奇蛋物语");
+        assert!(out_mix.candidates[1].score < out_mix.candidates[0].score);
+
+        // 3. PrefixReuse incremental key-by-key parity with cold decode.
+        let mut inc_cache = IncrementalDecodeCache::new();
+        let long_keys = "zftjkjlemztcqnsw";
+        let mut inc_out = None;
+        for len in 1..=long_keys.len() {
+            inc_out = Some(fx.decode(&[dual(&long_keys[..len])], Some(&mut inc_cache)));
+        }
+        let inc_out = inc_out.unwrap();
+        let inc_top: Vec<(&str, i64)> = inc_out.candidates.iter().take(5).map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64)).collect();
+        let cold_top: Vec<(&str, i64)> = out_2c.candidates.iter().take(5).map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64)).collect();
+        assert_eq!(inc_top, cold_top);
+
+        // 4. NOLEARN disables embedded draft runner-up.
+        fx.config.enable_user_learning = false;
+        let out_nl = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(out_nl.candidates.iter().all(|c| c.text != "昨天看了奇蛋物语"));
+        fx.config.enable_user_learning = true;
+
+        // 5. Guard: 2-char draft (`mabc -> 马标`) is NEVER surfaced in long sentences.
+        fx.store.record_draft_or_promote_with_half_life_ticks("mabc", "马标", Some(2.5), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+        let out_2char = fx.decode_keys("zftjkjlemabc");
+        assert_eq!(out_2char.candidates[0].text, "昨天看了码表");
+        assert!(out_2char.candidates.get(1).is_none_or(|c| c.text != "昨天看了马标"));
+
+        // 6. Guard: symmetry-only diff (`他看了` -> `她看了`) is NOT promoted to `#2` over `昨塔看了`.
+        fx.store.record_draft_or_promote_with_half_life_ticks("takjle", "她看了", Some(2.5), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+        let out_sym = fx.decode_keys("zftakjle");
+        assert_eq!(out_sym.candidates[0].text, "昨他看了");
+        assert_eq!(out_sym.candidates[1].text, "昨塔看了");
+
+        // 7. Guard: Hide suppresses the embedded draft cleanly.
+        fx.store.hide_candidate(InputScheme::Tiger, Some("mztcqnsw"), "奇蛋物语").unwrap();
+        let out_hidden = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(out_hidden.candidates.iter().all(|c| c.text != "昨天看了奇蛋物语"));
+        fx.store.unhide_candidate(InputScheme::Tiger, Some("mztcqnsw"), "奇蛋物语").unwrap();
+
+        // 8. P1-1 Guard: Hiding original `#1` (`昨天看了起淡无语`) MUST NEVER allow the synthesized
+        //    1-hit embedded draft (`is_synthetic_draft = true`) to slide into `#1`; a surviving
+        //    non-hidden candidate takes `#1`, and `Pin` at `#2` strictly outranks the draft (`Pin > Draft`).
+        // Re-stage draft after step 7's Hide (Hide purges matching drafts per never-resurrect).
+        fx.store.record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(2.5), tiger_store::DEFAULT_HABIT_HALF_LIFE_TICKS);
+        fx.store.hide_candidate(InputScheme::Tiger, Some("zftjkjlemztcqnsw"), "昨天看了起淡无语").unwrap();
+        let out_hide_top1 = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(out_hide_top1.candidates.iter().all(|c| c.text != "昨天看了起淡无语"));
+        assert!(!out_hide_top1.candidates.is_empty());
+        assert_ne!(out_hide_top1.candidates[0].text, "昨天看了奇蛋物语");
+        assert!(!out_hide_top1.candidates[0].is_synthetic_draft, "1-hit synthetic draft must never slide to #1 when #1 is hidden");
+        assert_eq!(out_hide_top1.candidates[1].text, "昨天看了奇蛋物语");
+        assert!(out_hide_top1.candidates[1].score < out_hide_top1.candidates[0].score);
+
+        // Pin at slot #2 strictly preserves `Pin > Draft`.
+        fx.store.pin_candidate_at(InputScheme::Tiger, "zftjkjlemztcqnsw", "昨天看了固顶词组", 2).unwrap();
+        let out_pin2 = fx.decode_keys("zftjkjlemztcqnsw");
+        assert!(!out_pin2.candidates[0].is_synthetic_draft);
+        assert_eq!(out_pin2.candidates[1].text, "昨天看了固顶词组");
+        assert_eq!(out_pin2.candidates[2].text, "昨天看了奇蛋物语");
     }
 }

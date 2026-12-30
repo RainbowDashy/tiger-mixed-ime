@@ -40,7 +40,7 @@ pub struct AmendCorrection {
     pub left_cjk: Option<char>,
 }
 
-/// Effective accepted result of an [`AmendCorrection`] after revalidation and optional single-char expansion.
+/// Effective accepted result of an [`AmendCorrection`] after revalidation and boundary resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedAmendSummary {
     pub covered_range: Range<usize>,
@@ -48,6 +48,16 @@ pub struct AcceptedAmendSummary {
     pub effective_rejected: String,
     pub effective_preferred: String,
     pub recorded_entity: bool,
+    pub probe_draft_range: Option<Range<usize>>,
+}
+
+/// Result of unified entity boundary resolution across override, retype, and amend planners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEntityBoundary {
+    /// Final `[lo, hi)` span range to persist as a permanent personal entity / paired correction.
+    pub entity_range: Range<usize>,
+    /// Optional Rule-3 speculative 4-char canonical 2-code `StageOnly` draft range.
+    pub probe_draft_range: Option<Range<usize>>,
 }
 
 #[inline]
@@ -202,6 +212,17 @@ pub fn extract_canonical_2code_sequence<'a>(
     (!out.is_empty()).then_some(out)
 }
 
+#[inline]
+fn content_cjk_span_char(sp: &SpanDebug) -> Option<char> {
+    if !is_cjk_tiger_span_kind(sp.kind) {
+        return None;
+    }
+    let ch = single_cjk_char(&sp.surface)?;
+    let bytes = sp.raw_code.as_bytes();
+    (!is_function_cjk_char(ch) && bytes.len() >= 2 && bytes.iter().all(u8::is_ascii_alphabetic))
+        .then_some(ch)
+}
+
 /// Expand a single-char diverging index `idx` within `committed_spans` into a minimal `2..=3`-char
 /// content-CJK chunk (`len <= 6`, non-function CJK boundaries), stopping at `blocked_neighbors`.
 pub fn expand_single_char_diverging_window_bounded(
@@ -213,34 +234,22 @@ pub fn expand_single_char_diverging_window_bounded(
     blocked_neighbors: &[bool],
 ) -> Option<Range<usize>> {
     let sp = committed_spans.get(idx)?;
-    if !is_cjk_tiger_span_kind(sp.kind) {
-        return None;
-    }
-    let chosen_ch = single_cjk_char(&sp.surface)?;
+    let chosen_ch = content_cjk_span_char(sp)?;
     if rejected_char.is_some_and(|rej| same_symmetry_group(rej, chosen_ch)) {
         return None;
     }
-    let is_expandable = |s: &SpanDebug| -> Option<char> {
-        if !is_cjk_tiger_span_kind(s.kind) {
-            return None;
-        }
-        let ch = single_cjk_char(&s.surface)?;
-        let bytes = s.raw_code.as_bytes();
-        (!is_function_cjk_char(ch) && bytes.len() >= 2 && bytes.iter().all(u8::is_ascii_alphabetic)).then_some(ch)
-    };
-    is_expandable(sp)?;
 
     let mut run_lo = idx;
     while run_lo > 0
         && !blocked_neighbors.get(run_lo - 1).copied().unwrap_or(false)
-        && is_expandable(&committed_spans[run_lo - 1]).is_some()
+        && content_cjk_span_char(&committed_spans[run_lo - 1]).is_some()
     {
         run_lo -= 1;
     }
     let mut run_hi = idx + 1;
     while run_hi < committed_spans.len()
         && !blocked_neighbors.get(run_hi).copied().unwrap_or(false)
-        && is_expandable(&committed_spans[run_hi]).is_some()
+        && content_cjk_span_char(&committed_spans[run_hi]).is_some()
     {
         run_hi += 1;
     }
@@ -249,7 +258,9 @@ pub fn expand_single_char_diverging_window_bounded(
     if run_len < 2 {
         return None;
     }
-    if run_len <= 3 {
+    let truncated_by_block = (run_lo > 0 && blocked_neighbors.get(run_lo - 1).copied().unwrap_or(false))
+        || (run_hi < committed_spans.len() && blocked_neighbors.get(run_hi).copied().unwrap_or(false));
+    if run_len <= 2 || (run_len == 3 && !truncated_by_block) {
         return Some(run_lo..run_hi);
     }
 
@@ -287,6 +298,197 @@ pub fn expand_single_char_diverging_window(
     pack_overlay: Option<&PackOverlay>,
 ) -> Option<Range<usize>> {
     expand_single_char_diverging_window_bounded(committed_spans, idx, rejected_char, lm, pack_overlay, &[])
+}
+
+/// Unified entity boundary resolution implementing:
+/// - **Rule 1**: Standalone short (`2..=4` content-CJK) OOV utterance whole-span preservation
+///   without absorbing unchanged left prefixes on multi-char diffs or known left prefixes.
+/// - **Rule 2**: Rightward-only absorption of an isolated OOV single-char fragment (`hi - lo >= 2`,
+///   `len <= 6`) that neither pairs with `spans[hi-1]` nor starts a right-adjacent `2..=4`-char known word.
+/// - **Rule 3**: Long-sentence (`len > 4`) 2-char OOV entity + trailing known 2-char word emits a
+///   zero-risk 4-char canonical 2-code `StageOnly` draft probe without altering the 2-char entity.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_entity_boundary(
+    committed_spans: &[SpanDebug],
+    diff_range: Range<usize>,
+    rejected_for_single: Option<char>,
+    has_kept_prefix: bool,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    pack_overlay: Option<&PackOverlay>,
+    blocked: &[bool],
+) -> Option<ResolvedEntityBoundary> {
+    let n = committed_spans.len();
+    if diff_range.is_empty() || diff_range.end > n {
+        return None;
+    }
+    if (diff_range.start..diff_range.end).any(|i| blocked.get(i).copied().unwrap_or(false)) {
+        return None;
+    }
+    let adapter = SchemeLearningAdapter::new(scheme);
+
+    // Rule 1: Standalone short utterance (2..=4 content-CJK spans).
+    if (2..=4).contains(&n)
+        && !has_kept_prefix
+        && !(0..n).any(|i| blocked.get(i).copied().unwrap_or(false))
+        && !adapter.spans_contain_tiger_jx_nin(committed_spans)
+    {
+        let mut all_chars = ['\0'; 4];
+        let mut all_content = true;
+        for (i, sp) in committed_spans.iter().enumerate() {
+            match content_cjk_span_char(sp) {
+                Some(ch) => all_chars[i] = ch,
+                None => {
+                    all_content = false;
+                    break;
+                }
+            }
+        }
+        let single_sym_veto = diff_range.len() == 1
+            && rejected_for_single.is_some_and(|r| same_symmetry_group(r, all_chars[diff_range.start]));
+        if all_content
+            && !single_sym_veto
+            && !lm.is_partitionable_known_phrase(&all_chars[..n], pack_overlay)
+        {
+            let allow_whole = if diff_range.start == 0 {
+                true
+            } else if diff_range.len() == 1 && n >= 3 {
+                let left_end = diff_range.start;
+                !lm.is_partitionable_known_phrase(&all_chars[..left_end], pack_overlay)
+                    && (left_end < 2 || !lm.is_partitionable_known_phrase(&all_chars[..2], pack_overlay))
+            } else {
+                false
+            };
+            if allow_whole {
+                return Some(ResolvedEntityBoundary {
+                    entity_range: 0..n,
+                    probe_draft_range: None,
+                });
+            }
+        }
+    }
+
+    // Base window: single-char expansion or validated multi-char content-CJK diff.
+    let (lo, mut hi) = if diff_range.len() == 1 {
+        let exp = expand_single_char_diverging_window_bounded(
+            committed_spans,
+            diff_range.start,
+            rejected_for_single,
+            lm,
+            pack_overlay,
+            blocked,
+        )?;
+        (exp.start, exp.end)
+    } else {
+        if !(diff_range.start..diff_range.end)
+            .all(|i| content_cjk_span_char(&committed_spans[i]).is_some())
+        {
+            return None;
+        }
+        (diff_range.start, diff_range.end)
+    };
+
+    if hi - lo < 2 || hi - lo > 6 || adapter.spans_contain_tiger_jx_nin(&committed_spans[lo..hi]) {
+        return None;
+    }
+
+    // Rule 2: Strictly rightward absorption of an isolated OOV single-char fragment.
+    if hi - lo >= 2 && hi - lo < 6 && hi < n && !blocked.get(hi).copied().unwrap_or(false) {
+        if let Some(c) = content_cjk_span_char(&committed_spans[hi]) {
+            let starts_right_known_word = if hi + 1 < n {
+                let mut right_buf = [c, '\0', '\0', '\0'];
+                let mut right_len = 1usize;
+                for k in 1..4usize.min(n - hi) {
+                    let sp_next = &committed_spans[hi + k];
+                    if is_cjk_tiger_span_kind(sp_next.kind) {
+                        if let Some(nc) = single_cjk_char(&sp_next.surface) {
+                            right_buf[right_len] = nc;
+                            right_len += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let pair_coh = right_len >= 2 && lm.pair_cohesion(c, right_buf[1]) > 0.0;
+                pair_coh
+                    || (2..=right_len)
+                        .any(|k| lm.is_partitionable_known_phrase(&right_buf[..k], pack_overlay))
+            } else {
+                false
+            };
+
+            if !starts_right_known_word {
+                if let Some(pc) = content_cjk_span_char(&committed_spans[hi - 1]) {
+                    let prev_pair_known = lm.is_partitionable_known_phrase(&[pc, c], pack_overlay)
+                        || lm.pair_cohesion(pc, c) > 0.0;
+                    let exp_len = hi + 1 - lo;
+                    let mut exp_chars = ['\0'; 6];
+                    let mut all_exp_cjk = exp_len <= 6;
+                    if all_exp_cjk {
+                        for (k, sp) in committed_spans[lo..=hi].iter().enumerate() {
+                            match content_cjk_span_char(sp) {
+                                Some(ch) => exp_chars[k] = ch,
+                                None => {
+                                    all_exp_cjk = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let sp_r = &committed_spans[hi];
+                    let is_isolated_fragment = if lm.has_kn_meta() {
+                        lm.unigram_ln_prob(c, dict) < -7.2
+                            && (lm.has_fivegram() || sp_r.lm_score < -6.5)
+                    } else {
+                        sp_r.lm_score < -6.5
+                            || (diff_range.len() >= 2 && sp_r.lm_score <= lm.unigram_ln_prob(c, dict) + 0.15)
+                    };
+                    if !prev_pair_known
+                        && all_exp_cjk
+                        && is_isolated_fragment
+                        && !lm.is_partitionable_known_phrase(&exp_chars[..exp_len], pack_overlay)
+                        && !adapter.spans_contain_tiger_jx_nin(&committed_spans[lo..=hi])
+                    {
+                        hi += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule 3: Long-sentence 2-char OOV + trailing known 2-char word -> zero-risk 4-char draft probe.
+    let probe_draft_range = if n > 4
+        && hi - lo == 2
+        && hi + 2 <= n
+        && !blocked.get(hi).copied().unwrap_or(false)
+        && !blocked.get(hi + 1).copied().unwrap_or(false)
+        && (hi + 2 == n || content_cjk_span_char(&committed_spans[hi + 2]).is_none())
+    {
+        match (
+            content_cjk_span_char(&committed_spans[lo]),
+            content_cjk_span_char(&committed_spans[lo + 1]),
+            content_cjk_span_char(&committed_spans[hi]),
+            content_cjk_span_char(&committed_spans[hi + 1]),
+        ) {
+            (Some(c0), Some(c1), Some(r0), Some(r1))
+                if !lm.is_partitionable_known_phrase(&[c0, c1], pack_overlay)
+                    && lm.is_partitionable_known_phrase(&[r0, r1], pack_overlay)
+                    && !lm.is_partitionable_known_phrase(&[c0, c1, r0, r1], pack_overlay)
+                    && !adapter.spans_contain_tiger_jx_nin(&committed_spans[lo..hi + 2]) =>
+            {
+                Some(lo..hi + 2)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    Some(ResolvedEntityBoundary {
+        entity_range: lo..hi,
+        probe_draft_range,
+    })
 }
 
 /// Scheme-specific learning policy adapter encapsulating structural differences between
@@ -387,6 +589,11 @@ impl SchemeLearningAdapter {
         if bare.is_empty() {
             return false;
         }
+        if self.is_forbidden_tiger_jx_nin(&bare, preferred)
+            || preferred_spans.is_some_and(|s| self.spans_contain_tiger_jx_nin(s))
+        {
+            return true;
+        }
         if single_cjk_char(preferred).is_some() {
             return self.violates_short_code_guard(dict, &bare, preferred);
         }
@@ -407,7 +614,17 @@ impl SchemeLearningAdapter {
         if !use_canon_slots && aligned_spans.is_none() {
             return false;
         }
+        // Length-tiered guard:
+        // - `pref_chars.len() <= 2`: strictly enforces `Single1`, `jx -> 您`, and Tiger explicit-2code rank-1.
+        // - `pref_chars.len() >= 3`: only enforces `Single1` and `Tiger + "jx" + "您"` (multi-char entities
+        //   never write internal `code_habits`, so they cannot pollute single-char 2-code muscle memory).
+        let relax_explicit_2code = pref_chars.len() >= 3;
         for (i, (&rc, &pc)) in rej_chars.iter().zip(&pref_chars).enumerate() {
+            if let Some(spans) = aligned_spans {
+                if normalize_bare_code(&spans[i].raw_code).len() == 1 {
+                    return true;
+                }
+            }
             if rc == pc {
                 continue;
             }
@@ -419,7 +636,11 @@ impl SchemeLearningAdapter {
             } else {
                 aligned_spans.unwrap()[i].raw_code.as_str()
             };
-            if self.violates_short_code_guard_slot(dict, slot_code, Some(rc), pc) {
+            let norm_slot = normalize_bare_code(slot_code);
+            if norm_slot.len() == 1 || (self.scheme == InputScheme::Tiger && norm_slot == "jx" && pc == '您') {
+                return true;
+            }
+            if !relax_explicit_2code && self.violates_short_code_guard_slot(dict, slot_code, Some(rc), pc) {
                 return true;
             }
         }
@@ -703,8 +924,8 @@ impl<'a> LearningWriteGate<'a> {
         }]
     }
 
-    /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] while bounding single-char
-    /// window expansion at independently overridden neighboring spans (`blocked_neighbors`).
+    /// Revalidate and plan a Wave 2 mid-sentence [`AmendCorrection`] using unified boundary
+    /// resolution while bounding expansion at independently overridden neighbors (`blocked_neighbors`).
     pub fn plan_amend_correction_with_blocked_neighbors(
         &self,
         amend: &AmendCorrection,
@@ -714,17 +935,26 @@ impl<'a> LearningWriteGate<'a> {
         if amend.scheme != self.adapter.scheme()
             || amend.span_range.is_empty()
             || amend.span_range.end > committed_spans.len()
+            || !self.can_write()
+            || amend.rejected_surface.is_empty()
+            || amend.preferred_surface.is_empty()
+            || amend.rejected_surface == amend.preferred_surface
         {
             return None;
         }
         let slice_spans = &committed_spans[amend.span_range.clone()];
-        let bare = self.validate_pair(
-            &amend.bare_code,
-            &amend.rejected_surface,
-            &amend.preferred_surface,
-            Some(slice_spans),
-            false,
-        )?;
+        let bare = normalize_bare_code(&amend.bare_code);
+        if !self.is_surface_allowed(&bare, &amend.preferred_surface)
+            || is_symmetry_only_diff(&amend.rejected_surface, &amend.preferred_surface)
+            || self.adapter.spans_contain_tiger_jx_nin(slice_spans)
+        {
+            return None;
+        }
+        // Single1 is permanently forbidden at all lengths; Tiger explicit-2code guard is enforced
+        // after boundary resolution (length-tiered: strict on len <= 2, relaxed on len >= 3).
+        if bare.len() == 1 {
+            return None;
+        }
 
         // Revalidate committed simplified surface & raw/canonical codes against `slice_spans`.
         let direct_surface: String = slice_spans.iter().map(|s| s.surface.as_str()).collect();
@@ -757,59 +987,116 @@ impl<'a> LearningWriteGate<'a> {
             .filter(|g| g.is_finite() && *g >= 0.0)
             .map_or(2.2, |g| (g + 0.65).clamp(1.0, 5.5));
 
+        let build_splice_rej = |target: &Range<usize>| -> String {
+            let mut out = String::new();
+            for sp in &committed_spans[target.start..amend.span_range.start] {
+                out.push_str(&sp.surface);
+            }
+            out.push_str(&amend.rejected_surface);
+            for sp in &committed_spans[amend.span_range.end..target.end] {
+                out.push_str(&sp.surface);
+            }
+            out
+        };
+
+        let is_pure_cjk_amend = if amend.span_range.len() == 1 {
+            single_cjk_char(&amend.preferred_surface).is_some()
+                && single_cjk_char(&amend.rejected_surface).is_some()
+        } else {
+            slice_spans
+                .iter()
+                .all(|sp| is_cjk_tiger_span_kind(sp.kind) && single_cjk_char(&sp.surface).is_some())
+        };
+
+        if is_pure_cjk_amend {
+            let rej_single = (amend.span_range.len() == 1)
+                .then(|| single_cjk_char(&amend.rejected_surface))
+                .flatten();
+            if let Some(resolved) = resolve_entity_boundary(
+                committed_spans,
+                amend.span_range.clone(),
+                rej_single,
+                false,
+                self.adapter.scheme(),
+                self.dict,
+                self.lm,
+                self.pack_overlay,
+                blocked_neighbors,
+            ) {
+                let exp_range = resolved.entity_range;
+                let exp_spans = &committed_spans[exp_range.clone()];
+                if self.adapter.spans_contain_tiger_jx_nin(exp_spans) {
+                    return None;
+                }
+                if let Some((canon_2code, exp_pref, _)) =
+                    extract_canonical_2code(exp_spans, self.adapter.scheme())
+                {
+                    let exp_rej = build_splice_rej(&exp_range);
+                    let mut actions = self.plan_diverging_slice(
+                        &canon_2code,
+                        &exp_rej,
+                        &exp_pref,
+                        Some(exp_spans),
+                        Some(jump),
+                        amend.regime_tag,
+                        true,
+                        true,
+                        false,
+                    );
+                    if actions.is_empty() {
+                        return None;
+                    }
+                    let recorded_entity = actions
+                        .iter()
+                        .any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
+                    let mut emitted_probe_range = None;
+                    if recorded_entity {
+                        if let Some(probe_range) = resolved.probe_draft_range {
+                            if let Some((probe_code, probe_surf, _)) = extract_canonical_2code(
+                                &committed_spans[probe_range.clone()],
+                                self.adapter.scheme(),
+                            ) {
+                                let probe_rej = build_splice_rej(&probe_range);
+                                let probe_actions = self.plan_draft_or_promote_with_rejections(
+                                    &probe_code,
+                                    &probe_surf,
+                                    &[probe_rej.as_str()],
+                                    &[],
+                                    Some(jump),
+                                    amend.regime_tag,
+                                    DraftWriteMode::StageOnly,
+                                );
+                                if !probe_actions.is_empty() {
+                                    actions.extend(probe_actions);
+                                    emitted_probe_range = Some(probe_range);
+                                }
+                            }
+                        }
+                    }
+                    return Some((
+                        actions,
+                        AcceptedAmendSummary {
+                            covered_range: exp_range,
+                            canonical_bare_code: canon_2code,
+                            effective_rejected: exp_rej,
+                            effective_preferred: exp_pref,
+                            recorded_entity,
+                            probe_draft_range: emitted_probe_range,
+                        },
+                    ));
+                }
+            }
+        }
+
         if amend.span_range.len() == 1 {
             let idx = amend.span_range.start;
             let pref_single = single_cjk_char(&amend.preferred_surface);
             let rej_single = single_cjk_char(&amend.rejected_surface);
             if pref_single.is_some() && rej_single.is_some() {
-                if let Some(exp_range) = expand_single_char_diverging_window_bounded(
-                    committed_spans, idx, rej_single, self.lm, self.pack_overlay, blocked_neighbors,
-                ) {
-                    let exp_spans = &committed_spans[exp_range.clone()];
-                    if self.adapter.spans_contain_tiger_jx_nin(exp_spans) {
-                        return None;
-                    }
-                    if let Some((canon_2code, exp_pref, _)) =
-                        extract_canonical_2code(exp_spans, self.adapter.scheme())
-                    {
-                        let slot_rel = idx - exp_range.start;
-                        let slot_canon_2 = canon_2code.get(slot_rel * 2..slot_rel * 2 + 2).unwrap_or("");
-                        if !slot_canon_2.is_empty()
-                            && self.adapter.violates_short_code_guard(self.dict, slot_canon_2, &amend.preferred_surface)
-                        {
-                            return None;
-                        }
-                        let mut exp_rej = String::with_capacity(exp_pref.len());
-                        for (rel_i, sp) in exp_spans.iter().enumerate() {
-                            if exp_range.start + rel_i == idx {
-                                exp_rej.push_str(&amend.rejected_surface);
-                            } else {
-                                exp_rej.push_str(&sp.surface);
-                            }
-                        }
-                        let actions = self.plan_diverging_slice(
-                            &canon_2code, &exp_rej, &exp_pref, Some(exp_spans), Some(jump),
-                            amend.regime_tag, true, true, false,
-                        );
-                        if !actions.is_empty() {
-                            let recorded_entity = actions.iter().any(|a| matches!(a, LearningBatchAction::PersonalEntity { .. }));
-                            return Some((
-                                actions,
-                                AcceptedAmendSummary {
-                                    covered_range: exp_range,
-                                    canonical_bare_code: canon_2code,
-                                    effective_rejected: exp_rej,
-                                    effective_preferred: exp_pref,
-                                    recorded_entity,
-                                },
-                            ));
-                        }
-                    }
+                if self.adapter.violates_short_code_guard(self.dict, &bare, &amend.preferred_surface) {
+                    return None;
                 }
                 let left_cjk = amend.left_cjk?;
-                if committed_spans.len() == 1 {
-                    // `left_cjk` is present; non-standalone contextual habit allowed.
-                }
                 let rec = CommitSpanRecord {
                     prev_char: Some(left_cjk),
                     raw_code: bare.clone(),
@@ -833,6 +1120,7 @@ impl<'a> LearningWriteGate<'a> {
                             effective_rejected: amend.rejected_surface.clone(),
                             effective_preferred: amend.preferred_surface.clone(),
                             recorded_entity: false,
+                            probe_draft_range: None,
                         },
                     )
                 });
@@ -859,6 +1147,7 @@ impl<'a> LearningWriteGate<'a> {
                         effective_rejected: amend.rejected_surface.clone(),
                         effective_preferred: amend.preferred_surface.clone(),
                         recorded_entity: false,
+                        probe_draft_range: None,
                     },
                 )
             });
@@ -880,6 +1169,7 @@ impl<'a> LearningWriteGate<'a> {
                 effective_rejected: amend.rejected_surface.clone(),
                 effective_preferred: amend.preferred_surface.clone(),
                 recorded_entity,
+                probe_draft_range: None,
             },
         ))
     }
@@ -890,5 +1180,295 @@ impl<'a> LearningWriteGate<'a> {
         committed_spans: &[SpanDebug],
     ) -> Option<(Vec<LearningBatchAction>, AcceptedAmendSummary)> {
         self.plan_amend_correction_with_blocked_neighbors(amend, committed_spans, &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn mk_span(raw_code: &str, surface: &str, kind: SpanKind, lm_score: f64) -> SpanDebug {
+        SpanDebug {
+            raw_code: raw_code.to_string(),
+            surface: surface.to_string(),
+            kind,
+            dict_rank: 1,
+            lm_score,
+            tier_delta: 0.0,
+            rank_penalty: 0.0,
+            cs_delta: 0.0,
+            user_delta: 0.0,
+            annotation: None,
+            total_span_score: lm_score,
+        }
+    }
+
+    fn tiger_cha_engine() -> Engine {
+        let yaml = concat!(
+            "...\n",
+            "的\t9000000\tu\n",
+            "花\t132739\tlj\n",
+            "茶\t28769\tlje\n",
+            "夹\t14544\thhb\n",
+            "心\t546749\thx\n",
+            "悦\t8458\thhd\n",
+            "卷\t36925\thhz\n",
+            "你\t2000000\tjx\n",
+            "您\t60000\tjxy\n",
+            "好\t900000\tvg\n",
+            "丹\t29369\tmzt\n",
+            "奇\t97826\tmzk\n",
+            "霞\t9642\ttcm\n",
+            "蛋\t18579\ttc\n",
+            "物\t295512\tqne\n",
+            "语\t98874\tsw\n",
+            "编\t50000\tbm\n",
+            "辑\t50000\tji\n",
+            "码\t50000\tma\n",
+            "表\t50000\tbc\n",
+            "马\t50000\tma\n",
+            "标\t50000\tbc\n",
+            "今\t50000\tjb\n",
+            "天\t50000\ttm\n",
+            "去\t50000\tqu\n",
+            "买\t50000\tmw\n",
+            "费\t50000\tfw\n",
+            "尽\t50000\tjj\n",
+            "劲\t50000\tjj\n",
+            "千\t50000\tqm\n",
+            "辛\t50000\txb\n",
+            "万\t50000\twj\n",
+            "苦\t50000\tku\n",
+            "什\t50000\tui\n",
+            "么\t50000\tme\n",
+            "时\t50000\tui\n",
+            "候\t50000\tho\n",
+            "来\t50000\tlw\n",
+            "看\t50000\tkj\n",
+            "我\t50000\two\n",
+            "想\t50000\txd\n",
+            "吃\t50000\tii\n",
+            "抹\t50000\tmo\n",
+            "加\t50000\tjw\n",
+            "新\t50000\txn\n",
+            "差\t50000\tia\n",
+            "价\t50000\tjw\n",
+        );
+        let lm = concat!(
+            "U\t花\t-7.4\nU\t茶\t-8.8\nU\t夹\t-9.4\nU\t心\t-6.2\nU\t悦\t-9.9\nU\t卷\t-8.6\n",
+            "U\t你\t-3.5\nU\t您\t-5.5\nU\t好\t-6.1\nU\t丹\t-8.8\nU\t奇\t-7.7\nU\t霞\t-9.8\n",
+            "U\t蛋\t-9.2\nU\t物\t-6.7\nU\t语\t-7.7\nU\t编\t-6.5\nU\t辑\t-6.5\nU\t码\t-8.0\n",
+            "U\t表\t-6.8\nU\t马\t-7.0\nU\t标\t-7.8\nU\t今\t-5.5\nU\t天\t-6.1\nU\t去\t-6.0\n",
+            "U\t买\t-8.2\nU\t费\t-7.0\nU\t尽\t-7.2\nU\t劲\t-7.4\nU\t千\t-7.8\nU\t辛\t-9.1\n",
+            "U\t万\t-7.2\nU\t苦\t-7.9\nU\t抹\t-9.8\n",
+            "W\t夹心\t1.1\nW\t抹茶\t1.2\nW\t丹霞\t1.2\nW\t物语\t1.1\nW\t编辑\t1.5\n",
+            "W\t码表\t1.6\nW\t今天\t1.5\nW\t去买\t1.3\nW\t费尽\t1.2\nW\t费劲\t1.2\nW\t千辛万苦\t1.8\n",
+        );
+        Engine::from_parts(yaml, "", lm).unwrap()
+    }
+
+    #[test]
+    fn test_tiger_short_code_guard_length_tiered_and_redlines() {
+        let eng = tiger_cha_engine();
+        let adapter = SchemeLearningAdapter::new(InputScheme::Tiger);
+
+        // Hard redline 1: Single1 permanently blocked at all lengths.
+        assert!(adapter.violates_short_code_guard(&eng.dict, "u", "茶"));
+        let spans_s1 = vec![
+            mk_span("u", "的", SpanKind::Single1, -4.0),
+            mk_span("hhb", "夹", SpanKind::Primary3, -8.0),
+            mk_span("hx", "心", SpanKind::Primary2, -6.2),
+        ];
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "uhhbhx", "花夹心", "的夹心", Some(&spans_s1)));
+
+        // Hard redline 2: len 1 and len 2 strictly protect Tiger explicit-2code rank-1 (`lj:花`).
+        assert!(adapter.violates_short_code_guard(&eng.dict, "lj", "茶"));
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "ljhh", "花夹", "茶夹", None));
+
+        // Hard redline 3: `Tiger + "jx" + "您"` strictly forbidden at ALL lengths (1..=6).
+        assert!(adapter.violates_short_code_guard(&eng.dict, "jx", "您"));
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "jxvg", "你好", "您好", None));
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "jxhhhx", "你夹心", "您夹心", None));
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "jxhhhxhh", "你夹心悦", "您夹心卷", None));
+        assert!(adapter.violates_short_code_guard_for_pair(&eng.dict, "jxhhhxhhqnsw", "你夹心悦物语", "您夹心卷物语", None));
+
+        // Tiered relaxation: 3..=6-char entities allow replacing Tiger explicit-2code rank-1 (`花 -> 茶`).
+        assert!(!adapter.violates_short_code_guard_for_pair(&eng.dict, "ljhhhx", "花夹心", "茶夹心", None));
+        assert!(!adapter.violates_short_code_guard_for_pair(&eng.dict, "ljhhhxhh", "花夹心悦", "茶夹心卷", None));
+
+        // Gate single-char amend: `0..1` (`花->茶`) inside 4-char `茶夹心卷` expands via Rule 1 to 4 chars and passes,
+        // while `0..1` (`花->茶`) inside 2-char `茶夹` resolves to 2 chars and remains strictly blocked!
+        let gate = LearningWriteGate::for_engine(&eng, InputScheme::Tiger, None, LearningPrivacyMode::ReadWrite, 10_000);
+        let spans4 = vec![
+            mk_span("lje", "茶", SpanKind::Primary3, -8.8),
+            mk_span("hhb", "夹", SpanKind::Primary3, -9.4),
+            mk_span("hx", "心", SpanKind::Primary2, -6.2),
+            mk_span("hhz", "卷", SpanKind::Primary3, -8.6),
+        ];
+        let amend4 = AmendCorrection {
+            scheme: InputScheme::Tiger, bare_code: "lj".into(), rejected_surface: "花".into(),
+            preferred_surface: "茶".into(), span_range: 0..1, score_gap: Some(3.0), regime_tag: 0, aux_len: 1, left_cjk: None,
+        };
+        let (acts4, sum4) = gate.plan_amend_correction(&amend4, &spans4).expect("4-char Tiger entity should pass tiered guard");
+        assert_eq!((sum4.covered_range, sum4.canonical_bare_code.as_str(), sum4.effective_preferred.as_str(), sum4.recorded_entity), (0..4, "ljhhhxhh", "茶夹心卷", true));
+        assert!(acts4.iter().any(|a| matches!(a, LearningBatchAction::PersonalEntity { raw_code, surface, .. } if raw_code == "ljhhhxhh" && surface == "茶夹心卷")));
+
+        let spans2 = spans4[..2].to_vec();
+        assert!(gate.plan_amend_correction(&amend4, &spans2).is_none(), "2-char 花夹->茶夹 must remain blocked");
+    }
+
+    #[test]
+    fn test_resolve_entity_boundary_rules_1_2_3_and_adversarial_anti_hijack() {
+        let eng = tiger_cha_engine();
+
+        // Rule 1: standalone 4-char `奇蛋物语` (`0..2` diff), `茶夹心卷` (`0..3` diff), and `ljehhbhxhh` (`3..4` single-char diff).
+        let qidan4 = vec![
+            mk_span("mz", "奇", SpanKind::Primary2, -7.7),
+            mk_span("tc", "蛋", SpanKind::Primary2, -9.2),
+            mk_span("qn", "物", SpanKind::Primary2, -6.7),
+            mk_span("sw", "语", SpanKind::Primary2, -7.7),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&qidan4, 0..2, None, false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 0..4, probe_draft_range: None }),
+        );
+        let chajuan4 = vec![
+            mk_span("lje", "茶", SpanKind::Primary3, -8.8),
+            mk_span("hhb", "夹", SpanKind::Primary3, -9.4),
+            mk_span("hx", "心", SpanKind::Primary2, -6.2),
+            mk_span("hh", "卷", SpanKind::Primary2, -8.6),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&chajuan4, 0..3, None, false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 0..4, probe_draft_range: None }),
+        );
+        assert_eq!(
+            resolve_entity_boundary(&chajuan4, 3..4, Some('悦'), false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 0..4, probe_draft_range: None }),
+        );
+
+        // Rule 2: partial-tail `夹心|卷` (`has_kept_prefix = true`) and long-sentence `茶夹心|卷` absorb isolated `卷`.
+        let partial_jiaxinjuan = vec![
+            mk_span("hh", "夹", SpanKind::Primary2, -9.4),
+            mk_span("hx", "心", SpanKind::Primary2, -6.2),
+            mk_span("hh", "卷", SpanKind::Primary2, -8.6),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&partial_jiaxinjuan, 0..2, None, true, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 0..3, probe_draft_range: None }),
+        );
+        let long_chajuan = vec![
+            mk_span("wo", "我", SpanKind::Primary2, -4.0),
+            mk_span("xd", "想", SpanKind::Primary2, -5.0),
+            mk_span("ii", "吃", SpanKind::Primary2, -6.0),
+            mk_span("ia", "茶", SpanKind::Primary2, -8.8),
+            mk_span("jw", "夹", SpanKind::Primary2, -9.4),
+            mk_span("xn", "心", SpanKind::Primary2, -6.2),
+            mk_span("jr", "卷", SpanKind::Primary2, -8.6),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&long_chajuan, 3..6, None, false, InputScheme::MohuZrm, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 3..7, probe_draft_range: None }),
+        );
+
+        // Rule 3: 10-char `什么时候来看奇蛋物语` (and with trailing function char `的`) keeps 2-char entity `6..8` + stages 4-char `6..10` draft!
+        let mut long_qidan = vec![
+            mk_span("ui", "什", SpanKind::Primary2, -5.0),
+            mk_span("me", "么", SpanKind::Primary2, -5.0),
+            mk_span("ui", "时", SpanKind::Primary2, -5.0),
+            mk_span("ho", "候", SpanKind::Primary2, -5.0),
+            mk_span("lw", "来", SpanKind::Primary2, -5.0),
+            mk_span("kj", "看", SpanKind::Primary2, -5.0),
+            mk_span("mz", "奇", SpanKind::Primary2, -7.7),
+            mk_span("tc", "蛋", SpanKind::Primary2, -9.2),
+            mk_span("qn", "物", SpanKind::Primary2, -6.7),
+            mk_span("sw", "语", SpanKind::Primary2, -7.7),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&long_qidan, 6..8, None, false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 6..8, probe_draft_range: Some(6..10) }),
+        );
+        long_qidan.push(mk_span("de", "的", SpanKind::Primary2, -3.0));
+        assert_eq!(
+            resolve_entity_boundary(&long_qidan, 6..8, None, false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 6..8, probe_draft_range: Some(6..10) }),
+        );
+        long_qidan.pop();
+        long_qidan.push(mk_span("vg", "好", SpanKind::Primary2, -6.1));
+        assert_eq!(
+            resolve_entity_boundary(&long_qidan, 6..8, None, false, InputScheme::Tiger, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 6..8, probe_draft_range: None }),
+        );
+
+        // Adversarial anti-hijack: NEVER absorb left known words or right-adjacent known idioms.
+        let edit_mabiao = vec![
+            mk_span("bm", "编", SpanKind::Primary2, -6.5),
+            mk_span("ji", "辑", SpanKind::Primary2, -6.5),
+            mk_span("ma", "马", SpanKind::Primary2, -7.0),
+            mk_span("bc", "标", SpanKind::Primary2, -7.8),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&edit_mabiao, 2..4, None, false, InputScheme::MohuZrm, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 2..4, probe_draft_range: None }),
+        );
+        let buy_mabiao = vec![
+            mk_span("jb", "今", SpanKind::Primary2, -5.5),
+            mk_span("tm", "天", SpanKind::Primary2, -6.1),
+            mk_span("qu", "去", SpanKind::Primary2, -6.0),
+            mk_span("mw", "买", SpanKind::Primary2, -8.2),
+            mk_span("ma", "马", SpanKind::Primary2, -7.0),
+            mk_span("bc", "标", SpanKind::Primary2, -7.8),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&buy_mabiao, 4..6, None, false, InputScheme::MohuZrm, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 4..6, probe_draft_range: None }),
+        );
+        let feijin_idiom = vec![
+            mk_span("fw", "费", SpanKind::Primary2, -7.0),
+            mk_span("jj", "劲", SpanKind::Primary2, -7.4),
+            mk_span("qm", "千", SpanKind::Primary2, -7.8),
+            mk_span("xb", "辛", SpanKind::Primary2, -9.1),
+            mk_span("wj", "万", SpanKind::Primary2, -7.2),
+            mk_span("ku", "苦", SpanKind::Primary2, -7.9),
+        ];
+        assert_eq!(
+            resolve_entity_boundary(&feijin_idiom, 0..2, None, false, InputScheme::MohuZrm, &eng.dict, &eng.lm, None, &[]),
+            Some(ResolvedEntityBoundary { entity_range: 0..2, probe_draft_range: None }),
+        );
+
+        // Real zh_lm.tsv empirical Rule 2 check (if workspace data dir exists):
+        // `夹心|卷` & `茶夹心|卷` absorb `卷`, while common sentence-ending verbs (`好`/`来`/`说`/`去`) do NOT!
+        let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if data_dir.join("zh_lm.tsv").is_file() && data_dir.join("tigress.dict.yaml").is_file() {
+            let real_eng = Engine::load_from_dir_in_memory_store(&data_dir).unwrap();
+            assert!(real_eng.lm.has_kn_meta());
+            assert_eq!(
+                resolve_entity_boundary(&partial_jiaxinjuan, 0..2, None, true, InputScheme::Tiger, &real_eng.dict, &real_eng.lm, None, &[]),
+                Some(ResolvedEntityBoundary { entity_range: 0..3, probe_draft_range: None }),
+            );
+            assert_eq!(
+                resolve_entity_boundary(&long_chajuan, 3..6, None, false, InputScheme::MohuZrm, &real_eng.dict, &real_eng.lm, None, &[]),
+                Some(ResolvedEntityBoundary { entity_range: 3..7, probe_draft_range: None }),
+            );
+            for verb in ["好", "来", "说", "去", "看", "用"] {
+                let mabiao_verb = vec![
+                    mk_span("jb", "今", SpanKind::Primary2, -5.5),
+                    mk_span("tm", "天", SpanKind::Primary2, -6.1),
+                    mk_span("ma", "马", SpanKind::Primary2, -7.0),
+                    mk_span("bc", "标", SpanKind::Primary2, -7.8),
+                    mk_span("aa", verb, SpanKind::Primary2, -7.8),
+                ];
+                assert_eq!(
+                    resolve_entity_boundary(&mabiao_verb, 2..4, None, false, InputScheme::MohuZrm, &real_eng.dict, &real_eng.lm, None, &[]),
+                    Some(ResolvedEntityBoundary { entity_range: 2..4, probe_draft_range: None }),
+                    "Rule 2 must never absorb common verb `{verb}` after 马标",
+                );
+            }
+            assert_eq!(
+                resolve_entity_boundary(&feijin_idiom, 0..2, None, false, InputScheme::MohuZrm, &real_eng.dict, &real_eng.lm, None, &[]),
+                Some(ResolvedEntityBoundary { entity_range: 0..2, probe_draft_range: None }),
+            );
+        }
     }
 }
