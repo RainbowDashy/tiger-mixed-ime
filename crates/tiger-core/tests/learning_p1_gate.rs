@@ -352,3 +352,645 @@ fn p1_4b_real_tgrnn03_10l_oov_proper_noun_flip_and_prefix_reuse_parity() {
         assert!((inc.candidates[0].score - cold.candidates[0].score).abs() < 1e-6);
     }
 }
+
+fn load_real_3gram_temp_engine(prefix: &str) -> Option<(Engine, TempDirGuard)> {
+    let data_dir = repo_data_dir();
+    if !data_dir.join("core.tigerdict").is_file() || !data_dir.join("mohu_zrm.dict.yaml").is_file() {
+        return None;
+    }
+    let tmp = TempDirGuard::new(prefix);
+    let eng = Engine::load_from_dir_with_options(
+        &data_dir,
+        Some(&tmp.0),
+        ModelSelection::Disabled,
+        &[],
+        ModelSelection::Disabled,
+        &[],
+    )
+    .unwrap();
+    Some((eng, tmp))
+}
+
+fn assert_prefix_reuse_bit_exact(eng: &Engine, cfg: &DecodeConfig, keys: &str) {
+    let mut s_inc = Session::new(cfg.clone());
+    let inc = type_keys(&mut s_inc, eng, keys);
+    let mut s_cold = Session::new(cfg.clone());
+    let cold = s_cold.handle_sequence_fast(eng, keys);
+    let inc_top: Vec<(&str, i64)> = inc
+        .candidates
+        .iter()
+        .take(5)
+        .map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64))
+        .collect();
+    let cold_top: Vec<(&str, i64)> = cold
+        .candidates
+        .iter()
+        .take(5)
+        .map(|c| (c.text.as_str(), (c.score * 1e6).round() as i64))
+        .collect();
+    assert_eq!(inc_top, cold_top, "PrefixReuse mismatch vs cold decode on `{keys}`");
+}
+
+/// Step 1 E2E Scenario 1: Standard Tiger 3/4-code selection -> canonical 2-code entity storage ->
+/// bidirectional hit on 3/4-code, 2-code, and embedded long sentences + explicit 3/4-code non-match
+/// guard + M6 negative-feedback isolation + atomic Backspace undo.
+#[test]
+fn step1_e2e_s1_tiger_multicode_projection_and_m6_isolation() {
+    let Some((eng, _tmp)) = load_real_3gram_temp_engine("step1_s1") else {
+        return;
+    };
+    let cfg = DecodeConfig { page_size: 9, ..tiger_cfg() };
+
+    let mut s = Session::new(cfg.clone());
+    let snap = type_keys(&mut s, &eng, "ljehhbhxhh");
+    assert_ne!(snap.candidates[0].text, "茶夹心卷");
+    let pick_idx = snap
+        .candidates
+        .iter()
+        .position(|c| c.text == "茶夹心卷")
+        .expect("茶夹心卷 should be selectable on ljehhbhxhh");
+    assert_eq!(
+        s.handle_key(&eng, KeyAction::SelectCandidate { index: pick_idx + 1 })
+            .committed
+            .as_deref(),
+        Some("茶夹心卷")
+    );
+
+    // Persisted under canonical 2-code `ljhhhxhh`.
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "茶夹心卷")
+    );
+
+    // Bidirectional hit: 3/4-code, 2-code, and embedded long sentences all flip to `#1`.
+    for (keys, expected) in [
+        ("ljehhbhxhh", "茶夹心卷"),
+        ("ljhhhxhh", "茶夹心卷"),
+        ("tueqhdeljehhbhxhh", "我想吃茶夹心卷"),
+        ("ufeljehhbhxhh", "抹茶夹心卷"),
+    ] {
+        let mut s_chk = Session::new(cfg.clone());
+        let out = type_keys(&mut s_chk, &eng, keys);
+        assert_eq!(out.candidates[0].text, expected, "expected `#1 {expected}` for `{keys}`");
+    }
+
+    // Explicit 3-code for a DIFFERENT char (`ljv` = `花`, not `茶`): must NEVER project to `茶夹心卷`.
+    let out_diff = type_keys(&mut Session::new(cfg.clone()), &eng, "ljvhhbhxhh");
+    assert!(out_diff.candidates.iter().all(|c| c.text != "茶夹心卷"));
+
+    // M6 isolation: 2-code negative feedback on `ljhhhxhh` must NOT bleed into 3/4-code `ljehhbhxhh`.
+    let score_before = type_keys(&mut Session::new(cfg.clone()), &eng, "ljehhbhxhh").candidates[0].score;
+    eng.user_store().record_paired_correction("ljhhhxhh", "茶夹心卷", "花夹心悦");
+    let score_after = type_keys(&mut Session::new(cfg.clone()), &eng, "ljehhbhxhh").candidates[0].score;
+    assert!(
+        (score_before - score_after).abs() < 1e-9,
+        "M6 violation: 2-code negative feedback bled into 3-code ljehhbhxhh ({score_before} -> {score_after})"
+    );
+
+    // Atomic Backspace rollback removes canonical 2-code entity.
+    for _ in 0..4 {
+        s.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000)
+            .is_empty()
+    );
+}
+
+/// Step 1 E2E Scenario 2: Tiger 2-code standalone Rule 1 (`mztcqnsw -> 奇蛋物语`),
+/// 10-char long-sentence Smart Amend Rule 3 (stage 4-char draft -> 2nd long-sentence `#2` runner-up
+/// -> `<2>` promotion -> 3rd long-sentence & standalone `#1` -> `<BS>` atomic rollback),
+/// plus synthesized embedded draft seam (`is_synthetic_draft` preserves `staged_jump.max(2.2)`).
+#[test]
+fn step1_e2e_s2_qidanwuyu_rule1_rule3_embedded_draft_promotion_and_undo() {
+    let Some((eng_r1, _tmp1)) = load_real_3gram_temp_engine("step1_s2_r1") else {
+        return;
+    };
+    let cfg = DecodeConfig { page_size: 9, enable_smart_amend: true, ..tiger_cfg() };
+
+    // Part A: Rule 1 standalone `mztcqnsw` 1-step promotion to 4-char entity (via retype or candidate pick).
+    let mut s1 = Session::new(cfg.clone());
+    let snap1 = type_keys(&mut s1, &eng_r1, "mztcqnsw");
+    assert_eq!(snap1.candidates[0].text, "丹霞物语");
+    if let Some(pick_q) = snap1.candidates.iter().position(|c| c.text == "奇蛋物语") {
+        assert_eq!(
+            s1.handle_key(&eng_r1, KeyAction::SelectCandidate { index: pick_q + 1 })
+                .committed
+                .as_deref(),
+            Some("奇蛋物语")
+        );
+    } else {
+        s1.handle_key(&eng_r1, KeyAction::Space);
+        for _ in 0..4 {
+            s1.handle_key(&eng_r1, KeyAction::Backspace);
+        }
+        assert_eq!(type_keys(&mut s1, &eng_r1, "mzktcqnsw").candidates[0].text, "奇蛋物语");
+        assert_eq!(s1.handle_key(&eng_r1, KeyAction::Space).committed.as_deref(), Some("奇蛋物语"));
+    }
+    assert!(
+        eng_r1
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "奇蛋物语")
+    );
+    assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng_r1, "mztcqnsw").candidates[0].text, "奇蛋物语");
+    for _ in 0..4 {
+        s1.handle_key(&eng_r1, KeyAction::Backspace);
+    }
+    assert!(
+        eng_r1
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .is_empty()
+    );
+
+    // Part B: Rule 3 10-char Smart Amend -> 4-char draft -> 2nd long sentence `#2` -> `<2>` promote -> 3rd `#1` -> `<BS>` atomic undo.
+    let Some((eng_r3, _tmp2)) = load_real_3gram_temp_engine("step1_s2_r3") else {
+        return;
+    };
+    let mut s_am = Session::new(cfg.clone());
+    let pre_am = type_keys(&mut s_am, &eng_r3, "jntkokjgahuqmztcqnsw");
+    assert_eq!(pre_am.candidates[0].text, "什么时候来看丹霞物语");
+    s_am.handle_key(&eng_r3, KeyAction::FocusAmendSpan { span_index: 6 });
+    s_am.handle_key(&eng_r3, KeyAction::Char { ch: 'k' });
+    let after_pin1 = s_am.handle_key(&eng_r3, KeyAction::SelectCandidate { index: 1 });
+    if after_pin1.candidates[0].text != "什么时候来看奇蛋物语" {
+        // Under pure 3-gram, also pin span 7 (`tc` -> `蛋`) if `霞` stayed.
+        let s7 = s_am.handle_key(&eng_r3, KeyAction::FocusAmendSpan { span_index: 7 });
+        let egg_idx = s7.candidates.iter().position(|c| c.text == "蛋").unwrap_or(0);
+        s_am.handle_key(&eng_r3, KeyAction::SelectCandidate { index: egg_idx + 1 });
+    }
+    assert_eq!(
+        s_am.handle_key(&eng_r3, KeyAction::Space).committed.as_deref(),
+        Some("什么时候来看奇蛋物语")
+    );
+    assert!(
+        eng_r3
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks("mztc", 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "奇蛋"),
+        "Rule 3 must persist 2-char entity mztc -> 奇蛋"
+    );
+    assert!(
+        eng_r3.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"),
+        "Rule 3 must stage 4-char draft mztcqnsw -> 奇蛋物语"
+    );
+
+    // 2nd typing: `#1` stays unhijacked (`什么时候来看丹霞物语`), `#2` surfaces `什么时候来看奇蛋物语`.
+    let mut s2 = Session::new(cfg.clone());
+    let snap2 = type_keys(&mut s2, &eng_r3, "jntkokjgahuqmztcqnsw");
+    assert_eq!(snap2.candidates[0].text, "什么时候来看丹霞物语");
+    assert_eq!(snap2.candidates[1].text, "什么时候来看奇蛋物语");
+    assert!(snap2.candidates[1].score < snap2.candidates[0].score);
+
+    // New long sentence (`今天来看...`) also surfaces `#2` runner-up before promotion.
+    let snap2_other = type_keys(&mut Session::new(cfg.clone()), &eng_r3, "jafmahuqmztcqnsw");
+    assert_eq!(snap2_other.candidates[1].text, "今天来看奇蛋物语");
+
+    // Select `#2` -> promotes `mztcqnsw -> 奇蛋物语` to permanent entity.
+    assert_eq!(
+        s2.handle_key(&eng_r3, KeyAction::SelectCandidate { index: 2 })
+            .committed
+            .as_deref(),
+        Some("什么时候来看奇蛋物语")
+    );
+    assert!(
+        eng_r3
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .iter()
+            .any(|(surf, w, _)| surf == "奇蛋物语" && *w >= 4.0)
+    );
+    assert!(!eng_r3.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+    // 3rd typing: original 10-char, new 8-char, and standalone 4-char ALL become `#1`!
+    assert_eq!(
+        type_keys(&mut Session::new(cfg.clone()), &eng_r3, "jntkokjgahuqmztcqnsw").candidates[0].text,
+        "什么时候来看奇蛋物语"
+    );
+    assert_eq!(
+        type_keys(&mut Session::new(cfg.clone()), &eng_r3, "jafmahuqmztcqnsw").candidates[0].text,
+        "今天来看奇蛋物语"
+    );
+    assert_eq!(
+        type_keys(&mut Session::new(cfg.clone()), &eng_r3, "mztcqnsw").candidates[0].text,
+        "奇蛋物语"
+    );
+
+    // Atomic `<BS>` rollback deletes promoted entity AND restores the 1-hit draft!
+    s2.handle_key(&eng_r3, KeyAction::Backspace);
+    assert!(
+        eng_r3
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000)
+            .is_empty(),
+        "<BS> must atomically remove promoted entity"
+    );
+    assert!(
+        eng_r3.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"),
+        "<BS> must atomically restore displaced 1-hit draft"
+    );
+
+    // Part C: Synthesized embedded draft seam (`is_synthetic_draft == true`, tight `#1/#2` gap)
+    // must preserve `staged_jump.max(2.2)` instead of collapsing to 1.0 nat!
+    let Some((eng_syn, _tmp3)) = load_real_3gram_temp_engine("step1_s2_syn") else {
+        return;
+    };
+    let mcfg = DecodeConfig { page_size: 9, ..mohu_cfg() };
+    let key_qd = format!("{MOHU_ZRM_CODE_PREFIX}qidjwuyu");
+    eng_syn.user_store().record_draft_or_promote_with_half_life_ticks(&key_qd, "奇蛋物语", Some(0.0), 10_000);
+    let mut ms = Session::new(mcfg.clone());
+    let msnap = type_keys(&mut ms, &eng_syn, "ufmeuihbllkjqidjwuyu");
+    assert!(
+        msnap.candidates[1].text.ends_with("奇蛋物语"),
+        "expected embedded draft runner-up ending with 奇蛋物语, got {}",
+        msnap.candidates[1].text
+    );
+    assert!(msnap.candidates[1].is_synthetic_draft, "MohuZrm 10-char embedded draft should be synthesized");
+    assert!(
+        ms.handle_key(&eng_syn, KeyAction::SelectCandidate { index: 2 })
+            .committed
+            .as_deref()
+            .is_some_and(|c| c.ends_with("奇蛋物语"))
+    );
+    let ents = eng_syn
+        .user_store()
+        .lookup_personal_entities_with_half_life_ticks(&key_qd, 10_000);
+    let promoted_w = ents.iter().find(|(s, _, _)| s == "奇蛋物语").map(|(_, w, _)| *w).unwrap_or(0.0);
+    assert!(
+        promoted_w >= 3.99,
+        "synthesized embedded draft promotion must use >= 2.2-nat floor (weight >= 4.0), got {promoted_w:.3}"
+    );
+    assert!(
+        type_keys(&mut Session::new(mcfg.clone()), &eng_syn, "ufmeuihbllkjqidjwuyu").candidates[0]
+            .text
+            .ends_with("奇蛋物语")
+    );
+    assert_eq!(
+        type_keys(&mut Session::new(mcfg), &eng_syn, "qidjwuyu").candidates[0].text,
+        "奇蛋物语"
+    );
+    ms.handle_key(&eng_syn, KeyAction::Backspace);
+    assert!(
+        eng_syn
+            .user_store()
+            .lookup_personal_entities_with_half_life_ticks(&key_qd, 10_000)
+            .is_empty()
+    );
+    assert!(eng_syn.user_store().has_active_draft_phrase(&key_qd, "奇蛋物语"));
+}
+
+/// Step 1 E2E Scenario 3: MohuZrm long-sentence overlapping Smart Amend (`我想吃差价新卷` -> pin `茶` + `夹`)
+/// coalesces into a single 4-char entity `mohu_zrm:iajwxnjr -> 茶夹心卷`, emits zero 3-char fragments
+/// and zero transient `加薪卷` negative feedback, and rolls back atomically on Backspace.
+#[test]
+fn step1_e2e_s3_mohu_overlapping_smart_amend_merge_and_no_transient_reject() {
+    let mohu_yaml = concat!(
+        "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+        "我\t900000\twotu\n想\t900000\txdeq\n吃\t900000\tiide\n",
+        "差\t800000\tiagu\n茶\t600000\tialj\n",
+        "价\t800000\tjwjj\n加\t750000\tjwsd\n夹\t500000\tjwhh\n",
+        "新\t800000\txnie\n薪\t700000\txnlc\n心\t750000\txnhx\n",
+        "卷\t800000\tjrhh\n",
+        "太\t800000\ttlmi\n大\t800000\tdamd\n了\t900000\tlerl\n",
+        "赚\t800000\tvroh\n取\t800000\tquqr\n",
+    );
+    let mohu_lm = concat!(
+        "U\t我\t-3.5\nU\t想\t-4.0\nU\t吃\t-4.5\nU\t差\t-4.5\nU\t茶\t-5.5\n",
+        "U\t价\t-4.5\nU\t加\t-4.8\nU\t夹\t-6.5\nU\t新\t-4.5\nU\t薪\t-5.5\nU\t心\t-4.8\nU\t卷\t-7.5\n",
+        "U\t太\t-4.0\nU\t大\t-4.0\nU\t了\t-3.0\nU\t赚\t-4.5\nU\t取\t-4.5\n",
+        "B\t我想\t-1.0\nB\t想吃\t-1.0\nB\t吃差\t-1.8\nB\t差价\t-0.8\nB\t价新\t-1.5\n",
+        "B\t茶加\t-1.2\nB\t加薪\t-0.8\nB\t夹心\t-0.8\nB\t太大\t-1.0\nB\t大了\t-1.0\nB\t赚取\t-1.0\n",
+        "W\t我想\t2.0\nW\t想吃\t2.0\nW\t差价\t2.5\nW\t加薪\t2.5\nW\t夹心\t2.0\nW\t太大\t2.0\nW\t赚取\t2.0\n",
+    );
+    let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+    let cfg = DecodeConfig { page_size: 9, enable_smart_amend: true, ..mohu_cfg() };
+    let mut s = Session::new(cfg.clone());
+    let init = type_keys(&mut s, &eng, "woxdiiiajwxnjr");
+    assert_eq!(init.candidates[0].text, "我想吃差价新卷");
+
+    s.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 3 });
+    s.handle_key(&eng, KeyAction::Char { ch: 'l' });
+    let mid = s.handle_key(&eng, KeyAction::Char { ch: 'j' });
+    assert_eq!(mid.candidates[0].text, "我想吃茶加薪卷");
+    s.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 4 });
+    s.handle_key(&eng, KeyAction::Char { ch: 'h' });
+    let after_pins = s.handle_key(&eng, KeyAction::Char { ch: 'h' });
+    assert_eq!(after_pins.candidates[0].text, "我想吃茶夹心卷");
+    assert_eq!(
+        s.handle_key(&eng, KeyAction::Space).committed.as_deref(),
+        Some("我想吃茶夹心卷")
+    );
+
+    let k4 = format!("{MOHU_ZRM_CODE_PREFIX}iajwxnjr");
+    let k3a = format!("{MOHU_ZRM_CODE_PREFIX}iajwxn");
+    let k3b = format!("{MOHU_ZRM_CODE_PREFIX}jwxnjr");
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks(&k4, 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "茶夹心卷")
+    );
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&k3a, 10_000).is_empty());
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&k3b, 10_000).is_empty());
+
+    let sync = eng.export_sync_snapshot();
+    assert!(
+        sync.negative_feedback
+            .iter()
+            .any(|nf| nf.raw_code == k4 && nf.rejected_surface == "差价新卷" && nf.preferred_surface == "茶夹心卷")
+    );
+    assert!(
+        sync.negative_feedback
+            .iter()
+            .all(|nf| !nf.rejected_surface.contains("加薪")),
+        "transient intermediate `加薪卷` must never enter negative_feedback"
+    );
+
+    assert_eq!(
+        type_keys(&mut Session::new(cfg.clone()), &eng, "woxdiiiajwxnjr").candidates[0].text,
+        "我想吃茶夹心卷"
+    );
+    // Anti-hijack: `差价太大了` / `赚取差价` remain unhijacked.
+    assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "iajwtldale").candidates[0].text, "差价太大了");
+    assert_eq!(type_keys(&mut Session::new(cfg), &eng, "vrquiajw").candidates[0].text, "赚取差价");
+
+    // Atomic Backspace rollback.
+    for _ in 0..7 {
+        s.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&k4, 10_000).is_empty());
+    assert!(eng.export_sync_snapshot().negative_feedback.is_empty());
+}
+
+/// Step 1 E2E Scenario 4: MohuZrm partial-tail retype (`抹茶加新卷` `<BS>×3` -> `夹心卷`)
+/// absorbs isolated `卷` via Rule 2 into 3-char `mohu_zrm:jwxnjr -> 夹心卷`, flips `抹茶夹心卷` to `#1`,
+/// and rolls back atomically on Backspace.
+#[test]
+fn step1_e2e_s4_mohu_partial_tail_retype_rule2_absorb_juan() {
+    let mohu_yaml = concat!(
+        "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+        "抹\t900000\tmouf\n茶\t900000\tialj\n",
+        "加\t900000\tjwsd\n夹\t500000\tjwhh\n",
+        "新\t900000\txnie\n心\t500000\txnhx\n",
+        "卷\t900000\tjrhh\n",
+    );
+    let mohu_lm = concat!(
+        "U\t抹\t-4.0\nU\t茶\t-4.0\nU\t加\t-4.0\nU\t夹\t-5.5\nU\t新\t-4.0\nU\t心\t-5.5\nU\t卷\t-7.5\n",
+        "B\t抹茶\t-1.0\nB\t加新\t-1.2\nB\t夹心\t-1.5\n",
+        "W\t抹茶\t2.0\nW\t夹心\t1.5\n",
+    );
+    let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+    let cfg = mohu_cfg();
+    let mut s = Session::new(cfg.clone());
+    assert_eq!(type_keys(&mut s, &eng, "moiajwxnjr").candidates[0].text, "抹茶加新卷");
+    s.handle_key(&eng, KeyAction::Space);
+    for _ in 0..3 {
+        s.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert_eq!(type_keys(&mut s, &eng, "jwhhxnhxjrhh").candidates[0].text, "夹心卷");
+    assert_eq!(s.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("夹心卷"));
+
+    let k3 = format!("{MOHU_ZRM_CODE_PREFIX}jwxnjr");
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks(&k3, 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "夹心卷"),
+        "Rule 2 must absorb isolated `卷` into 3-char entity `mohu_zrm:jwxnjr -> 夹心卷`"
+    );
+    assert_eq!(
+        type_keys(&mut Session::new(cfg), &eng, "moiajwxnjr").candidates[0].text,
+        "抹茶夹心卷"
+    );
+
+    for _ in 0..3 {
+        s.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&k3, 10_000).is_empty());
+}
+
+/// Step 1 E2E Scenario 5: Tiger 2-code `花... -> 茶夹心卷` allows 3+ char entity while keeping
+/// standalone `lj` strictly `#1 花` and `jx` strictly `#1 你` (with `jx:您` iron-guarded at all lengths).
+#[test]
+fn step1_e2e_s5_tiger_2code_3plus_entity_guard_and_lj_jx_invariants() {
+    let Some((eng, _tmp)) = load_real_3gram_temp_engine("step1_s5") else {
+        return;
+    };
+    let cfg = tiger_cfg();
+    let mut s = Session::new(cfg.clone());
+    let init = type_keys(&mut s, &eng, "ljhhhxhh");
+    assert!(init.candidates[0].text.starts_with('花') && init.candidates[0].text != "茶夹心卷");
+    s.handle_key(&eng, KeyAction::Space);
+    for _ in 0..4 {
+        s.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert_eq!(type_keys(&mut s, &eng, "ljehhbhxhhz").candidates[0].text, "茶夹心卷");
+    s.handle_key(&eng, KeyAction::Space);
+
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks("ljhhhxhh", 10_000)
+            .iter()
+            .any(|(surf, _, _)| surf == "茶夹心卷")
+    );
+    assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "ljhhhxhh").candidates[0].text, "茶夹心卷");
+    assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "lj").candidates[0].text, "花");
+    assert_eq!(type_keys(&mut Session::new(cfg.clone()), &eng, "jx").candidates[0].text, "你");
+
+    // `Tiger jx:您` iron guard blocks even 4-char retype `jxhhhxhh -> 您夹心卷`.
+    let mut s_jx = Session::new(cfg.clone());
+    type_keys(&mut s_jx, &eng, "jxhhhxhh");
+    s_jx.handle_key(&eng, KeyAction::Space);
+    for _ in 0..4 {
+        s_jx.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert_eq!(type_keys(&mut s_jx, &eng, "jxyhhhbhxhhz").candidates[0].text, "您夹心卷");
+    s_jx.handle_key(&eng, KeyAction::Space);
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks("jxhhhxhh", 10_000)
+            .is_empty(),
+        "Tiger jx:您 must remain blocked at 4-char entity length"
+    );
+    assert_eq!(type_keys(&mut Session::new(cfg), &eng, "jx").candidates[0].text, "你");
+}
+
+/// Step 1 E2E Scenario 6: Anti-hijack iron rules (`编辑码表`, `费尽千辛万苦`, `今天去买马标` not
+/// absorbing `去买马标`, `丹霞地貌` 0 hijacks) + `PrefixReuse` incremental vs cold bit-exact parity.
+#[test]
+fn step1_e2e_s6_anti_hijack_iron_rules_and_prefix_reuse_bit_exact() {
+    let Some((eng, _tmp)) = load_real_3gram_temp_engine("step1_s6") else {
+        return;
+    };
+    let mcfg = DecodeConfig { page_size: 9, ..mohu_cfg() };
+    let tcfg = DecodeConfig { page_size: 9, ..tiger_cfg() };
+
+    // 1. `今天去买马标`: retype `码表 -> 马标` must store ONLY `mabc -> 马标`, never `qumlmabc -> 去买马标`.
+    let mut s_buy = Session::new(mcfg.clone());
+    assert_eq!(type_keys(&mut s_buy, &eng, "jntmqumlmabc").candidates[0].text, "今天去买码表");
+    s_buy.handle_key(&eng, KeyAction::Space);
+    for _ in 0..2 {
+        s_buy.handle_key(&eng, KeyAction::Backspace);
+    }
+    assert_eq!(type_keys(&mut s_buy, &eng, "manmbcef").candidates[0].text, "马标");
+    s_buy.handle_key(&eng, KeyAction::Space);
+    let k_mabc = format!("{MOHU_ZRM_CODE_PREFIX}mabc");
+    let k_qumlmabc = format!("{MOHU_ZRM_CODE_PREFIX}qumlmabc");
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks(&k_mabc, 10_000)
+            .iter()
+            .any(|(s, _, _)| s == "马标")
+    );
+    assert!(
+        eng.user_store()
+            .lookup_personal_entities_with_half_life_ticks(&k_qumlmabc, 10_000)
+            .is_empty(),
+        "must never absorb `去买` into `去买马标`"
+    );
+    // `编辑码表` remains 0 hijacks!
+    assert_eq!(type_keys(&mut Session::new(mcfg.clone()), &eng, "bmjimabc").candidates[0].text, "编辑码表");
+
+    // 2. Learning `费劲` must NEVER hijack `费尽千辛万苦`.
+    let k_fzjn = format!("{MOHU_ZRM_CODE_PREFIX}fzjn");
+    eng.user_store().record_personal_entity(&k_fzjn, "费劲", Some(5.0));
+    assert_eq!(
+        type_keys(&mut Session::new(mcfg.clone()), &eng, "fzjnqmxnwjku").candidates[0].text,
+        "费尽千辛万苦"
+    );
+
+    // 3. Learning `奇蛋` + `奇蛋物语` (Tiger & MohuZrm) must NEVER hijack `丹霞地貌` or `我很无语`.
+    eng.user_store().record_personal_entity("mztc", "奇蛋", Some(6.5));
+    eng.user_store().record_personal_entity("mztcqnsw", "奇蛋物语", Some(6.5));
+    assert_eq!(
+        type_keys(&mut Session::new(tcfg.clone()), &eng, "mztcgemu").candidates[0].text,
+        "丹霞地貌"
+    );
+    let k_mohu_qd = format!("{MOHU_ZRM_CODE_PREFIX}qidjwuyu");
+    eng.user_store().record_personal_entity(&k_mohu_qd, "奇蛋物语", Some(6.5));
+    assert_eq!(
+        type_keys(&mut Session::new(mcfg.clone()), &eng, "djxwdimk").candidates[0].text,
+        "丹霞地貌"
+    );
+    assert_eq!(
+        type_keys(&mut Session::new(mcfg.clone()), &eng, "wohfwuyu").candidates[0].text,
+        "我很无语"
+    );
+
+    // 4. PrefixReuse incremental vs cold bit-exact parity across multi-code projection & embedded drafts.
+    eng.user_store().record_personal_entity("ljhhhxhh", "茶夹心卷", Some(4.5));
+    eng.user_store().record_draft_or_promote_with_half_life_ticks("mztcqnsw", "奇蛋物语", Some(5.5), 10_000);
+    let k_m_chajuan = format!("{MOHU_ZRM_CODE_PREFIX}iajwxnjr");
+    eng.user_store().record_personal_entity(&k_m_chajuan, "茶夹心卷", Some(5.5));
+    assert_prefix_reuse_bit_exact(&eng, &tcfg, "tueqhdeljehhbhxhh");
+    assert_prefix_reuse_bit_exact(&eng, &tcfg, "jntkokjgahuqmztcqnsw");
+    assert_prefix_reuse_bit_exact(&eng, &mcfg, "woxdiiiajwxnjr");
+    assert_prefix_reuse_bit_exact(&eng, &mcfg, "ufmeuihbllkjqidjwuyu");
+}
+
+/// Step 1 real `TGRLM06-Max + TGRNN03-10L` end-to-end verification of both cross-worker seams:
+/// 1. Tiger 2-code 10-char Smart Amend (`jntkokjgahuqmztcqnsw`) -> 4-char draft -> 2nd `#2` -> `<2>` -> 3rd `#1` + `<BS>` undo;
+/// 2. MohuZrm synthesized embedded draft (`ufmeuihbllkjqidjwuyu<2>`) -> weight >= 4.0 -> standalone `qidjwuyu` `#1` + `<BS>` undo;
+/// 3. Standard Tiger `ljehhbhxhh<3>` -> canonical `ljhhhxhh` -> `ljehhbhxhh`/`ljhhhxhh`/`tueqhdeljehhbhxhh`/`ufeljehhbhxhh` `#1`.
+#[test]
+fn step1_real_tgrnn03_10l_seams_end_to_end() {
+    let data_dir = repo_data_dir();
+    if !data_dir.join("mohu_zrm.dict.yaml").is_file() {
+        return;
+    }
+    let find_model = |env_k: &str, name: &str| {
+        std::env::var(env_k)
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let p = data_dir.join(name);
+                p.is_file().then_some(p)
+            })
+    };
+    let (Some(fg), Some(nn)) = (
+        find_model("TIGER_FIVEGRAM_BIN", "tiger-fivegram-tgrlm06-max.bin"),
+        find_model("TIGER_NEURAL_BIN", "tiger-qwen3-tgrnn03-10l.tgrnn"),
+    ) else {
+        return;
+    };
+
+    let tmp = TempDirGuard::new("step1_real_10l");
+    let eng = Engine::load_from_dir_with_options(
+        &data_dir,
+        Some(&tmp.0),
+        ModelSelection::Path(&fg),
+        &[],
+        ModelSelection::Path(&nn),
+        &[],
+    )
+    .unwrap();
+    let tcfg = DecodeConfig { page_size: 9, enable_smart_amend: true, ..tiger_cfg() };
+    let mcfg = DecodeConfig { page_size: 9, enable_smart_amend: true, ..mohu_cfg() };
+
+    // Seam 1A: Tiger 2-code 10-char Smart Amend `丹->奇` -> Rule 3 draft -> 2nd `#2` -> `<2>` -> 3rd `#1` + `<BS>` undo.
+    let mut s1 = Session::new(tcfg.clone());
+    assert_eq!(type_keys(&mut s1, &eng, "jntkokjgahuqmztcqnsw").candidates[0].text, "什么时候来看丹霞物语");
+    s1.handle_key(&eng, KeyAction::Tab);
+    s1.handle_key(&eng, KeyAction::Char { ch: 'k' });
+    let pinned = s1.handle_key(&eng, KeyAction::SelectCandidate { index: 1 });
+    assert_eq!(pinned.candidates[0].text, "什么时候来看奇蛋物语");
+    assert_eq!(s1.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("什么时候来看奇蛋物语"));
+    assert!(eng.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+    let mut s2 = Session::new(tcfg.clone());
+    let snap2 = type_keys(&mut s2, &eng, "jntkokjgahuqmztcqnsw");
+    assert_eq!(snap2.candidates[0].text, "什么时候来看丹霞物语");
+    assert_eq!(snap2.candidates[1].text, "什么时候来看奇蛋物语");
+    assert_eq!(
+        s2.handle_key(&eng, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(),
+        Some("什么时候来看奇蛋物语")
+    );
+    assert_eq!(type_keys(&mut Session::new(tcfg.clone()), &eng, "jntkokjgahuqmztcqnsw").candidates[0].text, "什么时候来看奇蛋物语");
+    assert_eq!(type_keys(&mut Session::new(tcfg.clone()), &eng, "jafmahuqmztcqnsw").candidates[0].text, "今天来看奇蛋物语");
+    assert_eq!(type_keys(&mut Session::new(tcfg.clone()), &eng, "mztcqnsw").candidates[0].text, "奇蛋物语");
+    assert_eq!(type_keys(&mut Session::new(tcfg.clone()), &eng, "mztcgemu").candidates[0].text, "丹霞地貌");
+    assert_prefix_reuse_bit_exact(&eng, &tcfg, "jntkokjgahuqmztcqnsw");
+    s2.handle_key(&eng, KeyAction::Backspace);
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks("mztcqnsw", 10_000).is_empty());
+    assert!(eng.user_store().has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+
+    // Seam 1B: MohuZrm synthesized embedded draft promotion (`is_synthetic_draft`) flips both long & standalone.
+    let mut ms_stage = Session::new(mcfg.clone());
+    assert_eq!(type_keys(&mut ms_stage, &eng, "qimzdjtcwuqnyusw").candidates[0].text, "奇蛋物语");
+    ms_stage.handle_key(&eng, KeyAction::Space);
+    let mut ms2 = Session::new(mcfg.clone());
+    let msnap2 = type_keys(&mut ms2, &eng, "ufmeuihbllkjqidjwuyu");
+    assert_eq!(msnap2.candidates[1].text, "什么时候来看奇蛋物语");
+    assert!(msnap2.candidates[1].is_synthetic_draft);
+    assert_eq!(ms2.handle_key(&eng, KeyAction::SelectCandidate { index: 2 }).committed.as_deref(), Some("什么时候来看奇蛋物语"));
+    assert_eq!(type_keys(&mut Session::new(mcfg.clone()), &eng, "ufmeuihbllkjqidjwuyu").candidates[0].text, "什么时候来看奇蛋物语");
+    assert_eq!(type_keys(&mut Session::new(mcfg.clone()), &eng, "qidjwuyu").candidates[0].text, "奇蛋物语");
+    assert_prefix_reuse_bit_exact(&eng, &mcfg, "ufmeuihbllkjqidjwuyu");
+    ms2.handle_key(&eng, KeyAction::Backspace);
+    let key_mqd = format!("{MOHU_ZRM_CODE_PREFIX}qidjwuyu");
+    assert!(eng.user_store().lookup_personal_entities_with_half_life_ticks(&key_mqd, 10_000).is_empty());
+    assert!(eng.user_store().has_active_draft_phrase(&key_mqd, "奇蛋物语"));
+
+    // Seam 2: Standard Tiger `ljehhbhxhh<3>` -> canonical `ljhhhxhh` -> std/2code/long-sentence `#1`.
+    let mut st = Session::new(tcfg.clone());
+    let st_snap = type_keys(&mut st, &eng, "ljehhbhxhh");
+    let pick_cj = st_snap.candidates.iter().position(|c| c.text == "茶夹心卷").unwrap();
+    assert_eq!(st.handle_key(&eng, KeyAction::SelectCandidate { index: pick_cj + 1 }).committed.as_deref(), Some("茶夹心卷"));
+    for (keys, exp) in [
+        ("ljehhbhxhh", "茶夹心卷"),
+        ("ljhhhxhh", "茶夹心卷"),
+        ("tueqhdeljehhbhxhh", "我想吃茶夹心卷"),
+        ("ufeljehhbhxhh", "抹茶夹心卷"),
+        ("lj", "花"),
+    ] {
+        assert_eq!(type_keys(&mut Session::new(tcfg.clone()), &eng, keys).candidates[0].text, exp);
+    }
+    assert_prefix_reuse_bit_exact(&eng, &tcfg, "tueqhdeljehhbhxhh");
+}
