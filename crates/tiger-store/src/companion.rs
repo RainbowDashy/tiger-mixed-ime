@@ -202,19 +202,6 @@ impl CompanionAssets {
         }
     }
 
-    pub fn load_from_dir_with_counts(data_dir: &Path, pinyin: usize, symbols: usize) -> Self {
-        if pinyin == 0 && data_dir.join("pinyin_lookup.tsv").is_file() {
-            return Self::load_from_dir(data_dir);
-        }
-        Self {
-            embedded: None,
-            data_dir: Some(data_dir.to_path_buf()),
-            override_mask: OV_ALL,
-            parsed: OnceLock::new(),
-            counts: OnceLock::from((pinyin, symbols)),
-        }
-    }
-
     /// Mount zero-copy `TGRCMP01` companion tables directly from a shared backing buffer.
     pub fn from_compiled_slice(
         bytes: SharedBytes,
@@ -306,25 +293,6 @@ impl CompanionAssets {
         }
     }
 
-    /// Encode raw TSV contents into a compact zero-copy `TGRCMP01` binary blob, returning
-    /// `(blob_bytes, pinyin_entry_count, quick_symbol_count)`.
-    pub fn encode_from_strs(
-        roots_tsv: &str,
-        quick_symbols_tsv: &str,
-        pinyin_tsv: &str,
-    ) -> Result<(Vec<u8>, usize, usize), String> {
-        let source_hashes = [
-            if roots_tsv.is_empty() { 0 } else { hash_bytes_nonzero(roots_tsv.as_bytes()) },
-            if pinyin_tsv.is_empty() { 0 } else { hash_bytes_nonzero(pinyin_tsv.as_bytes()) },
-            if quick_symbols_tsv.is_empty() {
-                0
-            } else {
-                hash_bytes_nonzero(quick_symbols_tsv.as_bytes())
-            },
-        ];
-        encode_companion_blob(roots_tsv, quick_symbols_tsv, pinyin_tsv, source_hashes)
-    }
-
     /// Encode raw TSV contents with explicit per-file `[roots, pinyin, symbols]` content hashes.
     pub fn encode_from_strs_with_hashes(
         roots_tsv: &str,
@@ -403,16 +371,6 @@ impl CompanionAssets {
         self.parsed().format_tiger_annotation(text)
     }
 
-    pub fn lookup_pinyin(&self, query: &str, limit: usize) -> Vec<PinyinCandidate> {
-        if self.override_mask & OV_PINYIN == 0 {
-            return self.embedded.as_ref().map_or_else(Vec::new, |m| {
-                m.lookup_pinyin_impl(query, limit, limit, |t| self.format_tiger_annotation(t))
-            });
-        }
-        self.parsed()
-            .lookup_pinyin_impl(query, limit, limit, |t| self.format_tiger_annotation(t))
-    }
-
     pub fn lookup_pinyin_all_exact(
         &self,
         query: &str,
@@ -420,12 +378,12 @@ impl CompanionAssets {
     ) -> Vec<PinyinCandidate> {
         if self.override_mask & OV_PINYIN == 0 {
             return self.embedded.as_ref().map_or_else(Vec::new, |m| {
-                m.lookup_pinyin_impl(query, usize::MAX, fallback_limit, |t| {
+                lookup_pinyin_impl(m.as_ref(), query, usize::MAX, fallback_limit, |t| {
                     self.format_tiger_annotation(t)
                 })
             });
         }
-        self.parsed().lookup_pinyin_impl(query, usize::MAX, fallback_limit, |t| {
+        lookup_pinyin_impl(self.parsed(), query, usize::MAX, fallback_limit, |t| {
             self.format_tiger_annotation(t)
         })
     }
@@ -2069,169 +2027,6 @@ impl MappedCompanion {
         Vec::new()
     }
 
-    fn lookup_pinyin_impl(
-        &self,
-        query: &str,
-        exact_limit: usize,
-        fallback_limit: usize,
-        annotate: impl Fn(&str) -> String,
-    ) -> Vec<PinyinCandidate> {
-        if exact_limit == 0 && fallback_limit == 0 {
-            return Vec::new();
-        }
-        let Some((clean, explicit_parts)) = normalize_pinyin_query(query) else {
-            return Vec::new();
-        };
-        let has_explicit_parts = !explicit_parts.is_empty();
-
-        let (exact_rows, mut prefix_rows) = self.scan_exact_and_prefix(&clean, true);
-        let cap_hint = exact_rows
-            .len()
-            .min(exact_limit)
-            .max(fallback_limit.min(32));
-        let mut results: Vec<PinyinCandidate> = Vec::with_capacity(cap_hint);
-        let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint.saturating_mul(2));
-
-        let push_row = |rec: &DecodedPinyinRow,
-                        cap: usize,
-                        res: &mut Vec<PinyinCandidate>,
-                        seen: &mut HashSet<String>| {
-            if res.len() < cap && seen.insert(rec.text.clone()) {
-                res.push(PinyinCandidate {
-                    text: rec.text.clone(),
-                    pinyin: rec.pinyin.clone(),
-                    tone_pinyin: rec.tone_pinyin.clone(),
-                    weight: rec.weight,
-                    tiger_hint: annotate(&rec.text),
-                });
-            }
-        };
-
-        if has_explicit_parts {
-            let expected = explicit_parts.len() as u16;
-            for rec in exact_rows.iter().filter(|r| r.char_len == expected) {
-                push_row(rec, exact_limit, &mut results, &mut seen);
-                if results.len() >= exact_limit {
-                    return results;
-                }
-            }
-        }
-        for rec in &exact_rows {
-            push_row(rec, exact_limit, &mut results, &mut seen);
-            if results.len() >= exact_limit {
-                return results;
-            }
-        }
-        if results.len() >= fallback_limit {
-            return results;
-        }
-
-        prefix_rows.sort_by(|a, b| b.weight.cmp(&a.weight));
-        for rec in &prefix_rows {
-            push_row(rec, fallback_limit, &mut results, &mut seen);
-            if results.len() >= fallback_limit {
-                return results;
-            }
-        }
-
-        if exact_rows.len() < 3 && results.len() < fallback_limit {
-            let segmented = if (2..=4).contains(&explicit_parts.len())
-                && explicit_parts.iter().all(|p| self.is_valid_syllable(p))
-            {
-                Some(explicit_parts)
-            } else {
-                segment_pinyin_pred(&clean, |s| self.is_valid_syllable(s))
-                    .filter(|s| (2..=4).contains(&s.len()))
-            };
-            if let Some(syls) = segmented {
-                let first_cands = self.single_char_records_for_syl(&syls[0]);
-                if let Some(composed) =
-                    self.synthesize_composed_candidate(&syls, &first_cands, &clean, &annotate)
-                {
-                    if seen.insert(composed.text.clone()) {
-                        results.push(composed);
-                    }
-                }
-                for rec in first_cands.iter().take(6) {
-                    if results.len() >= fallback_limit {
-                        break;
-                    }
-                    push_row(rec, fallback_limit, &mut results, &mut seen);
-                }
-            }
-        }
-
-        if results.len() < fallback_limit && clean.len() >= 2 && !has_explicit_parts {
-            let abbr_hits = self.lookup_abbr_indices(&clean);
-            for rec_idx in abbr_hits {
-                if results.len() >= fallback_limit {
-                    break;
-                }
-                if let Some(rec) = self.decode_pinyin_by_index(rec_idx as usize) {
-                    push_row(&rec, fallback_limit, &mut results, &mut seen);
-                }
-            }
-        }
-        results
-    }
-
-    fn synthesize_composed_candidate(
-        &self,
-        syls: &[String],
-        first_cands: &[DecodedPinyinRow],
-        clean_pinyin: &str,
-        annotate: &impl Fn(&str) -> String,
-    ) -> Option<PinyinCandidate> {
-        let mut composed_text = String::new();
-        let mut composed_tones = Vec::with_capacity(syls.len());
-        let mut min_weight = u64::MAX;
-
-        for (pos, syl) in syls.iter().enumerate() {
-            let owned_cands;
-            let candidates: &[DecodedPinyinRow] = if pos == 0 {
-                first_cands
-            } else {
-                owned_cands = self.single_char_records_for_syl(syl);
-                &owned_cands
-            };
-            if candidates.is_empty() {
-                return None;
-            }
-            let chosen = candidates
-                .iter()
-                .find(|rec| {
-                    primary_toneless_reading(&rec.tone_pinyin).is_some_and(|p| p == syl.as_str())
-                        && !(pos > 0 && is_modal_particle(&rec.text))
-                })
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|rec| !(pos > 0 && is_modal_particle(&rec.text)))
-                })
-                .unwrap_or(&candidates[0]);
-
-            composed_text.push_str(&chosen.text);
-            composed_tones.push(
-                chosen
-                    .tone_pinyin
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(&chosen.pinyin)
-                    .to_string(),
-            );
-            min_weight = min_weight.min(chosen.weight);
-        }
-
-        let tiger_hint = annotate(&composed_text);
-        Some(PinyinCandidate {
-            text: composed_text,
-            pinyin: clean_pinyin.to_string(),
-            tone_pinyin: composed_tones.join(" "),
-            weight: (min_weight / 2).max(1),
-            tiger_hint,
-        })
-    }
-
     fn lookup_symbols(
         &self,
         trigger_prefix: &str,
@@ -2602,130 +2397,6 @@ impl ParsedCompanion {
         format_tiger_annotation_with(text, |ch| self.roots.get(&ch).cloned())
     }
 
-    fn lookup_pinyin_impl(
-        &self,
-        query: &str,
-        exact_limit: usize,
-        fallback_limit: usize,
-        annotate: impl Fn(&str) -> String,
-    ) -> Vec<PinyinCandidate> {
-        if exact_limit == 0 && fallback_limit == 0 {
-            return Vec::new();
-        }
-        let Some((clean, explicit_parts)) = normalize_pinyin_query(query) else {
-            return Vec::new();
-        };
-
-        let exact_start = self
-            .pinyin_entries
-            .partition_point(|e| e.pinyin(&self.arena) < clean.as_str());
-        let exact_end = self.pinyin_entries[exact_start..]
-            .partition_point(|e| e.pinyin(&self.arena) == clean.as_str())
-            + exact_start;
-        let exact_slice = &self.pinyin_entries[exact_start..exact_end];
-
-        let cap_hint = exact_slice
-            .len()
-            .min(exact_limit)
-            .max(fallback_limit.min(32));
-        let mut results: Vec<PinyinCandidate> = Vec::with_capacity(cap_hint);
-        let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint * 2);
-        let push_rec = |rec: &PinyinRecord,
-                        cap: usize,
-                        res: &mut Vec<PinyinCandidate>,
-                        seen: &mut HashSet<String>| {
-            if res.len() < cap && seen.insert(rec.text(&self.arena).to_string()) {
-                res.push(self.to_pinyin_candidate(rec, &annotate));
-            }
-        };
-
-        if !explicit_parts.is_empty() {
-            let expected = explicit_parts.len() as u16;
-            for rec in exact_slice.iter().filter(|r| r.char_len == expected) {
-                push_rec(rec, exact_limit, &mut results, &mut seen);
-                if results.len() >= exact_limit {
-                    return results;
-                }
-            }
-        }
-        for rec in exact_slice {
-            push_rec(rec, exact_limit, &mut results, &mut seen);
-            if results.len() >= exact_limit {
-                return results;
-            }
-        }
-        if results.len() >= fallback_limit {
-            return results;
-        }
-
-        let mut prefix_indices: Vec<usize> = self.pinyin_entries[exact_end..]
-            .iter()
-            .take_while(|rec| rec.pinyin(&self.arena).starts_with(&clean))
-            .enumerate()
-            .map(|(off, _)| exact_end + off)
-            .collect();
-        prefix_indices
-            .sort_by(|&a, &b| self.pinyin_entries[b].weight.cmp(&self.pinyin_entries[a].weight));
-        for idx in prefix_indices {
-            push_rec(&self.pinyin_entries[idx], fallback_limit, &mut results, &mut seen);
-            if results.len() >= fallback_limit {
-                return results;
-            }
-        }
-
-        if exact_slice.len() < 3 && results.len() < fallback_limit {
-            let segmented = if (2..=4).contains(&explicit_parts.len())
-                && explicit_parts
-                    .iter()
-                    .all(|p| self.valid_syllables.contains(p.as_str()))
-            {
-                Some(explicit_parts.clone())
-            } else {
-                segment_pinyin(&clean, &self.valid_syllables)
-                    .filter(|s| (2..=4).contains(&s.len()))
-            };
-            if let Some(syls) = segmented {
-                if let Some(composed) =
-                    self.synthesize_composed_candidate(&syls, &clean, &annotate)
-                {
-                    if seen.insert(composed.text.clone()) {
-                        results.push(composed);
-                    }
-                }
-                if let Some(first_indices) = self.single_char_by_syl.get(&syls[0]) {
-                    for &idx in first_indices.iter().take(6) {
-                        if results.len() >= fallback_limit {
-                            break;
-                        }
-                        push_rec(
-                            &self.pinyin_entries[idx as usize],
-                            fallback_limit,
-                            &mut results,
-                            &mut seen,
-                        );
-                    }
-                }
-            }
-        }
-
-        if results.len() < fallback_limit && clean.len() >= 2 && explicit_parts.is_empty() {
-            if let Some(abbr_hits) = self.abbr_index.get(&clean) {
-                for &idx in abbr_hits {
-                    if results.len() >= fallback_limit {
-                        break;
-                    }
-                    push_rec(
-                        &self.pinyin_entries[idx as usize],
-                        fallback_limit,
-                        &mut results,
-                        &mut seen,
-                    );
-                }
-            }
-        }
-        results
-    }
-
     pub fn lookup_symbols(
         &self,
         trigger_prefix: &str,
@@ -2735,72 +2406,222 @@ impl ParsedCompanion {
         lookup_symbols_with_slice(trigger_prefix, custom, &self.quick_symbols, limit)
     }
 
-    fn to_pinyin_candidate(
-        &self,
-        rec: &PinyinRecord,
-        annotate: &impl Fn(&str) -> String,
-    ) -> PinyinCandidate {
-        PinyinCandidate {
-            text: rec.text(&self.arena).to_string(),
+    fn record_to_row(&self, rec: &PinyinRecord) -> DecodedPinyinRow {
+        DecodedPinyinRow {
             pinyin: rec.pinyin(&self.arena).to_string(),
-            tone_pinyin: rec.tone_pinyin(&self.arena).to_string(),
+            text: rec.text(&self.arena).to_string(),
             weight: rec.weight,
-            tiger_hint: annotate(rec.text(&self.arena)),
+            tone_pinyin: rec.tone_pinyin(&self.arena).to_string(),
+            char_len: rec.char_len,
         }
     }
+}
 
-    fn synthesize_composed_candidate(
-        &self,
-        syls: &[String],
-        clean_pinyin: &str,
-        annotate: &impl Fn(&str) -> String,
-    ) -> Option<PinyinCandidate> {
-        let mut composed_text = String::new();
-        let mut composed_tones = Vec::with_capacity(syls.len());
-        let mut min_weight = u64::MAX;
+trait PinyinRowSource {
+    fn scan_exact_and_prefix_rows(&self, clean: &str) -> (Vec<DecodedPinyinRow>, Vec<DecodedPinyinRow>);
+    fn has_valid_syllable(&self, syl: &str) -> bool;
+    fn single_char_rows(&self, syl: &str) -> Vec<DecodedPinyinRow>;
+    fn abbr_rows(&self, clean: &str) -> Vec<DecodedPinyinRow>;
+}
 
-        for (pos, syl) in syls.iter().enumerate() {
-            let candidates = self.single_char_by_syl.get(syl)?;
-            if candidates.is_empty() {
-                return None;
+impl PinyinRowSource for MappedCompanion {
+    fn scan_exact_and_prefix_rows(&self, clean: &str) -> (Vec<DecodedPinyinRow>, Vec<DecodedPinyinRow>) {
+        self.scan_exact_and_prefix(clean, true)
+    }
+    fn has_valid_syllable(&self, syl: &str) -> bool {
+        self.is_valid_syllable(syl)
+    }
+    fn single_char_rows(&self, syl: &str) -> Vec<DecodedPinyinRow> {
+        self.single_char_records_for_syl(syl)
+    }
+    fn abbr_rows(&self, clean: &str) -> Vec<DecodedPinyinRow> {
+        self.lookup_abbr_indices(clean)
+            .into_iter()
+            .filter_map(|idx| self.decode_pinyin_by_index(idx as usize))
+            .collect()
+    }
+}
+
+impl PinyinRowSource for ParsedCompanion {
+    fn scan_exact_and_prefix_rows(&self, clean: &str) -> (Vec<DecodedPinyinRow>, Vec<DecodedPinyinRow>) {
+        let exact_start = self.pinyin_entries.partition_point(|e| e.pinyin(&self.arena) < clean);
+        let exact_end = self.pinyin_entries[exact_start..]
+            .partition_point(|e| e.pinyin(&self.arena) == clean)
+            + exact_start;
+        let exact = self.pinyin_entries[exact_start..exact_end]
+            .iter()
+            .map(|r| self.record_to_row(r))
+            .collect();
+        let prefix = self.pinyin_entries[exact_end..]
+            .iter()
+            .take_while(|r| r.pinyin(&self.arena).starts_with(clean))
+            .map(|r| self.record_to_row(r))
+            .collect();
+        (exact, prefix)
+    }
+    fn has_valid_syllable(&self, syl: &str) -> bool {
+        self.valid_syllables.contains(syl)
+    }
+    fn single_char_rows(&self, syl: &str) -> Vec<DecodedPinyinRow> {
+        self.single_char_by_syl
+            .get(syl)
+            .map(|idxs| idxs.iter().map(|&i| self.record_to_row(&self.pinyin_entries[i as usize])).collect())
+            .unwrap_or_default()
+    }
+    fn abbr_rows(&self, clean: &str) -> Vec<DecodedPinyinRow> {
+        self.abbr_index
+            .get(clean)
+            .map(|idxs| idxs.iter().map(|&i| self.record_to_row(&self.pinyin_entries[i as usize])).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn lookup_pinyin_impl<S: PinyinRowSource>(
+    src: &S,
+    query: &str,
+    exact_limit: usize,
+    fallback_limit: usize,
+    annotate: impl Fn(&str) -> String,
+) -> Vec<PinyinCandidate> {
+    if exact_limit == 0 && fallback_limit == 0 {
+        return Vec::new();
+    }
+    let Some((clean, explicit_parts)) = normalize_pinyin_query(query) else {
+        return Vec::new();
+    };
+    let has_explicit_parts = !explicit_parts.is_empty();
+
+    let (exact_rows, mut prefix_rows) = src.scan_exact_and_prefix_rows(&clean);
+    let cap_hint = exact_rows.len().min(exact_limit).max(fallback_limit.min(32));
+    let mut results: Vec<PinyinCandidate> = Vec::with_capacity(cap_hint);
+    let mut seen: HashSet<String> = HashSet::with_capacity(cap_hint.saturating_mul(2));
+
+    let push_row = |rec: &DecodedPinyinRow, cap: usize, res: &mut Vec<PinyinCandidate>, seen: &mut HashSet<String>| {
+        if res.len() < cap && seen.insert(rec.text.clone()) {
+            res.push(PinyinCandidate {
+                text: rec.text.clone(),
+                pinyin: rec.pinyin.clone(),
+                tone_pinyin: rec.tone_pinyin.clone(),
+                weight: rec.weight,
+                tiger_hint: annotate(&rec.text),
+            });
+        }
+    };
+
+    if has_explicit_parts {
+        let expected = explicit_parts.len() as u16;
+        for rec in exact_rows.iter().filter(|r| r.char_len == expected) {
+            push_row(rec, exact_limit, &mut results, &mut seen);
+            if results.len() >= exact_limit {
+                return results;
             }
-            let chosen_idx = candidates
-                .iter()
-                .copied()
-                .find(|&idx| {
-                    let rec = &self.pinyin_entries[idx as usize];
-                    primary_toneless_reading(rec.tone_pinyin(&self.arena))
-                        .is_some_and(|p| p == syl.as_str())
-                        && !(pos > 0 && is_modal_particle(rec.text(&self.arena)))
-                })
-                .or_else(|| {
-                    candidates.iter().copied().find(|&idx| {
-                        !(pos > 0 && is_modal_particle(self.pinyin_entries[idx as usize].text(&self.arena)))
-                    })
-                })
-                .unwrap_or(candidates[0]);
-
-            let rec = &self.pinyin_entries[chosen_idx as usize];
-            composed_text.push_str(rec.text(&self.arena));
-            composed_tones.push(
-                rec.tone_pinyin(&self.arena)
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(rec.pinyin(&self.arena))
-                    .to_string(),
-            );
-            min_weight = min_weight.min(rec.weight);
         }
-
-        let tiger_hint = annotate(&composed_text);
-        Some(PinyinCandidate {
-            text: composed_text,
-            pinyin: clean_pinyin.to_string(),
-            tone_pinyin: composed_tones.join(" "),
-            weight: (min_weight / 2).max(1),
-            tiger_hint,
-        })
     }
+    for rec in &exact_rows {
+        push_row(rec, exact_limit, &mut results, &mut seen);
+        if results.len() >= exact_limit {
+            return results;
+        }
+    }
+    if results.len() >= fallback_limit {
+        return results;
+    }
+
+    prefix_rows.sort_by(|a, b| b.weight.cmp(&a.weight));
+    for rec in &prefix_rows {
+        push_row(rec, fallback_limit, &mut results, &mut seen);
+        if results.len() >= fallback_limit {
+            return results;
+        }
+    }
+
+    if exact_rows.len() < 3 && results.len() < fallback_limit {
+        let segmented = if (2..=4).contains(&explicit_parts.len())
+            && explicit_parts.iter().all(|p| src.has_valid_syllable(p))
+        {
+            Some(explicit_parts)
+        } else {
+            segment_pinyin_pred(&clean, |s| src.has_valid_syllable(s))
+                .filter(|s| (2..=4).contains(&s.len()))
+        };
+        if let Some(syls) = segmented {
+            let first_cands = src.single_char_rows(&syls[0]);
+            if let Some(composed) = synthesize_composed_candidate(src, &syls, &first_cands, &clean, &annotate) {
+                if seen.insert(composed.text.clone()) {
+                    results.push(composed);
+                }
+            }
+            for rec in first_cands.iter().take(6) {
+                if results.len() >= fallback_limit {
+                    break;
+                }
+                push_row(rec, fallback_limit, &mut results, &mut seen);
+            }
+        }
+    }
+
+    if results.len() < fallback_limit && clean.len() >= 2 && !has_explicit_parts {
+        for rec in src.abbr_rows(&clean) {
+            if results.len() >= fallback_limit {
+                break;
+            }
+            push_row(&rec, fallback_limit, &mut results, &mut seen);
+        }
+    }
+    results
+}
+
+fn synthesize_composed_candidate<S: PinyinRowSource>(
+    src: &S,
+    syls: &[String],
+    first_cands: &[DecodedPinyinRow],
+    clean_pinyin: &str,
+    annotate: &impl Fn(&str) -> String,
+) -> Option<PinyinCandidate> {
+    let mut composed_text = String::new();
+    let mut composed_tones = Vec::with_capacity(syls.len());
+    let mut min_weight = u64::MAX;
+
+    for (pos, syl) in syls.iter().enumerate() {
+        let owned_cands;
+        let candidates: &[DecodedPinyinRow] = if pos == 0 {
+            first_cands
+        } else {
+            owned_cands = src.single_char_rows(syl);
+            &owned_cands
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        let chosen = candidates
+            .iter()
+            .find(|rec| {
+                primary_toneless_reading(&rec.tone_pinyin).is_some_and(|p| p == syl.as_str())
+                    && !(pos > 0 && is_modal_particle(&rec.text))
+            })
+            .or_else(|| candidates.iter().find(|rec| !(pos > 0 && is_modal_particle(&rec.text))))
+            .unwrap_or(&candidates[0]);
+
+        composed_text.push_str(&chosen.text);
+        composed_tones.push(
+            chosen
+                .tone_pinyin
+                .split_whitespace()
+                .next()
+                .unwrap_or(&chosen.pinyin)
+                .to_string(),
+        );
+        min_weight = min_weight.min(chosen.weight);
+    }
+
+    let tiger_hint = annotate(&composed_text);
+    Some(PinyinCandidate {
+        text: composed_text,
+        pinyin: clean_pinyin.to_string(),
+        tone_pinyin: composed_tones.join(" "),
+        weight: (min_weight / 2).max(1),
+        tiger_hint,
+    })
 }
 
 fn format_code_pair(short_code: &str, full_code: &str) -> String {
@@ -3194,6 +3015,15 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
 mod lazy_tests {
     use super::*;
 
+    fn encode_for_test(roots: &str, symbols: &str, pinyin: &str) -> (Vec<u8>, usize, usize) {
+        let h = [
+            if roots.is_empty() { 0 } else { CompanionAssets::content_hash(roots.as_bytes()) },
+            if pinyin.is_empty() { 0 } else { CompanionAssets::content_hash(pinyin.as_bytes()) },
+            if symbols.is_empty() { 0 } else { CompanionAssets::content_hash(symbols.as_bytes()) },
+        ];
+        CompanionAssets::encode_from_strs_with_hashes(roots, symbols, pinyin, h).unwrap()
+    }
+
     #[test]
     fn builtin_syllables_table_is_strictly_sorted() {
         assert!(BUILTIN_PINYIN_SYLLABLES.windows(2).all(|w| w[0] < w[1]));
@@ -3214,34 +3044,16 @@ mod lazy_tests {
         assert_eq!(lazy.pinyin_entry_count(), owned.pinyin_entry_count());
         assert_eq!(lazy.quick_symbol_count(), owned.quick_symbol_count());
         assert!(lazy.parsed.get().is_none());
-        let a = lazy.lookup_pinyin("nihao", 5);
-        let b = owned.lookup_pinyin("nihao", 5);
+        let a = lazy.lookup_pinyin_all_exact("nihao", 5);
+        let b = owned.lookup_pinyin_all_exact("nihao", 5);
         assert_eq!(
-            a.iter()
-                .map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint))
-                .collect::<Vec<_>>(),
-            b.iter()
-                .map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint))
-                .collect::<Vec<_>>()
+            a.iter().map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
+            b.iter().map(|c| (&c.text, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>()
         );
         assert!(lazy.parsed.get().is_some());
         assert_eq!(lazy.root_info('你').unwrap().full_code, "jxy");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn cached_counts_do_not_open_companion_files() {
-        let lazy = CompanionAssets::load_from_dir_with_counts(
-            Path::new("/nonexistent/tiger-companion"),
-            123,
-            456,
-        );
-        assert_eq!(
-            (lazy.pinyin_entry_count(), lazy.quick_symbol_count()),
-            (123, 456)
-        );
-        assert!(lazy.parsed.get().is_none());
         assert!(CompanionAssets::empty().parsed.get().is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3268,8 +3080,7 @@ mod lazy_tests {
             "xyz\t𠀀\t10\tyī\n",
         );
 
-        let (blob, py_cnt, sym_cnt) =
-            CompanionAssets::encode_from_strs(roots, symbols, pinyin).unwrap();
+        let (blob, py_cnt, sym_cnt) = encode_for_test(roots, symbols, pinyin);
         let owned = CompanionAssets::from_strs(roots, symbols, pinyin);
         let shared: SharedBytes = Arc::new(blob);
         let len = (*shared).as_ref().len();
@@ -3292,8 +3103,8 @@ mod lazy_tests {
             assert_eq!(mapped.format_tiger_annotation(txt), owned.format_tiger_annotation(txt));
         }
         for q in ["ni", "nihao", "ni'hao", "taotie", "tt", "nh", "huma", "tao", "n", "xyz", "nope"] {
-            let a = mapped.lookup_pinyin(q, 10);
-            let b = owned.lookup_pinyin(q, 10);
+            let a = mapped.lookup_pinyin_all_exact(q, 10);
+            let b = owned.lookup_pinyin_all_exact(q, 10);
             assert_eq!(
                 a.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
                 b.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
@@ -3317,13 +3128,8 @@ mod lazy_tests {
         let symbols = fs::read_to_string(data_dir.join("quick_symbols.tsv")).unwrap();
         let pinyin = fs::read_to_string(data_dir.join("pinyin_lookup.tsv")).unwrap();
 
-        let (blob, py_cnt, sym_cnt) =
-            CompanionAssets::encode_from_strs(&roots, &symbols, &pinyin).unwrap();
-        assert!(
-            blob.len() < 2_500_000,
-            "TGRCMP01 unexpectedly large: {} bytes",
-            blob.len()
-        );
+        let (blob, py_cnt, sym_cnt) = encode_for_test(&roots, &symbols, &pinyin);
+        assert!(blob.len() < 2_500_000, "TGRCMP01 unexpectedly large: {} bytes", blob.len());
 
         let owned = CompanionAssets::from_strs(&roots, &symbols, &pinyin);
         let shared: SharedBytes = Arc::new(blob);
@@ -3347,17 +3153,8 @@ mod lazy_tests {
             assert_eq!(mapped.format_tiger_annotation(txt), owned.format_tiger_annotation(txt));
         }
         for q in [
-            "nihao", "taotie", "tao'tie", "xi'an", "huma", "tt", "nh", "tao", "s", "shurufa", "zhongguo", "lv", "nv",
+            "nihao", "taotie", "tao'tie", "xi'an", "huma", "tt", "nh", "tao", "s", "shurufa", "zhongguo", "lv", "nv", "ni",
         ] {
-            let a = mapped.lookup_pinyin(q, 20);
-            let b = owned.lookup_pinyin(q, 20);
-            assert_eq!(
-                a.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
-                b.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
-                "lookup_pinyin mismatch for {q}"
-            );
-        }
-        for q in ["tao", "s", "ni"] {
             let a = mapped.lookup_pinyin_all_exact(q, 64);
             let b = owned.lookup_pinyin_all_exact(q, 64);
             assert_eq!(
@@ -3425,17 +3222,9 @@ mod lazy_tests {
             let blob = build_raw_tgrcmp01(0, roots_cnt, py_cnt, 0, [0; 3], empty);
             let len = blob.len();
             let shared: SharedBytes = Arc::new(blob);
-            assert!(
-                CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err(),
-                "validate=true must reject roots={roots_cnt:#x} py={py_cnt:#x}"
-            );
-            assert!(
-                CompanionAssets::from_compiled_slice(shared, 0, len, false).is_err(),
-                "validate=false must reject roots={roots_cnt:#x} py={py_cnt:#x}"
-            );
+            assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
+            assert!(CompanionAssets::from_compiled_slice(shared, 0, len, false).is_err());
         }
-
-        // Unaligned abbr_blocks (len % 4 != 0) must be rejected unconditionally.
         let mut secs = empty;
         secs[12] = &[0u8; 3];
         let blob = build_raw_tgrcmp01(0, 0, 0, 0, [0; 3], secs);
@@ -3447,7 +3236,6 @@ mod lazy_tests {
 
     #[test]
     fn crafted_tgrcmp01_abbr_overflow_and_oob_offsets_are_safe() {
-        // 1. Huge abbr count (usize::MAX / 2) in abbr_payload with matching key "tt".
         let mut abbr_payload = Vec::new();
         write_varint(2, &mut abbr_payload);
         abbr_payload.extend_from_slice(b"tt");
@@ -3463,9 +3251,8 @@ mod lazy_tests {
         let shared: SharedBytes = Arc::new(blob);
         assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
         let unval = CompanionAssets::from_compiled_slice(shared, 0, len, false).unwrap();
-        assert!(unval.lookup_pinyin("tt", 10).is_empty());
+        assert!(unval.lookup_pinyin_all_exact("tt", 10).is_empty());
 
-        // 2. Out-of-bounds abbr_blocks offsets (0x7FFF_FFFF) as both start and next block end.
         let mut oob_blocks = Vec::new();
         oob_blocks.extend_from_slice(&0u32.to_le_bytes());
         oob_blocks.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
@@ -3475,10 +3262,9 @@ mod lazy_tests {
         let shared2: SharedBytes = Arc::new(blob2);
         assert!(CompanionAssets::from_compiled_slice(shared2.clone(), 0, len2, true).is_err());
         let unval2 = CompanionAssets::from_compiled_slice(shared2, 0, len2, false).unwrap();
-        assert!(unval2.lookup_pinyin("tt", 10).is_empty());
-        assert!(unval2.lookup_pinyin("zz", 10).is_empty());
+        assert!(unval2.lookup_pinyin_all_exact("tt", 10).is_empty());
+        assert!(unval2.lookup_pinyin_all_exact("zz", 10).is_empty());
 
-        // 3. Single OOB block start offset 0x7FFF_FFFF.
         let oob_single = 0x7FFF_FFFFu32.to_le_bytes();
         secs[12] = &oob_single;
         let blob3 = build_raw_tgrcmp01(FLAG_HAS_PINYIN, 0, 0, 0, [0; 3], secs);
@@ -3486,9 +3272,8 @@ mod lazy_tests {
         let shared3: SharedBytes = Arc::new(blob3);
         assert!(CompanionAssets::from_compiled_slice(shared3.clone(), 0, len3, true).is_err());
         let unval3 = CompanionAssets::from_compiled_slice(shared3, 0, len3, false).unwrap();
-        assert!(unval3.lookup_pinyin("tt", 10).is_empty());
+        assert!(unval3.lookup_pinyin_all_exact("tt", 10).is_empty());
 
-        // 4. Valid abbr syntax but rec_idx >= pinyin_count -> validate=true rejects.
         let mut bad_idx_payload = Vec::new();
         write_varint(2, &mut bad_idx_payload);
         bad_idx_payload.extend_from_slice(b"tt");
@@ -3501,21 +3286,18 @@ mod lazy_tests {
         let shared4: SharedBytes = Arc::new(blob4);
         assert!(CompanionAssets::from_compiled_slice(shared4.clone(), 0, len4, true).is_err());
         let unval4 = CompanionAssets::from_compiled_slice(shared4, 0, len4, false).unwrap();
-        assert!(unval4.lookup_pinyin("tt", 10).is_empty());
+        assert!(unval4.lookup_pinyin_all_exact("tt", 10).is_empty());
     }
 
     #[test]
     fn crafted_tgrcmp01_huge_varint_lengths_never_panic() {
-        // Huge varint lengths near usize::MAX in extra_valid_syls, abbr_payload, and quick_symbols.
         let mut huge_extra = Vec::new();
         write_varint(usize::MAX - 1, &mut huge_extra);
         huge_extra.extend_from_slice(b"ab");
-
         let mut huge_abbr = Vec::new();
         write_varint(usize::MAX, &mut huge_abbr);
         huge_abbr.extend_from_slice(b"ab");
         let abbr_blocks = 0u32.to_le_bytes();
-
         let mut huge_qs = Vec::new();
         write_varint(usize::MAX - 2, &mut huge_qs);
         huge_qs.extend_from_slice(b"/a");
@@ -3526,27 +3308,19 @@ mod lazy_tests {
         secs[13] = &huge_abbr;
         secs[14] = &huge_qs;
 
-        let blob = build_raw_tgrcmp01(
-            FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS,
-            0,
-            0,
-            1,
-            [0; 3],
-            secs,
-        );
+        let blob = build_raw_tgrcmp01(FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS, 0, 0, 1, [0; 3], secs);
         let len = blob.len();
         let shared: SharedBytes = Arc::new(blob);
         assert!(CompanionAssets::from_compiled_slice(shared.clone(), 0, len, true).is_err());
         let unval = CompanionAssets::from_compiled_slice(shared, 0, len, false).unwrap();
-        assert!(unval.lookup_pinyin("qxzz", 10).is_empty());
+        assert!(unval.lookup_pinyin_all_exact("qxzz", 10).is_empty());
         assert!(unval.lookup_symbols("/a", &[], 10).is_empty());
 
-        // Also test huge suffix length in abbr_payload (local_idx == 1) and huge surface/label len in quick_symbols.
         let mut huge_abbr_suf = Vec::new();
         write_varint(2, &mut huge_abbr_suf);
         huge_abbr_suf.extend_from_slice(b"aa");
         write_varint(0, &mut huge_abbr_suf);
-        huge_abbr_suf.push(1); // lcp = 1
+        huge_abbr_suf.push(1);
         write_varint(usize::MAX - 1, &mut huge_abbr_suf);
         huge_abbr_suf.extend_from_slice(b"z");
 
@@ -3557,19 +3331,12 @@ mod lazy_tests {
 
         secs[13] = &huge_abbr_suf;
         secs[14] = &huge_qs2;
-        let blob2 = build_raw_tgrcmp01(
-            FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS,
-            0,
-            0,
-            1,
-            [0; 3],
-            secs,
-        );
+        let blob2 = build_raw_tgrcmp01(FLAG_HAS_PINYIN | FLAG_HAS_QUICK_SYMBOLS, 0, 0, 1, [0; 3], secs);
         let len2 = blob2.len();
         let shared2: SharedBytes = Arc::new(blob2);
         assert!(CompanionAssets::from_compiled_slice(shared2.clone(), 0, len2, true).is_err());
         let unval2 = CompanionAssets::from_compiled_slice(shared2, 0, len2, false).unwrap();
-        assert!(unval2.lookup_pinyin("az", 10).is_empty());
+        assert!(unval2.lookup_pinyin_all_exact("az", 10).is_empty());
         assert!(unval2.lookup_symbols("/a", &[], 10).is_empty());
     }
 
@@ -3589,13 +3356,12 @@ mod lazy_tests {
             "tao\t饕\t700\ttāo\n",
             "tie\t餮\t600\ttiè\n",
         );
-        let (blob, _, _) = CompanionAssets::encode_from_strs(roots, "", pinyin).unwrap();
+        let (blob, _, _) = encode_for_test(roots, "", pinyin);
         let owned = CompanionAssets::from_strs(roots, "", pinyin);
         let shared: SharedBytes = Arc::new(blob);
         let len = (*shared).as_ref().len();
         let mapped = CompanionAssets::from_compiled_slice(shared, 0, len, true).unwrap();
 
-        // Whitespace normalization parity
         for ch in ['你', '好', '饕', '餮'] {
             let a = mapped.root_info(ch).unwrap();
             let b = owned.root_info(ch).unwrap();
@@ -3604,39 +3370,35 @@ mod lazy_tests {
         assert_eq!(owned.root_info('你').unwrap().annotated_split, "人[j] 尔[xy]");
         assert_eq!(owned.root_info('好').unwrap().tone_pinyin, "hǎo hào");
 
-        // Apostrophe parity: trailing/leading apostrophe queries must still match abbreviations.
         for q in ["tt'", "nh'", "'nh", "'tt'", "ni'hao", "tao'tie", "tt", "nh"] {
-            let a = mapped.lookup_pinyin(q, 10);
-            let b = owned.lookup_pinyin(q, 10);
+            let a = mapped.lookup_pinyin_all_exact(q, 10);
+            let b = owned.lookup_pinyin_all_exact(q, 10);
             assert_eq!(
                 a.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
                 b.iter().map(|c| (&c.text, &c.pinyin, &c.tone_pinyin, c.weight, &c.tiger_hint)).collect::<Vec<_>>(),
                 "apostrophe parity mismatch for {q:?}"
             );
         }
-        assert_eq!(mapped.lookup_pinyin("tt'", 5)[0].text, "饕餮");
-        assert_eq!(mapped.lookup_pinyin("nh'", 5)[0].text, "你好");
-        assert_eq!(mapped.lookup_pinyin("'nh", 5)[0].text, "你好");
-        assert_eq!(mapped.lookup_pinyin("ni'hao", 5)[0].text, "你好");
-        assert_eq!(mapped.lookup_pinyin("taotie", 5)[0].tone_pinyin, "tāo tiè");
+        assert_eq!(mapped.lookup_pinyin_all_exact("tt'", 5)[0].text, "饕餮");
+        assert_eq!(mapped.lookup_pinyin_all_exact("nh'", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin_all_exact("'nh", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin_all_exact("ni'hao", 5)[0].text, "你好");
+        assert_eq!(mapped.lookup_pinyin_all_exact("taotie", 5)[0].tone_pinyin, "tāo tiè");
     }
 
     #[test]
     fn disk_overrides_parse_only_modified_tsv_and_detect_same_len_edits() {
-        let dir = std::env::temp_dir().join(format!(
-            "tiger_selective_override_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("tiger_selective_override_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let roots = "你\tjxy\tjx\t人[j] 尔[xy]\tnǐ\n";
         let symbols = "/a\t甲\t测试甲\t1\n";
         let pinyin_v1 = "ni\t你\t100\tnǐ\n";
-        let pinyin_v2 = "ni\t拟\t100\tnǐ\n"; // exact same byte length!
+        let pinyin_v2 = "ni\t拟\t100\tnǐ\n";
         assert_eq!(pinyin_v1.len(), pinyin_v2.len());
 
-        let (blob, _, _) = CompanionAssets::encode_from_strs(roots, symbols, pinyin_v1).unwrap();
+        let (blob, _, _) = encode_for_test(roots, symbols, pinyin_v1);
         let shared: SharedBytes = Arc::new(blob);
         let len = (*shared).as_ref().len();
         let embedded = CompanionAssets::from_compiled_slice(shared, 0, len, true).unwrap();
@@ -3645,22 +3407,18 @@ mod lazy_tests {
         fs::write(dir.join("quick_symbols.tsv"), symbols).unwrap();
         fs::write(dir.join("pinyin_lookup.tsv"), pinyin_v1).unwrap();
 
-        // All 3 files identical -> zero overrides!
         let unchanged = CompanionAssets::with_disk_overrides(&dir, Some(embedded.clone()));
         assert_eq!(unchanged.override_mask, 0);
         assert!(unchanged.compiled_bytes().is_some());
 
-        // Same-byte-length edit to ONLY pinyin_lookup.tsv -> only OV_PINYIN is overridden!
         fs::write(dir.join("pinyin_lookup.tsv"), pinyin_v2).unwrap();
         let partial = CompanionAssets::with_disk_overrides(&dir, Some(embedded));
         assert_eq!(partial.override_mask, OV_PINYIN);
         assert!(partial.compiled_bytes().is_none());
-        // Roots & symbols queries stay on embedded zero-copy tables without initializing `parsed`.
         assert_eq!(partial.root_info('你').unwrap().full_code, "jxy");
         assert_eq!(partial.lookup_symbols("/a", &[], 4)[0].surface, "甲");
         assert!(partial.parsed.get().is_none());
-        // Pinyin query picks up the same-byte-length disk edit!
-        assert_eq!(partial.lookup_pinyin("ni", 5)[0].text, "拟");
+        assert_eq!(partial.lookup_pinyin_all_exact("ni", 5)[0].text, "拟");
         assert!(partial.parsed.get().is_some());
 
         fs::remove_dir_all(&dir).unwrap();

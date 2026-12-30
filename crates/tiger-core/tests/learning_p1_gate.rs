@@ -289,8 +289,8 @@ fn p1_3_hide_never_resurrect_across_gate_and_sync_v5_tombstones() {
         );
 
         // Even direct UserStore writes must enforce defense-in-depth Hide never-resurrect!
-        assert!(store_a.record_personal_entity(&key, "请跟打", Some(5.0)).is_none());
-        assert!(store_a.record_paired_correction(&key, "清跟打", "请跟打").is_none());
+        assert!(store_a.record_personal_entity(&key, "请跟打", Some(5.0)).is_empty());
+        assert!(store_a.record_paired_correction(&key, "清跟打", "请跟打").is_empty());
         store_a.flush_checked().unwrap();
     }
 
@@ -797,7 +797,7 @@ fn p1_review_regressions_t2s_direct_writes_unpin_windows_amend_budget_pins_and_r
         // #3: Global wildcard Hide + exact Pin -> learn entity -> Unpin exposes wildcard Hide -> MUST purge!
         store.hide_candidate(InputScheme::MohuZrm, None, "请跟打").unwrap();
         store.pin_candidate_at(InputScheme::MohuZrm, "qygfda", "请跟打", 1).unwrap();
-        assert!(store.record_personal_entity(&mohu_rc, "请跟打", Some(4.0)).is_some());
+        assert!(!store.record_personal_entity(&mohu_rc, "请跟打", Some(4.0)).is_empty());
         assert!(
             !store
                 .lookup_personal_entities_with_half_life_ticks(&mohu_rc, DEFAULT_HABIT_HALF_LIFE_TICKS)
@@ -1054,7 +1054,7 @@ fn p1_review_round2_trad_pin_store_purge_sync_pangu_and_amend_aux() {
         let store = eng45.user_store();
 
         // Seed a pre-existing Traditional personal entity ("代碼") BEFORE hiding "代碼".
-        assert!(store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_some());
+        assert!(!store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_empty());
         store.flush_checked().unwrap();
 
         // Hide "代碼" (stored canonical "代码"): MUST purge pre-existing Traditional entity in cache & SQLite!
@@ -1067,7 +1067,7 @@ fn p1_review_round2_trad_pin_store_purge_sync_pangu_and_amend_aux() {
         );
         // Direct write of Traditional entity while Hide is active MUST be blocked!
         assert!(
-            store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_none(),
+            store.record_personal_entity("jpmn", "代碼", Some(4.0)).is_empty(),
             "R2-#4: direct Traditional write must be blocked by canonical Hide"
         );
         // Sync import of Traditional entity from peer MUST be blocked!

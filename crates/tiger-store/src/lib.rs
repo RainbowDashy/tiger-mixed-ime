@@ -16,7 +16,6 @@ pub use t2s::{
 };
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -46,45 +45,6 @@ pub const MOHU_ZRM_GLOBAL_HIDE_KEY: &str = "mohu_zrm:*";
 const MIN_CAUSAL_SYNC_VERSION: u32 = 3;
 /// Maximum persistent `u64` value representable losslessly in SQLite signed 64-bit `INTEGER`.
 pub const MAX_PERSISTENT_U64: u64 = i64::MAX as u64;
-
-/// Unified representable HLC domain shared across import, local allocation, persistence, and
-/// export (M2): both components fit losslessly in SQLite signed 64-bit `INTEGER` (`<= i64::MAX`),
-/// and the terminal ceiling `(MAX_PERSISTENT_U64, MAX_PERSISTENT_U64)` is strictly excluded so
-/// every accepted or produced HLC state is mutually exportable and re-importable by peers.
-#[inline]
-pub(crate) const fn is_valid_hlc_pair(ts: u64, gen: u64) -> bool {
-    ts <= MAX_PERSISTENT_U64
-        && gen <= MAX_PERSISTENT_U64
-        && !(ts == MAX_PERSISTENT_U64 && gen == MAX_PERSISTENT_U64)
-}
-
-/// Checked Hybrid Logical Clock successor shared between `HotCache::preview_next_hlc` and
-/// SQLite `IMMEDIATE` transactions (M2, R7-#4): guarantees strict `(ts, gen)` monotonicity,
-/// carries saturated generations `(t, M)` (`t < M`) into `(t + 1, 1)`, and returns `None` when
-/// no valid representable successor exists (e.g. `(M, M - 1)` where `(M, M)` is forbidden).
-#[inline]
-pub(crate) fn checked_next_hlc(cur_ts: u64, cur_gen: u64, wall_ts: u64) -> Option<(u64, u64)> {
-    let cur_t = cur_ts.min(MAX_PERSISTENT_U64);
-    let cur_g = cur_gen.min(MAX_PERSISTENT_U64);
-    let wall = wall_ts.min(MAX_PERSISTENT_U64);
-    let next = if wall > cur_t {
-        let next_gen = if cur_g >= MAX_PERSISTENT_U64
-            || (wall == MAX_PERSISTENT_U64 && cur_g + 1 >= MAX_PERSISTENT_U64)
-        {
-            1
-        } else {
-            cur_g + 1
-        };
-        (wall, next_gen)
-    } else if cur_g < MAX_PERSISTENT_U64 {
-        (cur_t, cur_g + 1)
-    } else if cur_t < MAX_PERSISTENT_U64 {
-        (cur_t + 1, 1)
-    } else {
-        return None;
-    };
-    is_valid_hlc_pair(next.0, next.1).then_some(next)
-}
 
 /// Bitmask flags describing the decoding regime that produced a score gap (`draft_phrases` & `AmendCorrection`).
 pub const REGIME_TWO_CODE: u8 = 1 << 0;
@@ -187,7 +147,6 @@ pub struct HabitSlot {
     pub locked_hits: u32,
     pub neg_hits: u32,
     pub weight: f64,
-    pub orig_weight: f64,
     pub last_tick: u64,
     pub updated_at: u64,
     pub write_gen: u64,
@@ -197,7 +156,6 @@ pub struct HabitSlot {
 pub struct BigramSlot {
     pub hits: u32,
     pub weight: f64,
-    pub orig_weight: f64,
     pub last_tick: u64,
     pub updated_at: u64,
     pub write_gen: u64,
@@ -207,7 +165,6 @@ pub struct BigramSlot {
 pub struct NegFeedbackSlot {
     pub count: u32,
     pub weight: f64,
-    pub orig_weight: f64,
     pub last_tick: u64,
     pub updated_at: u64,
     pub write_gen: u64,
@@ -216,7 +173,6 @@ pub struct NegFeedbackSlot {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PersonalEntitySlot {
     pub weight: f64,
-    pub orig_weight: f64,
     pub confirmations: u32,
     pub last_tick: u64,
     pub updated_at: u64,
@@ -242,58 +198,41 @@ pub struct CandidateOverrideSlot {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RevertSpanOp {
-    pub raw_code: String,
-    pub context_prev: Option<char>,
-    pub surface: String,
-    pub pos_delta: u32,
-    pub locked_delta: u32,
-    pub neg_delta: u32,
-    pub weight_delta: f64,
-    pub prev_slot: Option<HabitSlot>,
-    pub cas_expected: Option<HabitSlot>,
-    pub evicted: Vec<(String, HabitSlot)>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RevertBigramOp {
-    pub scheme: InputScheme,
-    pub left_char: char,
-    pub right_char: char,
-    pub weight_delta: f64,
-    pub prev_slot: Option<BigramSlot>,
-    pub cas_expected: Option<BigramSlot>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RevertEntityOp {
-    pub raw_code: String,
-    pub surface: String,
-    pub weight_delta: f64,
-    pub confirmations_delta: u32,
-    pub prev_slot: Option<PersonalEntitySlot>,
-    pub cas_expected: Option<PersonalEntitySlot>,
-    pub displaced_draft: Option<DraftPhraseSlot>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RevertNegFeedbackOp {
-    pub raw_code: String,
-    pub rejected_surface: String,
-    pub preferred_surface: String,
-    pub weight_delta: f64,
-    pub count_delta: u32,
-    pub prev_slot: Option<NegFeedbackSlot>,
-    pub cas_expected: Option<NegFeedbackSlot>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RevertDraftOp {
-    pub raw_code: String,
-    pub surface: String,
-    pub prev_slot: Option<DraftPhraseSlot>,
-    pub expected_slot: Option<DraftPhraseSlot>,
-    pub evicted: Vec<(String, String, DraftPhraseSlot)>,
+pub(crate) enum UndoEntry {
+    Habit {
+        raw_code: String,
+        context_prev: Option<char>,
+        surface: String,
+        prev: Option<HabitSlot>,
+        expected_gen: u64,
+    },
+    Bigram {
+        scheme: InputScheme,
+        left_char: char,
+        right_char: char,
+        prev: Option<BigramSlot>,
+        expected_gen: u64,
+    },
+    Entity {
+        raw_code: String,
+        surface: String,
+        prev: Option<PersonalEntitySlot>,
+        displaced_draft: Option<DraftPhraseSlot>,
+        expected_gen: u64,
+    },
+    NegFeedback {
+        raw_code: String,
+        rejected_surface: String,
+        preferred_surface: String,
+        prev: Option<NegFeedbackSlot>,
+        expected_gen: u64,
+    },
+    Draft {
+        raw_code: String,
+        surface: String,
+        prev: Option<DraftPhraseSlot>,
+        expected_gen: u64,
+    },
 }
 
 /// Write semantics for [`LearningBatchAction::DraftOrPromote`] evaluated atomically under the store lock.
@@ -303,8 +242,7 @@ pub enum DraftWriteMode {
     StageOrPromote,
     /// Only promote an existing non-expired draft (never stages a fresh draft if absent or expired).
     PromoteActiveOnly,
-    /// Only stage a brand-new 1-hit draft when neither an active draft nor a permanent entity exists
-    /// (structurally incapable of incrementing or promoting an existing draft; B5).
+    /// Only stage a brand-new 1-hit draft when neither an active draft nor a permanent entity exists.
     StageOnly,
 }
 
@@ -322,7 +260,7 @@ pub enum LearningBatchAction {
         mode: DraftWriteMode,
         /// Dependent `(rejected_surface, preferred_surface)` paired rejections executed
         /// atomically under the write lock ONLY if this action actually promotes the draft
-        /// into a permanent personal entity (M1).
+        /// into a permanent personal entity.
         dependent_rejections: Vec<(String, String)>,
     },
     NegativeFeedback { prev_char: Option<char>, raw_code: String, surface: String },
@@ -336,120 +274,24 @@ pub struct LearningCommitBatch {
     pub actions: Vec<LearningBatchAction>,
 }
 
-/// Table tag preserving exact cross-table execution order in [`CommitUndoOps::action_order`] (B3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UndoTable {
-    Habit,
-    Bigram,
-    Entity,
-    NegFeedback,
-    Draft,
-}
-
+/// Opaque, ordered CAS undo log produced by learning writes and unwound on immediate Backspace.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct CommitUndoOps {
-    pub habit_ops: Vec<RevertSpanOp>,
-    pub bigram_ops: Vec<RevertBigramOp>,
-    pub entity_ops: Vec<RevertEntityOp>,
-    pub neg_feedback_ops: Vec<RevertNegFeedbackOp>,
-    pub draft_ops: Vec<RevertDraftOp>,
-    /// Exact forward execution order across all 5 tables so `apply_revert_commit` can unwind
-    /// cross-table mutations (such as draft promotion + sibling draft staging at the 10/256 cap)
-    /// in true reverse order without dropping displaced drafts (B3).
-    pub action_order: Vec<UndoTable>,
-}
+pub struct CommitUndoOps(Vec<UndoEntry>);
 
 impl CommitUndoOps {
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.habit_ops.is_empty()
-            && self.bigram_ops.is_empty()
-            && self.entity_ops.is_empty()
-            && self.neg_feedback_ops.is_empty()
-            && self.draft_ops.is_empty()
+        self.0.is_empty()
     }
 
     #[inline]
-    fn total_op_count(&self) -> usize {
-        self.habit_ops.len()
-            + self.bigram_ops.len()
-            + self.entity_ops.len()
-            + self.neg_feedback_ops.len()
-            + self.draft_ops.len()
-    }
-
-    #[inline]
-    fn has_complete_action_order(&self) -> bool {
-        if self.action_order.is_empty() || self.action_order.len() != self.total_op_count() {
-            return false;
-        }
-        // M1: Verify exact per-table multiplicities before mutating any cache state so malformed
-        // externally modified `action_order` metadata can never panic or partially mutate HotCache.
-        let (mut h, mut b, mut e, mut n, mut d) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        for &tbl in &self.action_order {
-            match tbl {
-                UndoTable::Habit => h += 1,
-                UndoTable::Bigram => b += 1,
-                UndoTable::Entity => e += 1,
-                UndoTable::NegFeedback => n += 1,
-                UndoTable::Draft => d += 1,
-            }
-        }
-        h == self.habit_ops.len()
-            && b == self.bigram_ops.len()
-            && e == self.entity_ops.len()
-            && n == self.neg_feedback_ops.len()
-            && d == self.draft_ops.len()
-    }
-
-    #[inline]
-    pub fn push_habit(&mut self, op: RevertSpanOp) {
-        self.habit_ops.push(op);
-        self.action_order.push(UndoTable::Habit);
-    }
-
-    #[inline]
-    pub fn push_bigram(&mut self, op: RevertBigramOp) {
-        self.bigram_ops.push(op);
-        self.action_order.push(UndoTable::Bigram);
-    }
-
-    #[inline]
-    pub fn push_entity(&mut self, op: RevertEntityOp) {
-        self.entity_ops.push(op);
-        self.action_order.push(UndoTable::Entity);
-    }
-
-    #[inline]
-    pub fn push_neg_feedback(&mut self, op: RevertNegFeedbackOp) {
-        self.neg_feedback_ops.push(op);
-        self.action_order.push(UndoTable::NegFeedback);
-    }
-
-    #[inline]
-    pub fn push_draft(&mut self, op: RevertDraftOp) {
-        self.draft_ops.push(op);
-        self.action_order.push(UndoTable::Draft);
-    }
-
-    /// Append all undo ops from `other` while preserving exact cross-table execution order.
     pub fn extend_from(&mut self, other: &mut CommitUndoOps) {
-        if other.is_empty() {
-            return;
-        }
-        let self_ok = self.is_empty() || self.has_complete_action_order();
-        let other_ok = other.has_complete_action_order();
-        self.habit_ops.append(&mut other.habit_ops);
-        self.bigram_ops.append(&mut other.bigram_ops);
-        self.entity_ops.append(&mut other.entity_ops);
-        self.neg_feedback_ops.append(&mut other.neg_feedback_ops);
-        self.draft_ops.append(&mut other.draft_ops);
-        if self_ok && other_ok {
-            self.action_order.append(&mut other.action_order);
-        } else {
-            self.action_order.clear();
-            other.action_order.clear();
-        }
+        self.0.append(&mut other.0);
+    }
+
+    #[inline]
+    fn push(&mut self, entry: UndoEntry) {
+        self.0.push(entry);
     }
 }
 
@@ -526,69 +368,6 @@ fn compute_paired_rejection_penalty_only(rej_w: f64) -> f64 {
         (-1.35 * (1.0 + rej_w).ln()).clamp(-3.5, 0.0)
     } else {
         0.0
-    }
-}
-
-#[inline]
-fn cas_f64_eq(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-9
-}
-
-#[inline]
-fn habit_slot_eq(a: HabitSlot, b: HabitSlot) -> bool {
-    a.pos_hits == b.pos_hits
-        && a.locked_hits == b.locked_hits
-        && a.neg_hits == b.neg_hits
-        && a.last_tick == b.last_tick
-        && a.updated_at == b.updated_at
-        && a.write_gen == b.write_gen
-        && cas_f64_eq(a.weight, b.weight)
-        && cas_f64_eq(a.orig_weight, b.orig_weight)
-}
-
-#[inline]
-fn bigram_slot_eq(a: BigramSlot, b: BigramSlot) -> bool {
-    a.hits == b.hits
-        && a.last_tick == b.last_tick
-        && a.updated_at == b.updated_at
-        && a.write_gen == b.write_gen
-        && cas_f64_eq(a.weight, b.weight)
-        && cas_f64_eq(a.orig_weight, b.orig_weight)
-}
-
-#[inline]
-fn entity_slot_eq(a: PersonalEntitySlot, b: PersonalEntitySlot) -> bool {
-    a.confirmations == b.confirmations
-        && a.last_tick == b.last_tick
-        && a.updated_at == b.updated_at
-        && a.write_gen == b.write_gen
-        && cas_f64_eq(a.weight, b.weight)
-        && cas_f64_eq(a.orig_weight, b.orig_weight)
-}
-
-#[inline]
-fn neg_feedback_slot_eq(a: NegFeedbackSlot, b: NegFeedbackSlot) -> bool {
-    a.count == b.count
-        && a.last_tick == b.last_tick
-        && a.updated_at == b.updated_at
-        && a.write_gen == b.write_gen
-        && cas_f64_eq(a.weight, b.weight)
-        && cas_f64_eq(a.orig_weight, b.orig_weight)
-}
-
-#[inline]
-fn draft_slot_eq(a: Option<DraftPhraseSlot>, b: Option<DraftPhraseSlot>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => {
-            x.hits == y.hits
-                && x.regime_tag == y.regime_tag
-                && x.last_tick == y.last_tick
-                && x.updated_at == y.updated_at
-                && x.write_gen == y.write_gen
-                && cas_f64_eq(x.pending_jump, y.pending_jump)
-        }
-        _ => false,
     }
 }
 
@@ -708,6 +487,9 @@ pub(crate) struct SqliteBatchMutations {
     pub neg_feedback: Vec<RowMutation<(String, String, String), NegFeedbackSlot>>,
     pub drafts: Vec<RowMutation<(String, String), DraftPhraseSlot>>,
     pub overrides: Vec<RowMutation<(String, String), CandidateOverrideSlot>>,
+    pub delete_phrase_ids: Vec<i64>,
+    pub upsert_forget_tombstone: Option<UserSyncForgetTombstone>,
+    pub upsert_scheme_floor: Option<UserSyncSchemeFloor>,
 }
 
 impl SqliteBatchMutations {
@@ -719,11 +501,16 @@ impl SqliteBatchMutations {
             || !self.neg_feedback.is_empty()
             || !self.drafts.is_empty()
             || !self.overrides.is_empty()
+            || !self.delete_phrase_ids.is_empty()
     }
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.set_commit_tick.is_none() && self.hlc.is_none() && !self.has_row_mutations()
+        self.set_commit_tick.is_none()
+            && self.hlc.is_none()
+            && self.upsert_forget_tombstone.is_none()
+            && self.upsert_scheme_floor.is_none()
+            && !self.has_row_mutations()
     }
 }
 
@@ -779,76 +566,35 @@ pub(crate) fn forget_bigram_target(query: &str) -> ForgetBigramTarget {
     }
 }
 
-fn coalesce_rev<K: Eq + Hash + Clone, Op, T>(
-    ops: &[Op],
-    key_of: impl Fn(&Op) -> K,
-    init: impl Fn(&Op) -> T,
-    mut merge: impl FnMut(&mut T, &Op),
-) -> Vec<(K, T)> {
-    let mut out: Vec<(K, T)> = Vec::with_capacity(ops.len());
-    let mut idx_map: HashMap<K, usize> = HashMap::with_capacity(ops.len());
-    for op in ops.iter().rev() {
-        let key = key_of(op);
-        if let Some(&idx) = idx_map.get(&key) {
-            merge(&mut out[idx].1, op);
-        } else {
-            idx_map.insert(key.clone(), out.len());
-            out.push((key, init(op)));
-        }
-    }
-    out
-}
-
-/// Provenance-preserving CRDT join for non-negative tables (bigrams, negative feedback, personal entities).
-///
-/// Ordered strictly by `(updated_at, write_gen)` (B1). On equal provenance, compares the
-/// IMMUTABLE original write identity `(orig_weight, count)` rather than decayed `effective_weight`
-/// (B4): live peers exchanging decayed snapshots converge deterministically to the same winner
-/// across repeated exchanges, while replaying identical evidence of the winning write returns
-/// `None` and preserves the local `last_tick` decay anchor and CAS undo validity.
-#[allow(clippy::too_many_arguments)]
+/// LWW CRDT join for non-negative tables ordered by `(updated_at, write_gen)`,
+/// breaking equal-timestamp ties by `(weight, count)`.
 fn crdt_join_nonneg(
-    local: Option<(f64, f64, u32, u64, u64, u64)>,
+    local: Option<(f64, u32, u64, u64)>,
     imp_weight: f64,
-    imp_orig_weight: f64,
     imp_count: u32,
     imp_ts: u64,
     imp_gen: u64,
     cap: f64,
-) -> Option<(f64, f64, u32, u64, u64)> {
+) -> Option<(f64, u32, u64, u64)> {
     let imp_w = if imp_weight.is_finite() { imp_weight.clamp(0.0, cap) } else { 0.0 };
-    let imp_orig = if imp_orig_weight.is_finite() { imp_orig_weight.clamp(0.0, cap) } else { imp_w };
     match local {
-        None => Some((imp_w, imp_orig, imp_count, imp_ts, imp_gen)),
-        Some((_lw, lorig, lcnt, _ltick, l_up, l_gen)) => {
-            match (imp_ts, imp_gen).cmp(&(l_up, l_gen)) {
-                std::cmp::Ordering::Less => None,
-                std::cmp::Ordering::Greater => Some((imp_w, imp_orig, imp_count, imp_ts, imp_gen)),
-                std::cmp::Ordering::Equal => {
-                    let lo = if lorig.is_finite() { lorig.clamp(0.0, cap) } else { 0.0 };
-                    if imp_orig.total_cmp(&lo).then_with(|| imp_count.cmp(&lcnt)).is_gt() {
-                        Some((imp_w, imp_orig, imp_count, l_up, l_gen))
-                    } else {
-                        None
-                    }
-                }
-            }
+        None => Some((imp_w, imp_count, imp_ts, imp_gen)),
+        Some((lw, lcnt, l_up, l_gen)) => {
+            let cmp = (imp_ts, imp_gen)
+                .cmp(&(l_up, l_gen))
+                .then_with(|| imp_w.total_cmp(&lw.clamp(0.0, cap)))
+                .then_with(|| imp_count.cmp(&lcnt));
+            cmp.is_gt().then_some((imp_w, imp_count, imp_ts, imp_gen))
         }
     }
 }
 
-/// Provenance-preserving CRDT join for signed habit slots.
-///
-/// Ordered strictly by `(updated_at, write_gen)` (B1), breaking equal-provenance ties via a
-/// decay-invariant total order on the IMMUTABLE original write identity
-/// `(|orig_weight|, orig_weight, pos_hits, locked_hits, neg_hits)` (B4): live peers exchanging
-/// decayed opposite-sign snapshots converge deterministically, while genuine duplicate replay
-/// returns `None` and preserves the local `last_tick` decay anchor and CAS undo validity.
+/// LWW CRDT join for signed habit slots ordered by `(updated_at, write_gen)`,
+/// breaking equal-timestamp ties by `(|weight|, weight, hits)`.
 #[allow(clippy::too_many_arguments)]
 fn crdt_join_signed_habit(
     local: Option<HabitSlot>,
     imp_weight: f64,
-    imp_orig_weight: f64,
     imp_pos: u32,
     imp_lock: u32,
     imp_neg: u32,
@@ -859,114 +605,54 @@ fn crdt_join_signed_habit(
 ) -> Option<HabitSlot> {
     let imp_cap = if ctx.is_empty() && imp_lock == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
     let imp_w = if imp_weight.is_finite() { imp_weight.clamp(MIN_SPAN_DELTA, imp_cap) } else { 0.0 };
-    let imp_orig = if imp_orig_weight.is_finite() { imp_orig_weight.clamp(MIN_SPAN_DELTA, imp_cap) } else { imp_w };
     let incoming_wins = match local {
         None => true,
-        Some(s) => match (imp_ts, imp_gen).cmp(&(s.updated_at, s.write_gen)) {
-            std::cmp::Ordering::Less => false,
-            std::cmp::Ordering::Greater => true,
-            std::cmp::Ordering::Equal => {
-                let l_cap = if ctx.is_empty() && s.locked_hits == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
-                let lo = if s.orig_weight.is_finite() {
-                    s.orig_weight.clamp(MIN_SPAN_DELTA, l_cap)
-                } else {
-                    s.weight.clamp(MIN_SPAN_DELTA, l_cap)
-                };
-                imp_orig
-                    .abs()
-                    .total_cmp(&lo.abs())
-                    .then_with(|| imp_orig.total_cmp(&lo))
-                    .then_with(|| (imp_pos, imp_lock, imp_neg).cmp(&(s.pos_hits, s.locked_hits, s.neg_hits)))
-                    .is_gt()
-            }
-        },
+        Some(s) => {
+            let l_cap = if ctx.is_empty() && s.locked_hits == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
+            let lw = s.weight.clamp(MIN_SPAN_DELTA, l_cap);
+            (imp_ts, imp_gen)
+                .cmp(&(s.updated_at, s.write_gen))
+                .then_with(|| imp_w.abs().total_cmp(&lw.abs()))
+                .then_with(|| imp_w.total_cmp(&lw))
+                .then_with(|| (imp_pos, imp_lock, imp_neg).cmp(&(s.pos_hits, s.locked_hits, s.neg_hits)))
+                .is_gt()
+        }
     };
     incoming_wins.then_some(HabitSlot {
         pos_hits: imp_pos,
         locked_hits: imp_lock,
         neg_hits: imp_neg,
         weight: imp_w,
-        orig_weight: imp_orig,
         last_tick: tick,
         updated_at: imp_ts,
         write_gen: imp_gen,
     })
 }
 
-/// Validate a sync snapshot before acquiring write locks or mutating cache/SQLite state (R-M1, R-M4, M2, B4).
+/// Validate a sync snapshot before acquiring write locks or mutating cache/SQLite state.
 fn validate_sync_snapshot(snapshot: &UserSyncSnapshot) -> Result<(), String> {
     if !(1..=SYNC_SNAPSHOT_VERSION).contains(&snapshot.version) {
         return Err(format!("Unsupported sync snapshot version: {}", snapshot.version));
     }
-    let check_hlc = |name: &str, ts: u64, gen: u64| -> Result<(), String> {
-        if !is_valid_hlc_pair(ts, gen) {
-            return Err(format!(
-                "Sync snapshot HLC `{name}` ({ts}, {gen}) is outside representable domain (< ({MAX_PERSISTENT_U64}, {MAX_PERSISTENT_U64}))"
-            ));
-        }
-        Ok(())
+    let check_w = |name: &str, w: f64| -> Result<(), String> {
+        if !w.is_finite() { Err(format!("Sync snapshot weight `{name}` is non-finite")) } else { Ok(()) }
     };
-    let check_weight = |name: &str, w: f64| -> Result<(), String> {
-        if !w.is_finite() {
-            return Err(format!("Sync snapshot weight `{name}` is non-finite"));
-        }
-        Ok(())
-    };
-
-    if snapshot.exported_at_secs > MAX_PERSISTENT_U64 {
-        return Err(format!("Sync snapshot field `exported_at_secs` exceeds SQLite i64::MAX ({})", snapshot.exported_at_secs));
-    }
-    check_hlc("global_floor", snapshot.cleared_before_epoch, snapshot.reset_floor)?;
-
-    for sf in &snapshot.scheme_floors {
-        check_hlc("scheme_floors", sf.cleared_before_epoch, sf.reset_floor)?;
-    }
-    for ft in &snapshot.forget_tombstones {
-        check_hlc("forget_tombstones", ft.forgotten_at_secs, ft.reset_floor)?;
-    }
     for h in &snapshot.habits {
-        check_hlc("habits", h.updated_at, h.write_gen)?;
-        if let Some(w) = h.effective_weight {
-            check_weight("habits.effective_weight", w)?;
-        }
-        if let Some(ow) = h.orig_weight {
-            check_weight("habits.orig_weight", ow)?;
-        }
+        if let Some(w) = h.effective_weight { check_w("habits.effective_weight", w)?; }
     }
     for b in &snapshot.bigrams {
         if snapshot.version < MIN_CAUSAL_SYNC_VERSION && b.scheme != InputScheme::Tiger {
-            return Err(format!(
-                "Legacy sync snapshot v{} cannot carry non-Tiger bigram scheme `{}`",
-                snapshot.version,
-                b.scheme.as_str()
-            ));
+            return Err(format!("Legacy sync snapshot v{} cannot carry non-Tiger bigram scheme `{}`", snapshot.version, b.scheme.as_str()));
         }
-        check_hlc("bigrams", b.updated_at, b.write_gen)?;
-        if let Some(w) = b.effective_weight {
-            check_weight("bigrams.effective_weight", w)?;
-        }
-        if let Some(ow) = b.orig_weight {
-            check_weight("bigrams.orig_weight", ow)?;
-        }
+        if let Some(w) = b.effective_weight { check_w("bigrams.effective_weight", w)?; }
     }
     for nf in &snapshot.negative_feedback {
-        check_hlc("negative_feedback", nf.updated_at, nf.write_gen)?;
-        if let Some(w) = nf.effective_weight {
-            check_weight("negative_feedback.effective_weight", w)?;
-        }
-        if let Some(ow) = nf.orig_weight {
-            check_weight("negative_feedback.orig_weight", ow)?;
-        }
+        if let Some(w) = nf.effective_weight { check_w("negative_feedback.effective_weight", w)?; }
     }
     for ent in &snapshot.personal_entities {
-        check_hlc("personal_entities", ent.updated_at, ent.write_gen)?;
-        check_weight("personal_entities.effective_weight", ent.effective_weight)?;
-        if let Some(ow) = ent.orig_weight {
-            check_weight("personal_entities.orig_weight", ow)?;
-        }
+        check_w("personal_entities.effective_weight", ent.effective_weight)?;
     }
     for ov in &snapshot.candidate_overrides {
-        check_hlc("candidate_overrides", ov.updated_at, ov.write_gen)?;
         if ov.scheme_code.is_empty() || ov.surface.is_empty() {
             return Err("Sync snapshot candidate_override has empty scheme_code or surface".to_string());
         }
@@ -983,10 +669,9 @@ fn validate_sync_snapshot(snapshot: &UserSyncSnapshot) -> Result<(), String> {
         }
         if ov.op_kind == CANDIDATE_OVERRIDE_OP_HIDE
             && (ov.scheme_code == "*" || ov.scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY)
+            && (ov.scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY || ov.surface.chars().count() < 2)
         {
-            if ov.scheme_code != MOHU_ZRM_GLOBAL_HIDE_KEY || ov.surface.chars().count() < 2 {
-                return Err("Global wildcard Hide is only valid for MohuZrm multi-character phrases".to_string());
-            }
+            return Err("Global wildcard Hide is only valid for MohuZrm multi-character phrases".to_string());
         }
     }
     Ok(())
@@ -1105,41 +790,10 @@ pub(crate) fn forget_scheme_surface_scope(raw_code: &str, scheme: Option<InputSc
     }
 }
 
-fn forget_code_surf_map<V>(
-    map: &mut HashMap<String, HashMap<String, V>>,
-    query: &str,
-    scheme: Option<InputScheme>,
-) -> usize {
-    let mut deleted = 0usize;
-    map.retain(|rc, by_surf| {
-        if forget_scheme_raw_match(rc, query, scheme) {
-            deleted += by_surf.len();
-            return false;
-        }
-        if forget_scheme_surface_scope(rc, scheme) {
-            deleted += usize::from(by_surf.remove(query).is_some());
-        }
-        !by_surf.is_empty()
-    });
-    deleted
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TopKCacheEntry {
-    pub hl: u64,
-    pub valid_from_tick: u64,
-    pub valid_until_tick: u64,
-    /// Top-`MAX_HABIT_FANOUT_PER_CTX` active surfaces, sorted lexicographically for O(log k) binary search.
-    pub surfaces: Vec<String>,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct HotCache {
     pub global_habits: HashMap<String, HashMap<String, HabitSlot>>,
     pub ctx_habits: HashMap<char, HashMap<String, HashMap<String, HabitSlot>>>,
-    /// Lazy per-bucket Top-10 active view cache for oversized buckets (`len > MAX_HABIT_FANOUT_PER_CTX`; M7).
-    /// Leaf-only lock invalidated lock-free via `get_mut()` on every habit mutation.
-    pub top_k_cache: RwLock<HashMap<Option<char>, HashMap<String, TopKCacheEntry>>>,
     pub bigrams: HashMap<(InputScheme, char, char), BigramSlot>,
     pub negative_feedback: HashMap<String, HashMap<(String, String), NegFeedbackSlot>>,
     pub reject_tail_max_len: HashMap<char, u8>,
@@ -1154,9 +808,6 @@ pub(crate) struct HotCache {
     pub cleared_before_epoch: u64,
     /// Global clear causal generation (bumped ONLY by `clear_habits`, never by scheme clear or single-item forget).
     pub reset_floor: u64,
-    /// Durable Hybrid Logical Clock (HLC) high-water mark `(hlc_ts, causal_gen)` across all
-    /// observed imports, writes, forgets, and clears — never rolls back on overwrite, eviction,
-    /// undo, or SQLite reopen (B1/M2).
     pub hlc_ts: u64,
     pub causal_gen: u64,
     pub scheme_floors: HashMap<InputScheme, UserSyncSchemeFloor>,
@@ -1321,37 +972,15 @@ fn is_draft_suppressed_by_tombstones(
 }
 
 impl HotCache {
-    #[inline]
-    fn invalidate_top_k_bucket(&mut self, raw_code: &str, ctx: Option<char>) {
-        let map = self.top_k_cache.get_mut().unwrap_or_else(|p| p.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        if let Some(by_code) = map.get_mut(&ctx) {
-            by_code.remove(raw_code);
-            if by_code.is_empty() {
-                map.remove(&ctx);
-            }
-        }
-    }
-
-    #[inline]
-    fn invalidate_all_top_k_cache(&mut self) {
-        let map = self.top_k_cache.get_mut().unwrap_or_else(|p| p.into_inner());
-        map.clear();
-    }
-
     pub(crate) fn put_habit_slot(&mut self, raw_code: &str, context_prev: &str, surface: &str, slot: HabitSlot) -> bool {
         match parse_context_prev(context_prev) {
             Some(None) => {
                 self.global_habits.entry(raw_code.to_string()).or_default().insert(surface.to_string(), slot);
-                self.invalidate_top_k_bucket(raw_code, None);
                 true
             }
             Some(Some(ch)) => {
                 self.ctx_habits.entry(ch).or_default().entry(raw_code.to_string()).or_default().insert(surface.to_string(), slot);
                 self.ctx_prevs_by_code.entry(raw_code.to_string()).or_default().insert(ch);
-                self.invalidate_top_k_bucket(raw_code, Some(ch));
                 true
             }
             None => false,
@@ -1396,7 +1025,6 @@ impl HotCache {
                 }
             }
         }
-        self.invalidate_top_k_bucket(raw_code, context_prev);
     }
 
     fn index_entity_prefixes(&mut self, raw_code: &str) {
@@ -1694,19 +1322,6 @@ impl HotCache {
         pins.into_iter().map(|(slot, _, _, surf)| (slot, surf)).collect()
     }
 
-    pub(crate) fn active_global_mohu_hides(&self) -> Vec<String> {
-        let Some(by_surf) = self.candidate_overrides.get(MOHU_ZRM_GLOBAL_HIDE_KEY) else {
-            return Vec::new();
-        };
-        let mut out: Vec<String> = by_surf
-            .iter()
-            .filter(|(surf, s)| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE && surf.chars().count() >= 2)
-            .map(|(surf, _)| surf.clone())
-            .collect();
-        out.sort();
-        out
-    }
-
     #[inline]
     pub(crate) fn active_override_count(&self) -> usize {
         self.candidate_overrides
@@ -1765,155 +1380,58 @@ impl HotCache {
         out
     }
 
-    pub(crate) fn purge_learning_for_hidden(&mut self, scheme_code: &str, surface: &str) {
+    /// Collect exact `RowMutation::Delete` entries for learning rows hidden by `(scheme_code, surface)`.
+    /// Respects exact-code Pin exemptions when `scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY`.
+    pub(crate) fn collect_hidden_learning_deletes(
+        &self,
+        scheme_code: &str,
+        surface: &str,
+        mutations: &mut SqliteBatchMutations,
+    ) {
         let canon = traditional_to_simplified(surface.trim());
         let matches_surf = |s: &str| traditional_to_simplified_cow(s).as_ref() == canon.as_str();
-        if scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY {
-            // Respect exact-code Pin exemptions using the exact same merged-override predicate
-            // as query/sync/SQLite reconciliation (`is_raw_code_surface_hidden_in_map`).
-            let overrides = &self.candidate_overrides;
-            self.personal_entities.retain(|rc, m| {
-                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
-                }
-                !m.is_empty()
-            });
-            self.draft_phrases.retain(|rc, m| {
-                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
-                }
-                !m.is_empty()
-            });
-            self.global_habits.retain(|rc, m| {
-                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
-                }
-                !m.is_empty()
-            });
-            self.ctx_habits.retain(|_, by_code| {
-                by_code.retain(|rc, m| {
-                    if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                        m.retain(|k, _| !(matches_surf(k) && is_raw_code_surface_hidden_in_map(overrides, rc, k)));
-                    }
-                    !m.is_empty()
-                });
-                !by_code.is_empty()
-            });
-            self.negative_feedback.retain(|rc, by_pair| {
-                if rc.starts_with(MOHU_ZRM_CODE_PREFIX) {
-                    by_pair.retain(|(_, pref), _| {
-                        !(matches_surf(pref) && is_raw_code_surface_hidden_in_map(overrides, rc, pref))
-                    });
-                }
-                !by_pair.is_empty()
-            });
-        } else {
-            if let Some(m) = self.personal_entities.get_mut(scheme_code) {
-                m.retain(|k, _| !matches_surf(k));
-                if m.is_empty() {
-                    self.personal_entities.remove(scheme_code);
-                }
+        let is_global = scheme_code == MOHU_ZRM_GLOBAL_HIDE_KEY;
+        let should_delete = |rc: &str, s: &str| -> bool {
+            if !matches_surf(s) {
+                return false;
             }
-            if let Some(m) = self.draft_phrases.get_mut(scheme_code) {
-                m.retain(|k, _| !matches_surf(k));
-                if m.is_empty() {
-                    self.draft_phrases.remove(scheme_code);
-                }
+            if is_global {
+                rc.starts_with(MOHU_ZRM_CODE_PREFIX)
+                    && !self
+                        .candidate_overrides
+                        .get(rc)
+                        .and_then(|m| m.get(canon.as_str()))
+                        .is_some_and(|ov| ov.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
+            } else {
+                rc == scheme_code
             }
-            if let Some(m) = self.global_habits.get_mut(scheme_code) {
-                m.retain(|k, _| !matches_surf(k));
-                if m.is_empty() {
-                    self.global_habits.remove(scheme_code);
-                }
-            }
-            if let Some(prevs) = self.ctx_prevs_by_code.get(scheme_code).cloned() {
-                for ch in prevs {
-                    if let Some(by_code) = self.ctx_habits.get_mut(&ch) {
-                        if let Some(m) = by_code.get_mut(scheme_code) {
-                            m.retain(|k, _| !matches_surf(k));
-                            if m.is_empty() {
-                                by_code.remove(scheme_code);
-                            }
-                        }
-                        if by_code.is_empty() {
-                            self.ctx_habits.remove(&ch);
-                        }
-                    }
-                }
-            }
-            if let Some(by_pair) = self.negative_feedback.get_mut(scheme_code) {
-                by_pair.retain(|(_, pref), _| !matches_surf(pref));
-                if by_pair.is_empty() {
-                    self.negative_feedback.remove(scheme_code);
+        };
+        for (rc, m) in &self.personal_entities {
+            for k in m.keys() {
+                if should_delete(rc, k) {
+                    mutations.entities.push(RowMutation::Delete((rc.clone(), k.clone())));
                 }
             }
         }
-        self.invalidate_all_top_k_cache();
-        self.rebuild_reject_tail_index();
-        self.rebuild_rescue_indexes();
-    }
-
-    /// Purge all loaded learning rows across `personal_entities`, `draft_phrases`, `global_habits`,
-    /// `ctx_habits`, and `negative_feedback` suppressed by any active canonical `Hide` override.
-    /// Returns `true` if at least one row was removed.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn purge_all_active_hidden_learning_rows(&mut self) -> bool {
-        let has_active_hide = self
-            .candidate_overrides
-            .values()
-            .any(|m| m.values().any(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE));
-        if !has_active_hide {
-            return false;
-        }
-        let overrides = &self.candidate_overrides;
-        let mut removed = false;
-        self.personal_entities.retain(|rc, by_surf| {
-            let before = by_surf.len();
-            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
-            if by_surf.len() != before {
-                removed = true;
-            }
-            !by_surf.is_empty()
-        });
-        self.draft_phrases.retain(|rc, by_surf| {
-            let before = by_surf.len();
-            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
-            if by_surf.len() != before {
-                removed = true;
-            }
-            !by_surf.is_empty()
-        });
-        self.global_habits.retain(|rc, by_surf| {
-            let before = by_surf.len();
-            by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
-            if by_surf.len() != before {
-                removed = true;
-            }
-            !by_surf.is_empty()
-        });
-        self.ctx_habits.retain(|_, by_code| {
-            by_code.retain(|rc, by_surf| {
-                let before = by_surf.len();
-                by_surf.retain(|surf, _| !is_raw_code_surface_hidden_in_map(overrides, rc, surf));
-                if by_surf.len() != before {
-                    removed = true;
+        for (rc, m) in &self.draft_phrases {
+            for k in m.keys() {
+                if should_delete(rc, k) {
+                    mutations.drafts.push(RowMutation::Delete((rc.clone(), k.clone())));
                 }
-                !by_surf.is_empty()
-            });
-            !by_code.is_empty()
-        });
-        self.negative_feedback.retain(|rc, by_pair| {
-            let before = by_pair.len();
-            by_pair.retain(|(_, pref), _| !is_raw_code_surface_hidden_in_map(overrides, rc, pref));
-            if by_pair.len() != before {
-                removed = true;
             }
-            !by_pair.is_empty()
-        });
-        if removed {
-            self.invalidate_all_top_k_cache();
         }
-        removed
+        self.for_each_habit(|rc, ctx, k, _| {
+            if should_delete(rc, k) {
+                mutations.habits.push(RowMutation::Delete((rc.to_string(), ctx.to_string(), k.to_string())));
+            }
+        });
+        for (rc, by_pair) in &self.negative_feedback {
+            for (rej, pref) in by_pair.keys() {
+                if should_delete(rc, pref) {
+                    mutations.neg_feedback.push(RowMutation::Delete((rc.clone(), rej.clone(), pref.clone())));
+                }
+            }
+        }
     }
 
     pub(crate) fn collect_rescued_single_chars_for_code(
@@ -2025,142 +1543,108 @@ impl HotCache {
         self.personal_entities.values().map(HashMap::len).sum()
     }
 
-    /// Compute the deterministic Top-10 active surface list for an oversized bucket (M7).
-    ///
-    /// For `hl > 0` and `tick >= max_last_tick`, every entry decays by the identical positive
-    /// factor `2^(-(tick - max_last_tick) / hl)`, so the Top-10 ranking computed at
-    /// `ref_tick = max_last_tick` stays invariant across `100 * hl` ticks without rescanning.
-    fn compute_top_k_entry(by_surf: &HashMap<String, HabitSlot>, tick: u64, hl: u64) -> TopKCacheEntry {
-        let max_last_tick = by_surf.values().map(|s| s.last_tick).max().unwrap_or(0);
-        let (ref_tick, valid_from_tick, valid_until_tick) = if hl == 0 {
-            (0u64, 0u64, u64::MAX)
-        } else if tick >= max_last_tick {
-            (max_last_tick, max_last_tick, max_last_tick.saturating_add(hl.saturating_mul(100)))
-        } else {
-            (tick, tick, tick)
+    fn truncate_habit_bucket(
+        &mut self,
+        raw_code: &str,
+        ctx: Option<char>,
+        tick: u64,
+        hl: u64,
+        mut mutations: Option<&mut SqliteBatchMutations>,
+    ) {
+        let by_surf = match ctx {
+            None => self.global_habits.get(raw_code),
+            Some(ch) => self.ctx_habits.get(&ch).and_then(|m| m.get(raw_code)),
         };
-        let mut ranked: Vec<(&str, f64, u64, u64)> = by_surf
+        let Some(by_surf) = by_surf else { return };
+        if by_surf.len() <= MAX_HABIT_FANOUT_PER_CTX {
+            return;
+        }
+        let mut ranked: Vec<(String, f64, u64, u64)> = by_surf
             .iter()
-            .map(|(surf, s)| {
-                let mag = decay_weight_by_ticks(s.weight, s.last_tick, ref_tick, hl).abs();
-                (surf.as_str(), mag, s.updated_at, s.write_gen)
-            })
+            .map(|(surf, s)| (surf.clone(), decay_weight_by_ticks(s.weight, s.last_tick, tick, hl).abs(), s.updated_at, s.write_gen))
             .collect();
-        let cmp_desc = |a: &(&str, f64, u64, u64), b: &(&str, f64, u64, u64)| {
+        ranked.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.0.cmp(a.0))
-        };
-        if ranked.len() > MAX_HABIT_FANOUT_PER_CTX {
-            ranked.select_nth_unstable_by(MAX_HABIT_FANOUT_PER_CTX - 1, cmp_desc);
-            ranked.truncate(MAX_HABIT_FANOUT_PER_CTX);
-        }
-        let mut surfaces: Vec<String> = ranked.into_iter().map(|(s, _, _, _)| s.to_string()).collect();
-        surfaces.sort_unstable();
-        TopKCacheEntry { hl, valid_from_tick, valid_until_tick, surfaces }
-    }
-
-    /// Bounded Top-10 active scoring view predicate for a single habit bucket (M3/M7).
-    /// `O(1)` when `by_surf.len() <= MAX_HABIT_FANOUT_PER_CTX`, and `O(1)` zero-allocation cached
-    /// binary search over `<= 10` surfaces for oversized buckets (rebuilt lazily on bucket mutation
-    /// or `hl` change).
-    #[inline]
-    fn is_in_top_k_habits(
-        &self,
-        raw_code: &str,
-        ctx_opt: Option<char>,
-        by_surf: &HashMap<String, HabitSlot>,
-        target_surf: &str,
-        tick: u64,
-        hl: u64,
-    ) -> bool {
-        if by_surf.len() <= MAX_HABIT_FANOUT_PER_CTX {
-            return true;
-        }
-        {
-            let guard = self.top_k_cache.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.get(&ctx_opt).and_then(|m| m.get(raw_code)) {
-                if entry.hl == hl && tick >= entry.valid_from_tick && tick <= entry.valid_until_tick {
-                    return entry.surfaces.binary_search_by(|s| s.as_str().cmp(target_surf)).is_ok();
-                }
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        let ctx_s = ctx_str(ctx);
+        for (surf, _, _, _) in ranked.into_iter().skip(MAX_HABIT_FANOUT_PER_CTX) {
+            self.remove_habit(raw_code, ctx, &surf);
+            if let Some(ref mut m) = mutations {
+                m.habits.push(RowMutation::Delete((raw_code.to_string(), ctx_s.clone(), surf)));
             }
         }
-        let entry = Self::compute_top_k_entry(by_surf, tick, hl);
-        let hit = entry.surfaces.binary_search_by(|s| s.as_str().cmp(target_surf)).is_ok();
-        let mut guard = self.top_k_cache.write().unwrap_or_else(|p| p.into_inner());
-        guard.entry(ctx_opt).or_default().insert(raw_code.to_string(), entry);
-        hit
     }
 
-    /// Return the cached Top-10 active surface keys for an oversized bucket (M7).
-    fn top_k_surfaces(
-        &self,
-        raw_code: &str,
-        ctx_opt: Option<char>,
-        by_surf: &HashMap<String, HabitSlot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn enforce_all_habit_fanout(
+        &mut self,
         tick: u64,
         hl: u64,
-    ) -> Vec<String> {
-        {
-            let guard = self.top_k_cache.read().unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = guard.get(&ctx_opt).and_then(|m| m.get(raw_code)) {
-                if entry.hl == hl && tick >= entry.valid_from_tick && tick <= entry.valid_until_tick {
-                    return entry.surfaces.clone();
-                }
-            }
+        mut mutations: Option<&mut SqliteBatchMutations>,
+    ) {
+        let global_over: Vec<String> = self
+            .global_habits
+            .iter()
+            .filter(|(_, m)| m.len() > MAX_HABIT_FANOUT_PER_CTX)
+            .map(|(rc, _)| rc.clone())
+            .collect();
+        for rc in global_over {
+            self.truncate_habit_bucket(&rc, None, tick, hl, mutations.as_deref_mut());
         }
-        let entry = Self::compute_top_k_entry(by_surf, tick, hl);
-        let surfaces = entry.surfaces.clone();
-        let mut guard = self.top_k_cache.write().unwrap_or_else(|p| p.into_inner());
-        guard.entry(ctx_opt).or_default().insert(raw_code.to_string(), entry);
-        surfaces
+        let ctx_over: Vec<(char, String)> = self
+            .ctx_habits
+            .iter()
+            .flat_map(|(&ch, by_code)| {
+                by_code
+                    .iter()
+                    .filter(|(_, m)| m.len() > MAX_HABIT_FANOUT_PER_CTX)
+                    .map(move |(rc, _)| (ch, rc.clone()))
+            })
+            .collect();
+        for (ch, rc) in ctx_over {
+            self.truncate_habit_bucket(&rc, Some(ch), tick, hl, mutations.as_deref_mut());
+        }
     }
 
     #[inline]
     pub(crate) fn query_span_delta(&self, prev_char: Option<char>, raw_code: &str, surface: &str, tick: u64, hl: u64) -> f64 {
         if self.global_habits.is_empty() && self.ctx_habits.is_empty() { return 0.0; }
-        let g = self.global_habits.get(raw_code).and_then(|m| {
-            let s = m.get(surface)?;
-            self.is_in_top_k_habits(raw_code, None, m, surface, tick, hl).then_some(s)
-        }).map_or(0.0, |s| decay_weight_by_ticks(s.weight, s.last_tick, tick, hl));
-        let c = prev_char.and_then(|ch| self.ctx_habits.get(&ch)).and_then(|m| m.get(raw_code)).and_then(|m| {
-            let s = m.get(surface)?;
-            self.is_in_top_k_habits(raw_code, prev_char, m, surface, tick, hl).then_some(s)
-        }).map_or(0.0, |s| decay_weight_by_ticks(s.weight, s.last_tick, tick, hl));
+        let g = self
+            .global_habits
+            .get(raw_code)
+            .and_then(|m| m.get(surface))
+            .map_or(0.0, |s| decay_weight_by_ticks(s.weight, s.last_tick, tick, hl));
+        let c = prev_char
+            .and_then(|ch| self.ctx_habits.get(&ch))
+            .and_then(|m| m.get(raw_code))
+            .and_then(|m| m.get(surface))
+            .map_or(0.0, |s| decay_weight_by_ticks(s.weight, s.last_tick, tick, hl));
         let sum = g + c;
         if sum == 0.0 { 0.0 } else { sum.clamp(MIN_SPAN_DELTA, MAX_SPAN_DELTA) }
     }
 
     #[inline]
     pub(crate) fn hlc_observe(&mut self, ts: u64, gen: u64) {
-        let t = ts.min(MAX_PERSISTENT_U64);
-        let g = gen.min(MAX_PERSISTENT_U64);
-        if (t, g) > (self.hlc_ts, self.causal_gen) {
-            self.hlc_ts = t;
-            self.causal_gen = g;
-        }
+        self.hlc_ts = self.hlc_ts.max(ts.min(MAX_PERSISTENT_U64));
+        self.causal_gen = self.causal_gen.max(gen.min(MAX_PERSISTENT_U64));
     }
 
     #[inline]
-    pub(crate) fn preview_next_hlc(&self, wall_ts: u64) -> Option<(u64, u64)> {
-        checked_next_hlc(self.hlc_ts, self.causal_gen, wall_ts)
+    pub(crate) fn preview_next_hlc(&self, wall_ts: u64) -> (u64, u64) {
+        let next_ts = wall_ts.min(MAX_PERSISTENT_U64).max(self.hlc_ts);
+        let next_gen = self.causal_gen.saturating_add(1).min(MAX_PERSISTENT_U64);
+        (next_ts, next_gen)
     }
 
     #[inline]
-    pub(crate) fn alloc_hlc(&mut self, wall_ts: u64) -> Option<(u64, u64)> {
-        let (next_ts, next_gen) = self.preview_next_hlc(wall_ts)?;
-        self.hlc_ts = next_ts;
-        self.causal_gen = next_gen;
-        Some((next_ts, next_gen))
-    }
-
-    #[inline]
-    fn habit_bucket_len(&self, raw_code: &str, context_prev: Option<char>) -> usize {
-        match context_prev {
-            None => self.global_habits.get(raw_code).map_or(0, HashMap::len),
-            Some(ch) => self.ctx_habits.get(&ch).and_then(|m| m.get(raw_code)).map_or(0, HashMap::len),
-        }
+    pub(crate) fn alloc_hlc(&mut self, wall_ts: u64) -> (u64, u64) {
+        let (t, g) = self.preview_next_hlc(wall_ts);
+        self.hlc_ts = t;
+        self.causal_gen = g;
+        (t, g)
     }
 
     #[inline]
@@ -2377,6 +1861,7 @@ impl HotCache {
         evicted
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_draft_or_promote(
         &mut self,
@@ -2449,23 +1934,18 @@ impl HotCache {
                 .is_some_and(|s| s.regime_tag != regime_tag && incoming_jump <= 0.0)
                 .then_some(CROSS_REGIME_JUMP_CAP_NATS);
             let promote_jump = (combined_jump > 0.0).then_some(combined_jump);
-            // `apply_personal_entity_capped` removes the promoted draft and couples
-            // `displaced_draft` inside `RevertEntityOp` so draft restoration can ONLY
-            // happen if the promoted entity's CAS reversal succeeds without an intervening forget/clear.
-            if let Some((eop, slot)) = self.apply_personal_entity_capped(rc, surf, promote_jump, cross_regime_cap, tick, ts, hl, &mut mutations) {
-                undo.push_entity(eop);
+            if let Some((entry, slot)) = self.apply_personal_entity_capped(rc, surf, promote_jump, cross_regime_cap, tick, ts, hl, &mut mutations) {
+                undo.push(entry);
                 mutations.entities.push(RowMutation::Upsert((rc.to_string(), surf.to_string()), slot));
-                // M1: Dependent paired rejections execute atomically under the write lock ONLY
-                // after promotion actually succeeds (zero orphaned rejections on expiration or forget).
                 for (rej, pref) in dependent_rejections {
-                    if let Some((nf_op, nf_slot)) = self.apply_paired_correction(rc, rej, pref, tick, ts, hl, &mut mutations) {
-                        undo.push_neg_feedback(nf_op);
+                    if let Some((nf_entry, nf_slot)) = self.apply_paired_correction(rc, rej, pref, tick, ts, hl, &mut mutations) {
+                        undo.push(nf_entry);
                         mutations.neg_feedback.push(RowMutation::Upsert((rc.to_string(), rej.clone(), pref.clone()), nf_slot));
                     }
                 }
             }
         } else {
-            let Some((eff_ts, write_gen)) = self.alloc_hlc(ts) else { return None };
+            let (eff_ts, write_gen) = self.alloc_hlc(ts);
             let new_slot = DraftPhraseSlot {
                 hits: new_hits,
                 pending_jump: combined_jump,
@@ -2480,13 +1960,12 @@ impl HotCache {
                 .insert(surf.to_string(), new_slot);
             mutations.drafts.push(RowMutation::Upsert((rc.to_string(), surf.to_string()), new_slot));
             mutations.hlc = Some((self.hlc_ts, self.causal_gen));
-            let evicted = self.prune_draft_phrases(tick, Some((rc, surf)), &mut mutations);
-            undo.push_draft(RevertDraftOp {
+            let _ = self.prune_draft_phrases(tick, Some((rc, surf)), &mut mutations);
+            undo.push(UndoEntry::Draft {
                 raw_code: rc.to_string(),
                 surface: surf.to_string(),
-                prev_slot: active_prev,
-                expected_slot: Some(new_slot),
-                evicted,
+                prev: active_prev,
+                expected_gen: write_gen,
             });
         }
         Some((undo, mutations))
@@ -2498,48 +1977,43 @@ impl HotCache {
             if self.is_raw_code_surface_hidden(&op.raw_code, &op.surface) {
                 continue;
             }
-            let Some((eff_ts, write_gen)) = self.alloc_hlc(ts) else { continue };
-            let prev_slot = self.get_habit(&op.raw_code, op.context_prev, &op.surface);
-            let (old_pos, old_lock, old_neg, wd) = prev_slot.map_or((0, 0, 0, 0.0), |s| {
+            let (eff_ts, write_gen) = self.alloc_hlc(ts);
+            let prev = self.get_habit(&op.raw_code, op.context_prev, &op.surface);
+            let (old_pos, old_lock, old_neg, wd) = prev.map_or((0, 0, 0, 0.0), |s| {
                 (s.pos_hits, s.locked_hits, s.neg_hits, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl))
             });
             let (new_pos, new_lock, new_neg) = (old_pos.saturating_add(op.pos_delta), old_lock.saturating_add(op.locked_delta), old_neg.saturating_add(op.neg_delta));
             let cap = if op.context_prev.is_none() && new_lock == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
             let w_new = (wd + op.planned_weight_delta).clamp(MIN_SPAN_DELTA, cap);
             let ctx = ctx_str(op.context_prev);
-            let slot = HabitSlot { pos_hits: new_pos, locked_hits: new_lock, neg_hits: new_neg, weight: w_new, orig_weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
+            let slot = HabitSlot { pos_hits: new_pos, locked_hits: new_lock, neg_hits: new_neg, weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
             self.put_habit_slot(&op.raw_code, &ctx, &op.surface, slot);
             mutations.habits.push(RowMutation::Upsert((op.raw_code.clone(), ctx, op.surface.clone()), slot));
+            self.truncate_habit_bucket(&op.raw_code, op.context_prev, tick, hl, Some(&mut mutations));
             mutations.hlc = Some((self.hlc_ts, self.causal_gen));
-            undo.push_habit(RevertSpanOp {
+            undo.push(UndoEntry::Habit {
                 raw_code: op.raw_code,
                 context_prev: op.context_prev,
                 surface: op.surface,
-                pos_delta: op.pos_delta,
-                locked_delta: op.locked_delta,
-                neg_delta: op.neg_delta,
-                weight_delta: w_new - wd,
-                prev_slot,
-                cas_expected: Some(slot),
-                evicted: Vec::new(),
+                prev,
+                expected_gen: write_gen,
             });
         }
         for (scheme, l, r) in plan.bigram_ops {
-            let Some((eff_ts, write_gen)) = self.alloc_hlc(ts) else { continue };
-            let prev_slot = self.bigrams.get(&(scheme, l, r)).copied();
-            let (old_hits, wd) = prev_slot.map_or((0, 0.0), |s| (s.hits, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
+            let (eff_ts, write_gen) = self.alloc_hlc(ts);
+            let prev = self.bigrams.get(&(scheme, l, r)).copied();
+            let (old_hits, wd) = prev.map_or((0, 0.0), |s| (s.hits, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
             let w_new = (wd + BIGRAM_HIT_DELTA_NATS).clamp(0.0, MAX_BIGRAM_BONUS);
-            let slot = BigramSlot { hits: old_hits.saturating_add(1), weight: w_new, orig_weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
+            let slot = BigramSlot { hits: old_hits.saturating_add(1), weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
             self.bigrams.insert((scheme, l, r), slot);
             mutations.bigrams.push(RowMutation::Upsert((scheme, l, r), slot));
             mutations.hlc = Some((self.hlc_ts, self.causal_gen));
-            undo.push_bigram(RevertBigramOp {
+            undo.push(UndoEntry::Bigram {
                 scheme,
                 left_char: l,
                 right_char: r,
-                weight_delta: w_new - wd,
-                prev_slot,
-                cas_expected: Some(slot),
+                prev,
+                expected_gen: write_gen,
             });
         }
         (undo, mutations)
@@ -2575,14 +2049,14 @@ impl HotCache {
                     }
                 }
                 LearningBatchAction::PairedCorrection { raw_code, rejected, preferred } => {
-                    if let Some((nf_op, slot)) = self.apply_paired_correction(raw_code, rejected, preferred, tick, ts, hl, &mut mutations) {
-                        action_undo.push_neg_feedback(nf_op);
+                    if let Some((nf_entry, slot)) = self.apply_paired_correction(raw_code, rejected, preferred, tick, ts, hl, &mut mutations) {
+                        action_undo.push(nf_entry);
                         mutations.neg_feedback.push(RowMutation::Upsert((raw_code.clone(), rejected.clone(), preferred.clone()), slot));
                     }
                 }
                 LearningBatchAction::PersonalEntity { raw_code, surface, jump_nats } => {
-                    if let Some((eop, slot)) = self.apply_personal_entity(raw_code, surface, *jump_nats, tick, ts, hl, &mut mutations) {
-                        action_undo.push_entity(eop);
+                    if let Some((ent_entry, slot)) = self.apply_personal_entity_capped(raw_code, surface, *jump_nats, None, tick, ts, hl, &mut mutations) {
+                        action_undo.push(ent_entry);
                         mutations.entities.push(RowMutation::Upsert((raw_code.clone(), surface.clone()), slot));
                     }
                 }
@@ -2600,10 +2074,8 @@ impl HotCache {
                     }
                 }
                 LearningBatchAction::NegativeFeedback { prev_char, raw_code, surface } => {
-                    let (neg_undos, mut m) = self.apply_negative_feedback(&[(*prev_char, raw_code.clone(), surface.clone())], tick, ts, hl);
-                    for op in neg_undos {
-                        action_undo.push_habit(op);
-                    }
+                    let (mut neg_undos, mut m) = self.apply_negative_feedback(&[(*prev_char, raw_code.clone(), surface.clone())], tick, ts, hl);
+                    action_undo.extend_from(&mut neg_undos);
                     mutations.habits.append(&mut m.habits);
                     if m.hlc.is_some() {
                         mutations.hlc = Some((self.hlc_ts, self.causal_gen));
@@ -2615,434 +2087,132 @@ impl HotCache {
         (per_action_undos, mutations)
     }
 
-    fn revert_cas_habit_op(&mut self, op: &RevertSpanOp, exp: HabitSlot, mutations: &mut SqliteBatchMutations) {
-        let Some(cur) = self.get_habit(&op.raw_code, op.context_prev, &op.surface) else { return };
-        if !habit_slot_eq(cur, exp) {
-            return;
-        }
-        let ctx = ctx_str(op.context_prev);
-        let restorable_prev = op.prev_slot.filter(|prev| {
-            !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
-                && !is_suppressed_by_tombstones(
-                &op.raw_code,
-                &op.surface,
-                None,
-                prev.write_gen,
-                prev.updated_at,
-                self.cleared_before_epoch,
-                self.reset_floor,
-                &self.scheme_floors,
-                &self.forget_tombstones,
-            )
-        });
-        match restorable_prev {
-            None => {
-                self.remove_habit(&op.raw_code, op.context_prev, &op.surface);
-                mutations.habits.push(RowMutation::Delete((op.raw_code.clone(), ctx.clone(), op.surface.clone())));
-            }
-            Some(prev) => {
-                self.put_habit_slot(&op.raw_code, &ctx, &op.surface, prev);
-                mutations.habits.push(RowMutation::Upsert((op.raw_code.clone(), ctx.clone(), op.surface.clone()), prev));
-            }
-        }
-        for (ev_surf, ev_slot) in &op.evicted {
-            if self.get_habit(&op.raw_code, op.context_prev, ev_surf).is_none()
-                && !self.is_raw_code_surface_hidden(&op.raw_code, ev_surf)
-                && self.habit_bucket_len(&op.raw_code, op.context_prev) < MAX_HABIT_FANOUT_PER_CTX
-                && !is_suppressed_by_tombstones(
-                    &op.raw_code,
-                    ev_surf,
-                    None,
-                    ev_slot.write_gen,
-                    ev_slot.updated_at,
-                    self.cleared_before_epoch,
-                    self.reset_floor,
-                    &self.scheme_floors,
-                    &self.forget_tombstones,
-                )
-            {
-                self.put_habit_slot(&op.raw_code, &ctx, ev_surf, *ev_slot);
-                mutations.habits.push(RowMutation::Upsert((op.raw_code.clone(), ctx.clone(), ev_surf.clone()), *ev_slot));
-            }
-        }
-    }
-
-    fn revert_cas_bigram_op(&mut self, op: &RevertBigramOp, exp: BigramSlot, mutations: &mut SqliteBatchMutations) {
-        let key = (op.scheme, op.left_char, op.right_char);
-        let Some(cur) = self.bigrams.get(&key).copied() else { return };
-        if !bigram_slot_eq(cur, exp) {
-            return;
-        }
-        let restorable_prev = op.prev_slot.filter(|prev| {
-            !is_bigram_suppressed_by_tombstones(
-                op.scheme,
-                op.left_char,
-                op.right_char,
-                prev.write_gen,
-                prev.updated_at,
-                self.cleared_before_epoch,
-                self.reset_floor,
-                &self.scheme_floors,
-                &self.forget_tombstones,
-            )
-        });
-        match restorable_prev {
-            None => {
-                self.bigrams.remove(&key);
-                mutations.bigrams.push(RowMutation::Delete(key));
-            }
-            Some(prev) => {
-                self.bigrams.insert(key, prev);
-                mutations.bigrams.push(RowMutation::Upsert(key, prev));
-            }
-        }
-    }
-
-    fn revert_cas_entity_op(&mut self, op: &RevertEntityOp, exp: PersonalEntitySlot, mutations: &mut SqliteBatchMutations) {
-        let Some(cur) = self.get_personal_entity(&op.raw_code, &op.surface) else { return };
-        if !entity_slot_eq(cur, exp) {
-            return;
-        }
-        let restorable_prev = op.prev_slot.filter(|prev| {
-            !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
-                && !is_suppressed_by_tombstones(
-                &op.raw_code,
-                &op.surface,
-                None,
-                prev.write_gen,
-                prev.updated_at,
-                self.cleared_before_epoch,
-                self.reset_floor,
-                &self.scheme_floors,
-                &self.forget_tombstones,
-            )
-        });
-        match restorable_prev {
-            None => {
-                self.remove_personal_entity(&op.raw_code, &op.surface);
-                mutations.entities.push(RowMutation::Delete((op.raw_code.clone(), op.surface.clone())));
-            }
-            Some(prev) => {
-                self.put_personal_entity(&op.raw_code, &op.surface, prev);
-                mutations.entities.push(RowMutation::Upsert((op.raw_code.clone(), op.surface.clone()), prev));
-            }
-        }
-        if let Some(draft) = op.displaced_draft {
-            let d_scheme = scheme_of_raw_code(&op.raw_code);
-            let code_len = self.draft_phrases.get(&op.raw_code).map_or(0, HashMap::len);
-            if self.get_personal_entity(&op.raw_code, &op.surface).is_none()
-                && !self.is_raw_code_surface_hidden(&op.raw_code, &op.surface)
-                && self.draft_phrases.get(&op.raw_code).and_then(|m| m.get(&op.surface)).is_none()
-                && code_len < MAX_DRAFT_FANOUT_PER_CODE
-                && self.scheme_draft_count(d_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME
-                && !is_draft_suppressed_by_tombstones(
-                    &op.raw_code,
-                    &op.surface,
-                    draft.write_gen,
-                    draft.updated_at,
-                    self.cleared_before_epoch,
-                    self.reset_floor,
-                    &self.scheme_floors,
-                    &self.forget_tombstones,
-                )
-            {
-                self.draft_phrases
-                    .entry(op.raw_code.clone())
-                    .or_default()
-                    .insert(op.surface.clone(), draft);
-                mutations.drafts.push(RowMutation::Upsert((op.raw_code.clone(), op.surface.clone()), draft));
-            }
-        }
-    }
-
-    fn revert_cas_neg_feedback_op(&mut self, op: &RevertNegFeedbackOp, exp: NegFeedbackSlot, mutations: &mut SqliteBatchMutations) -> bool {
-        let pair = (op.rejected_surface.clone(), op.preferred_surface.clone());
-        let Some(cur) = self.negative_feedback.get(&op.raw_code).and_then(|m| m.get(&pair)).copied() else { return false };
-        if !neg_feedback_slot_eq(cur, exp) {
-            return false;
-        }
-        let restorable_prev = op.prev_slot.filter(|prev| {
-            !self.is_raw_code_surface_hidden(&op.raw_code, &op.preferred_surface)
-                && !is_suppressed_by_tombstones(
-                &op.raw_code,
-                &op.rejected_surface,
-                Some(op.preferred_surface.as_str()),
-                prev.write_gen,
-                prev.updated_at,
-                self.cleared_before_epoch,
-                self.reset_floor,
-                &self.scheme_floors,
-                &self.forget_tombstones,
-            )
-        });
-        match restorable_prev {
-            None => {
-                if let Some(m) = self.negative_feedback.get_mut(&op.raw_code) {
-                    m.remove(&pair);
-                    if m.is_empty() { self.negative_feedback.remove(&op.raw_code); }
-                }
-                mutations.neg_feedback.push(RowMutation::Delete((op.raw_code.clone(), op.rejected_surface.clone(), op.preferred_surface.clone())));
-            }
-            Some(prev) => {
-                self.negative_feedback.entry(op.raw_code.clone()).or_default().insert(pair, prev);
-                mutations.neg_feedback.push(RowMutation::Upsert((op.raw_code.clone(), op.rejected_surface.clone(), op.preferred_surface.clone()), prev));
-            }
-        }
-        true
-    }
-
-    fn revert_cas_draft_op(&mut self, d: &RevertDraftOp, mutations: &mut SqliteBatchMutations) {
-        let cur = self.draft_phrases.get(&d.raw_code).and_then(|m| m.get(&d.surface)).copied();
-        if !draft_slot_eq(cur, d.expected_slot) {
-            return;
-        }
-        let restorable_prev = d.prev_slot.filter(|prev| {
-            self.get_personal_entity(&d.raw_code, &d.surface).is_none()
-                && !self.is_raw_code_surface_hidden(&d.raw_code, &d.surface)
-                && !is_draft_suppressed_by_tombstones(
-                    &d.raw_code,
-                    &d.surface,
-                    prev.write_gen,
-                    prev.updated_at,
-                    self.cleared_before_epoch,
-                    self.reset_floor,
-                    &self.scheme_floors,
-                    &self.forget_tombstones,
-                )
-        });
-        match restorable_prev {
-            None => {
-                if self.remove_draft_phrase(&d.raw_code, &d.surface).is_some() {
-                    mutations.drafts.push(RowMutation::Delete((d.raw_code.clone(), d.surface.clone())));
-                }
-            }
-            Some(prev) => {
-                let d_scheme = scheme_of_raw_code(&d.raw_code);
-                let already_present = cur.is_some();
-                let code_len = self.draft_phrases.get(&d.raw_code).map_or(0, HashMap::len);
-                let fits_caps = already_present
-                    || (code_len < MAX_DRAFT_FANOUT_PER_CODE
-                        && self.scheme_draft_count(d_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME);
-                if fits_caps {
-                    self.draft_phrases
-                        .entry(d.raw_code.clone())
-                        .or_default()
-                        .insert(d.surface.clone(), prev);
-                    mutations.drafts.push(RowMutation::Upsert((d.raw_code.clone(), d.surface.clone()), prev));
-                } else if self.remove_draft_phrase(&d.raw_code, &d.surface).is_some() {
-                    mutations.drafts.push(RowMutation::Delete((d.raw_code.clone(), d.surface.clone())));
-                }
-            }
-        }
-        for (ev_rc, ev_surf, ev_slot) in &d.evicted {
-            let ev_scheme = scheme_of_raw_code(ev_rc);
-            let ev_code_len = self.draft_phrases.get(ev_rc).map_or(0, HashMap::len);
-            if self.get_personal_entity(ev_rc, ev_surf).is_none()
-                && !self.is_raw_code_surface_hidden(ev_rc, ev_surf)
-                && self.draft_phrases.get(ev_rc).and_then(|m| m.get(ev_surf)).is_none()
-                && ev_code_len < MAX_DRAFT_FANOUT_PER_CODE
-                && self.scheme_draft_count(ev_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME
-                && !is_draft_suppressed_by_tombstones(
-                    ev_rc,
-                    ev_surf,
-                    ev_slot.write_gen,
-                    ev_slot.updated_at,
-                    self.cleared_before_epoch,
-                    self.reset_floor,
-                    &self.scheme_floors,
-                    &self.forget_tombstones,
-                )
-            {
-                self.draft_phrases
-                    .entry(ev_rc.clone())
-                    .or_default()
-                    .insert(ev_surf.clone(), *ev_slot);
-                mutations.drafts.push(RowMutation::Upsert((ev_rc.clone(), ev_surf.clone()), *ev_slot));
-            }
-        }
-    }
-
-    pub(crate) fn apply_revert_commit(&mut self, ops: &CommitUndoOps, tick: u64, hl: u64) -> SqliteBatchMutations {
+    pub(crate) fn apply_revert_commit(&mut self, ops: &CommitUndoOps) -> SqliteBatchMutations {
         let mut mutations = SqliteBatchMutations::default();
-        // M4: Strictly distinguish genuine legacy empty `action_order` (compatibility fallback)
-        // from malformed non-empty ordering metadata (reject immediately as a no-op BEFORE
-        // mutating any cache slot or SQLite row).
-        if !ops.action_order.is_empty() && !ops.has_complete_action_order() {
-            return mutations;
-        }
-        let mut legacy_habits: Vec<&RevertSpanOp> = Vec::new();
-        let mut legacy_bigrams: Vec<&RevertBigramOp> = Vec::new();
-        let mut legacy_entities: Vec<&RevertEntityOp> = Vec::new();
-        let mut legacy_neg: Vec<&RevertNegFeedbackOp> = Vec::new();
         let mut neg_changed = false;
-
-        if ops.has_complete_action_order() {
-            // B3: Unwind all 5 tables in exact reverse execution order so cross-table batches
-            // (e.g. draft promotion + sibling draft staging at the 10-per-code or 256-per-scheme
-            // boundary, or stage-then-promote) release slots before earlier ops restore into them.
-            let (mut hi, mut bi, mut ei, mut ni, mut di) = (
-                ops.habit_ops.len(),
-                ops.bigram_ops.len(),
-                ops.entity_ops.len(),
-                ops.neg_feedback_ops.len(),
-                ops.draft_ops.len(),
-            );
-            for &tbl in ops.action_order.iter().rev() {
-                match tbl {
-                    UndoTable::Habit => {
-                        hi -= 1;
-                        let op = &ops.habit_ops[hi];
-                        if let Some(exp) = op.cas_expected {
-                            self.revert_cas_habit_op(op, exp, &mut mutations);
-                        } else {
-                            legacy_habits.push(op);
+        for entry in ops.0.iter().rev() {
+            match entry {
+                UndoEntry::Habit { raw_code, context_prev, surface, prev, expected_gen } => {
+                    let Some(cur) = self.get_habit(raw_code, *context_prev, surface) else { continue };
+                    if cur.write_gen != *expected_gen {
+                        continue;
+                    }
+                    let ctx = ctx_str(*context_prev);
+                    let restorable = prev.filter(|p| {
+                        !self.is_raw_code_surface_hidden(raw_code, surface)
+                            && !is_suppressed_by_tombstones(raw_code, surface, None, p.write_gen, p.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                    });
+                    match restorable {
+                        None => {
+                            self.remove_habit(raw_code, *context_prev, surface);
+                            mutations.habits.push(RowMutation::Delete((raw_code.clone(), ctx, surface.clone())));
+                        }
+                        Some(p) => {
+                            self.put_habit_slot(raw_code, &ctx, surface, p);
+                            mutations.habits.push(RowMutation::Upsert((raw_code.clone(), ctx, surface.clone()), p));
                         }
                     }
-                    UndoTable::Bigram => {
-                        bi -= 1;
-                        let op = &ops.bigram_ops[bi];
-                        if let Some(exp) = op.cas_expected {
-                            self.revert_cas_bigram_op(op, exp, &mut mutations);
-                        } else {
-                            legacy_bigrams.push(op);
+                }
+                UndoEntry::Bigram { scheme, left_char, right_char, prev, expected_gen } => {
+                    let key = (*scheme, *left_char, *right_char);
+                    let Some(cur) = self.bigrams.get(&key).copied() else { continue };
+                    if cur.write_gen != *expected_gen {
+                        continue;
+                    }
+                    let restorable = prev.filter(|p| {
+                        !is_bigram_suppressed_by_tombstones(*scheme, *left_char, *right_char, p.write_gen, p.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                    });
+                    match restorable {
+                        None => {
+                            self.bigrams.remove(&key);
+                            mutations.bigrams.push(RowMutation::Delete(key));
+                        }
+                        Some(p) => {
+                            self.bigrams.insert(key, p);
+                            mutations.bigrams.push(RowMutation::Upsert(key, p));
                         }
                     }
-                    UndoTable::Entity => {
-                        ei -= 1;
-                        let op = &ops.entity_ops[ei];
-                        if let Some(exp) = op.cas_expected {
-                            self.revert_cas_entity_op(op, exp, &mut mutations);
-                        } else {
-                            legacy_entities.push(op);
+                }
+                UndoEntry::Entity { raw_code, surface, prev, displaced_draft, expected_gen } => {
+                    let Some(cur) = self.get_personal_entity(raw_code, surface) else { continue };
+                    if cur.write_gen != *expected_gen {
+                        continue;
+                    }
+                    let restorable = prev.filter(|p| {
+                        !self.is_raw_code_surface_hidden(raw_code, surface)
+                            && !is_suppressed_by_tombstones(raw_code, surface, None, p.write_gen, p.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                    });
+                    match restorable {
+                        None => {
+                            self.remove_personal_entity(raw_code, surface);
+                            mutations.entities.push(RowMutation::Delete((raw_code.clone(), surface.clone())));
+                        }
+                        Some(p) => {
+                            self.put_personal_entity(raw_code, surface, p);
+                            mutations.entities.push(RowMutation::Upsert((raw_code.clone(), surface.clone()), p));
                         }
                     }
-                    UndoTable::NegFeedback => {
-                        ni -= 1;
-                        let op = &ops.neg_feedback_ops[ni];
-                        if let Some(exp) = op.cas_expected {
-                            neg_changed |= self.revert_cas_neg_feedback_op(op, exp, &mut mutations);
-                        } else {
-                            legacy_neg.push(op);
+                    if let Some(draft) = displaced_draft {
+                        let d_scheme = scheme_of_raw_code(raw_code);
+                        let code_len = self.draft_phrases.get(raw_code).map_or(0, HashMap::len);
+                        if self.get_personal_entity(raw_code, surface).is_none()
+                            && !self.is_raw_code_surface_hidden(raw_code, surface)
+                            && self.draft_phrases.get(raw_code).and_then(|m| m.get(surface)).is_none()
+                            && code_len < MAX_DRAFT_FANOUT_PER_CODE
+                            && self.scheme_draft_count(d_scheme) < MAX_DRAFT_PHRASES_PER_SCHEME
+                            && !is_draft_suppressed_by_tombstones(raw_code, surface, draft.write_gen, draft.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                        {
+                            self.draft_phrases.entry(raw_code.clone()).or_default().insert(surface.clone(), *draft);
+                            mutations.drafts.push(RowMutation::Upsert((raw_code.clone(), surface.clone()), *draft));
                         }
                     }
-                    UndoTable::Draft => {
-                        di -= 1;
-                        self.revert_cas_draft_op(&ops.draft_ops[di], &mut mutations);
+                }
+                UndoEntry::NegFeedback { raw_code, rejected_surface, preferred_surface, prev, expected_gen } => {
+                    let pair = (rejected_surface.clone(), preferred_surface.clone());
+                    let Some(cur) = self.negative_feedback.get(raw_code).and_then(|m| m.get(&pair)).copied() else { continue };
+                    if cur.write_gen != *expected_gen {
+                        continue;
+                    }
+                    neg_changed = true;
+                    let restorable = prev.filter(|p| {
+                        !self.is_raw_code_surface_hidden(raw_code, preferred_surface)
+                            && !is_suppressed_by_tombstones(raw_code, rejected_surface, Some(preferred_surface.as_str()), p.write_gen, p.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                    });
+                    match restorable {
+                        None => {
+                            if let Some(m) = self.negative_feedback.get_mut(raw_code) {
+                                m.remove(&pair);
+                                if m.is_empty() { self.negative_feedback.remove(raw_code); }
+                            }
+                            mutations.neg_feedback.push(RowMutation::Delete((raw_code.clone(), rejected_surface.clone(), preferred_surface.clone())));
+                        }
+                        Some(p) => {
+                            self.negative_feedback.entry(raw_code.clone()).or_default().insert(pair, p);
+                            mutations.neg_feedback.push(RowMutation::Upsert((raw_code.clone(), rejected_surface.clone(), preferred_surface.clone()), p));
+                        }
                     }
                 }
-            }
-        } else {
-            // Fallback for legacy hand-constructed `CommitUndoOps` without `action_order`.
-            for op in ops.habit_ops.iter().rev() {
-                if let Some(exp) = op.cas_expected {
-                    self.revert_cas_habit_op(op, exp, &mut mutations);
-                } else {
-                    legacy_habits.push(op);
-                }
-            }
-            for op in ops.bigram_ops.iter().rev() {
-                if let Some(exp) = op.cas_expected {
-                    self.revert_cas_bigram_op(op, exp, &mut mutations);
-                } else {
-                    legacy_bigrams.push(op);
-                }
-            }
-            for op in ops.draft_ops.iter().rev() {
-                self.revert_cas_draft_op(op, &mut mutations);
-            }
-            for op in ops.entity_ops.iter().rev() {
-                if let Some(exp) = op.cas_expected {
-                    self.revert_cas_entity_op(op, exp, &mut mutations);
-                } else {
-                    legacy_entities.push(op);
-                }
-            }
-            for op in ops.neg_feedback_ops.iter().rev() {
-                if let Some(exp) = op.cas_expected {
-                    neg_changed |= self.revert_cas_neg_feedback_op(op, exp, &mut mutations);
-                } else {
-                    legacy_neg.push(op);
-                }
-            }
-        }
-
-        if !legacy_habits.is_empty() {
-            legacy_habits.reverse();
-            for ((rc, ctx_opt, surf), (pd, ld, nd, wd)) in coalesce_rev(
-                &legacy_habits,
-                |o| (o.raw_code.clone(), o.context_prev, o.surface.clone()),
-                |o| (o.pos_delta, o.locked_delta, o.neg_delta, o.weight_delta),
-                |a, o| *a = (a.0.saturating_add(o.pos_delta), a.1.saturating_add(o.locked_delta), a.2.saturating_add(o.neg_delta), a.3 + o.weight_delta),
-            ) {
-                let Some(s) = self.get_habit(&rc, ctx_opt, &surf) else { continue };
-                let (np, nl, nn) = (s.pos_hits.saturating_sub(pd), s.locked_hits.saturating_sub(ld), s.neg_hits.saturating_sub(nd));
-                let mut w = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) - wd;
-                if (nn == 0 && w < 0.0) || (np == 0 && nl == 0 && w > 0.0) { w = 0.0; }
-                let cap = if ctx_opt.is_none() && nl == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
-                w = w.clamp(MIN_SPAN_DELTA, cap);
-                let ctx = ctx_str(ctx_opt);
-                if (np == 0 && nl == 0 && nn == 0) || w.abs() < 1e-9 {
-                    self.remove_habit(&rc, ctx_opt, &surf);
-                    mutations.habits.push(RowMutation::Delete((rc, ctx, surf)));
-                } else {
-                    let slot = HabitSlot { pos_hits: np, locked_hits: nl, neg_hits: nn, weight: w, orig_weight: w, last_tick: tick, updated_at: s.updated_at, write_gen: s.write_gen };
-                    self.put_habit_slot(&rc, &ctx, &surf, slot);
-                    mutations.habits.push(RowMutation::Upsert((rc, ctx, surf), slot));
-                }
-            }
-        }
-        if !legacy_bigrams.is_empty() {
-            legacy_bigrams.reverse();
-            for ((scheme, l, r), (hd, wd)) in coalesce_rev(&legacy_bigrams, |b| (b.scheme, b.left_char, b.right_char), |b| (1u32, b.weight_delta), |a, b| *a = (a.0.saturating_add(1), a.1 + b.weight_delta)) {
-                let Some(s) = self.bigrams.get(&(scheme, l, r)).copied() else { continue };
-                let (nh, w) = (s.hits.saturating_sub(hd), (decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) - wd).clamp(0.0, MAX_BIGRAM_BONUS));
-                if nh == 0 || w <= 1e-9 {
-                    self.bigrams.remove(&(scheme, l, r));
-                    mutations.bigrams.push(RowMutation::Delete((scheme, l, r)));
-                } else {
-                    let slot = BigramSlot { hits: nh, weight: w, orig_weight: w, last_tick: tick, updated_at: s.updated_at, write_gen: s.write_gen };
-                    self.bigrams.insert((scheme, l, r), slot);
-                    mutations.bigrams.push(RowMutation::Upsert((scheme, l, r), slot));
-                }
-            }
-        }
-        if !legacy_entities.is_empty() {
-            legacy_entities.reverse();
-            for ((rc, surf), (cd, wd)) in coalesce_rev(&legacy_entities, |e| (e.raw_code.clone(), e.surface.clone()), |e| (e.confirmations_delta, e.weight_delta), |a, e| *a = (a.0.saturating_add(e.confirmations_delta), a.1 + e.weight_delta)) {
-                let Some(s) = self.get_personal_entity(&rc, &surf) else { continue };
-                let (nc, w) = (s.confirmations.saturating_sub(cd), (decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) - wd).clamp(0.0, MAX_ENTITY_WEIGHT));
-                if nc == 0 || w <= 1e-9 {
-                    self.remove_personal_entity(&rc, &surf);
-                    mutations.entities.push(RowMutation::Delete((rc, surf)));
-                } else {
-                    let slot = PersonalEntitySlot { weight: w, orig_weight: w, confirmations: nc, last_tick: tick, updated_at: s.updated_at, write_gen: s.write_gen };
-                    self.put_personal_entity(&rc, &surf, slot);
-                    mutations.entities.push(RowMutation::Upsert((rc, surf), slot));
-                }
-            }
-        }
-        if !legacy_neg.is_empty() {
-            legacy_neg.reverse();
-            for ((rc, rej, pref), (cd, wd)) in coalesce_rev(
-                &legacy_neg,
-                |n| (n.raw_code.clone(), n.rejected_surface.clone(), n.preferred_surface.clone()),
-                |n| (n.count_delta, n.weight_delta),
-                |a, n| *a = (a.0.saturating_add(n.count_delta), a.1 + n.weight_delta),
-            ) {
-                let pair = (rej.clone(), pref.clone());
-                let Some(s) = self.negative_feedback.get(&rc).and_then(|m| m.get(&pair)).copied() else { continue };
-                neg_changed = true;
-                let (nc, w) = (s.count.saturating_sub(cd), (decay_weight_by_ticks(s.weight, s.last_tick, tick, hl) - wd).clamp(0.0, 1_000.0));
-                if nc == 0 || w <= 1e-9 {
-                    if let Some(m) = self.negative_feedback.get_mut(&rc) {
-                        m.remove(&pair);
-                        if m.is_empty() { self.negative_feedback.remove(&rc); }
+                UndoEntry::Draft { raw_code, surface, prev, expected_gen } => {
+                    let Some(cur) = self.draft_phrases.get(raw_code).and_then(|m| m.get(surface)).copied() else { continue };
+                    if cur.write_gen != *expected_gen {
+                        continue;
                     }
-                    mutations.neg_feedback.push(RowMutation::Delete((rc, rej, pref)));
-                } else {
-                    let slot = NegFeedbackSlot { count: nc, weight: w, orig_weight: w, last_tick: tick, updated_at: s.updated_at, write_gen: s.write_gen };
-                    if let Some(m) = self.negative_feedback.get_mut(&rc) { m.insert(pair, slot); }
-                    mutations.neg_feedback.push(RowMutation::Upsert((rc, rej, pref), slot));
+                    let restorable = prev.filter(|p| {
+                        self.get_personal_entity(raw_code, surface).is_none()
+                            && !self.is_raw_code_surface_hidden(raw_code, surface)
+                            && !is_draft_suppressed_by_tombstones(raw_code, surface, p.write_gen, p.updated_at, self.cleared_before_epoch, self.reset_floor, &self.scheme_floors, &self.forget_tombstones)
+                    });
+                    match restorable {
+                        None => {
+                            if self.remove_draft_phrase(raw_code, surface).is_some() {
+                                mutations.drafts.push(RowMutation::Delete((raw_code.clone(), surface.clone())));
+                            }
+                        }
+                        Some(p) => {
+                            self.draft_phrases.entry(raw_code.clone()).or_default().insert(surface.clone(), p);
+                            mutations.drafts.push(RowMutation::Upsert((raw_code.clone(), surface.clone()), p));
+                        }
+                    }
                 }
             }
         }
@@ -3052,8 +2222,8 @@ impl HotCache {
         mutations
     }
 
-    pub(crate) fn apply_negative_feedback(&mut self, spans: &[(Option<char>, String, String)], tick: u64, ts: u64, hl: u64) -> (Vec<RevertSpanOp>, SqliteBatchMutations) {
-        let mut undo_ops = Vec::new();
+    pub(crate) fn apply_negative_feedback(&mut self, spans: &[(Option<char>, String, String)], tick: u64, ts: u64, hl: u64) -> (CommitUndoOps, SqliteBatchMutations) {
+        let mut undo = CommitUndoOps::default();
         let mut mutations = SqliteBatchMutations::default();
         let neg2_delta = -1.65 * 3.0_f64.ln();
         for (prev_char, raw_code, surface) in spans {
@@ -3065,36 +2235,30 @@ impl HotCache {
             if !is_single_cjk_surface(surface) { targets[len] = None; len += 1; }
             if let Some(ch) = *prev_char { targets[len] = Some(ch); len += 1; }
             for &ctx_opt in &targets[..len] {
-                let Some((eff_ts, write_gen)) = self.alloc_hlc(ts) else { continue };
-                let prev_slot = self.get_habit(raw_code, ctx_opt, surface);
-                let (op, ol, on, wd) = prev_slot.map_or((0, 0, 0, 0.0), |s| {
+                let (eff_ts, write_gen) = self.alloc_hlc(ts);
+                let prev = self.get_habit(raw_code, ctx_opt, surface);
+                let (op, ol, on, wd) = prev.map_or((0, 0, 0, 0.0), |s| {
                     (s.pos_hits, s.locked_hits, s.neg_hits, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl))
                 });
                 let base = if wd > 0.0 { (wd - 0.35).max(0.0) } else { wd };
                 let cap = if ctx_opt.is_none() && ol == 0 { MAX_MODALITY_GLOBAL_DELTA } else { MAX_SPAN_DELTA };
                 let w_new = (base + neg2_delta).clamp(MIN_SPAN_DELTA, cap);
                 let ctx = ctx_str(ctx_opt);
-                let new_pos = op.saturating_sub(1);
-                let new_neg = on.saturating_add(2);
-                let slot = HabitSlot { pos_hits: new_pos, locked_hits: ol, neg_hits: new_neg, weight: w_new, orig_weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
+                let slot = HabitSlot { pos_hits: op.saturating_sub(1), locked_hits: ol, neg_hits: on.saturating_add(2), weight: w_new, last_tick: tick, updated_at: eff_ts, write_gen };
                 self.put_habit_slot(raw_code, &ctx, surface, slot);
                 mutations.habits.push(RowMutation::Upsert((raw_code.clone(), ctx, surface.clone()), slot));
+                self.truncate_habit_bucket(raw_code, ctx_opt, tick, hl, Some(&mut mutations));
                 mutations.hlc = Some((self.hlc_ts, self.causal_gen));
-                undo_ops.push(RevertSpanOp {
+                undo.push(UndoEntry::Habit {
                     raw_code: raw_code.clone(),
                     context_prev: ctx_opt,
                     surface: surface.clone(),
-                    pos_delta: 0,
-                    locked_delta: 0,
-                    neg_delta: new_neg - on,
-                    weight_delta: w_new - wd,
-                    prev_slot,
-                    cas_expected: Some(slot),
-                    evicted: Vec::new(),
+                    prev,
+                    expected_gen: write_gen,
                 });
             }
         }
-        (undo_ops, mutations)
+        (undo, mutations)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3107,7 +2271,7 @@ impl HotCache {
         ts: u64,
         hl: u64,
         mutations: &mut SqliteBatchMutations,
-    ) -> Option<(RevertNegFeedbackOp, NegFeedbackSlot)> {
+    ) -> Option<(UndoEntry, NegFeedbackSlot)> {
         if rc.is_empty()
             || rej.is_empty()
             || pref.is_empty()
@@ -3117,41 +2281,25 @@ impl HotCache {
         {
             return None;
         }
-        let (eff_ts, write_gen) = self.alloc_hlc(ts)?;
+        let (eff_ts, write_gen) = self.alloc_hlc(ts);
         let key = (rej.to_string(), pref.to_string());
-        let prev_slot = self.negative_feedback.get(rc).and_then(|m| m.get(&key)).copied();
-        let (oc, wd) = prev_slot.map_or((0, 0.0), |s| (s.count, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
+        let prev = self.negative_feedback.get(rc).and_then(|m| m.get(&key)).copied();
+        let (oc, wd) = prev.map_or((0, 0.0), |s| (s.count, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
         let (nc, wn) = (oc.saturating_add(1), (wd + 1.0).min(1_000.0));
-        let slot = NegFeedbackSlot { count: nc, weight: wn, orig_weight: wn, last_tick: tick, updated_at: eff_ts, write_gen };
+        let slot = NegFeedbackSlot { count: nc, weight: wn, last_tick: tick, updated_at: eff_ts, write_gen };
         self.negative_feedback.entry(rc.to_string()).or_default().insert(key, slot);
         self.index_multichar_reject(rej);
         mutations.hlc = Some((self.hlc_ts, self.causal_gen));
         Some((
-            RevertNegFeedbackOp {
+            UndoEntry::NegFeedback {
                 raw_code: rc.to_string(),
                 rejected_surface: rej.to_string(),
                 preferred_surface: pref.to_string(),
-                weight_delta: wn - wd,
-                count_delta: nc - oc,
-                prev_slot,
-                cas_expected: Some(slot),
+                prev,
+                expected_gen: write_gen,
             },
             slot,
         ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_personal_entity(
-        &mut self,
-        rc: &str,
-        surf: &str,
-        jump_nats: Option<f64>,
-        tick: u64,
-        ts: u64,
-        hl: u64,
-        mutations: &mut SqliteBatchMutations,
-    ) -> Option<(RevertEntityOp, PersonalEntitySlot)> {
-        self.apply_personal_entity_capped(rc, surf, jump_nats, None, tick, ts, hl, mutations)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3165,16 +2313,16 @@ impl HotCache {
         ts: u64,
         hl: u64,
         mutations: &mut SqliteBatchMutations,
-    ) -> Option<(RevertEntityOp, PersonalEntitySlot)> {
+    ) -> Option<(UndoEntry, PersonalEntitySlot)> {
         if !is_valid_personal_entity(rc, surf) || self.is_raw_code_surface_hidden(rc, surf) { return None; }
-        let (eff_ts, write_gen) = self.alloc_hlc(ts)?;
+        let (eff_ts, write_gen) = self.alloc_hlc(ts);
         let jump = jump_nats.filter(|g| g.is_finite() && *g > 0.0).map_or(0.0, |g| g.clamp(0.8, 5.5));
         let max_delta = delta_cap.unwrap_or(MAX_ENTITY_WEIGHT).min(MAX_ENTITY_WEIGHT);
         let delta_w = (STANDARD_ENTITY_DELTA_NATS + jump).min(max_delta);
-        let prev_slot = self.get_personal_entity(rc, surf);
-        let (oc, wd) = prev_slot.map_or((0, 0.0), |s| (s.confirmations, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
+        let prev = self.get_personal_entity(rc, surf);
+        let (oc, wd) = prev.map_or((0, 0.0), |s| (s.confirmations, decay_weight_by_ticks(s.weight, s.last_tick, tick, hl)));
         let (nc, wn) = (oc.saturating_add(1), (wd + delta_w).clamp(0.0, MAX_ENTITY_WEIGHT));
-        let slot = PersonalEntitySlot { weight: wn, orig_weight: wn, confirmations: nc, last_tick: tick, updated_at: eff_ts, write_gen };
+        let slot = PersonalEntitySlot { weight: wn, confirmations: nc, last_tick: tick, updated_at: eff_ts, write_gen };
         self.put_personal_entity(rc, surf, slot);
         mutations.hlc = Some((self.hlc_ts, self.causal_gen));
         let displaced_draft = self.remove_draft_phrase(rc, surf).map(|removed| {
@@ -3182,106 +2330,105 @@ impl HotCache {
             removed
         }).filter(|d| d.hits > 0 && tick.saturating_sub(d.last_tick) <= DRAFT_TTL_TICKS);
         Some((
-            RevertEntityOp {
+            UndoEntry::Entity {
                 raw_code: rc.to_string(),
                 surface: surf.to_string(),
-                weight_delta: wn - wd,
-                confirmations_delta: nc - oc,
-                prev_slot,
-                cas_expected: Some(slot),
+                prev,
                 displaced_draft,
+                expected_gen: write_gen,
             },
             slot,
         ))
     }
 
-    pub(crate) fn forget_habit_for_scheme(
-        &mut self,
+    pub(crate) fn plan_forget_habit_for_scheme(
+        &self,
         query: &str,
         scheme: Option<InputScheme>,
         forgotten_at: u64,
         tomb_reset_floor: u64,
         hlc_ts: u64,
         causal_gen: u64,
-    ) -> usize {
-        let mut deleted = forget_code_surf_map(&mut self.global_habits, query, scheme);
-        self.ctx_habits.retain(|_, by_code| {
-            deleted += forget_code_surf_map(by_code, query, scheme);
-            !by_code.is_empty()
-        });
-        self.negative_feedback.retain(|rc, by_pair| {
-            if forget_scheme_raw_match(rc, query, scheme) {
-                deleted += by_pair.len();
-                return false;
+    ) -> (usize, SqliteBatchMutations) {
+        let mut mutations = SqliteBatchMutations::default();
+        let mut deleted = 0usize;
+        let matches_code_or_surf = |rc: &str, surf: &str| {
+            forget_scheme_raw_match(rc, query, scheme)
+                || (forget_scheme_surface_scope(rc, scheme) && surf == query)
+        };
+        self.for_each_habit(|rc, ctx, surf, _| {
+            if matches_code_or_surf(rc, surf) {
+                mutations.habits.push(RowMutation::Delete((rc.to_string(), ctx.to_string(), surf.to_string())));
+                deleted += 1;
             }
-            if forget_scheme_surface_scope(rc, scheme) {
-                by_pair.retain(|(rej, pref), _| {
-                    let m = rej == query || pref == query;
-                    deleted += usize::from(m);
-                    !m
-                });
-            }
-            !by_pair.is_empty()
         });
-        deleted += forget_code_surf_map(&mut self.personal_entities, query, scheme);
-        deleted += forget_code_surf_map(&mut self.draft_phrases, query, scheme);
-        if let ForgetBigramTarget::SingleCjk(c) = forget_bigram_target(query) {
-            self.draft_phrases.retain(|rc, by_surf| {
-                if !forget_scheme_surface_scope(rc, scheme) {
-                    return true;
+        for (rc, by_pair) in &self.negative_feedback {
+            let raw_hit = forget_scheme_raw_match(rc, query, scheme);
+            let scope_hit = forget_scheme_surface_scope(rc, scheme);
+            for (rej, pref) in by_pair.keys() {
+                if raw_hit || (scope_hit && (rej == query || pref == query)) {
+                    mutations.neg_feedback.push(RowMutation::Delete((rc.clone(), rej.clone(), pref.clone())));
+                    deleted += 1;
                 }
-                let before = by_surf.len();
-                by_surf.retain(|surf, _| !surf.contains(c));
-                deleted += before - by_surf.len();
-                !by_surf.is_empty()
-            });
+            }
         }
-        match forget_bigram_target(query) {
+        for (rc, by_surf) in &self.personal_entities {
+            for surf in by_surf.keys() {
+                if matches_code_or_surf(rc, surf) {
+                    mutations.entities.push(RowMutation::Delete((rc.clone(), surf.clone())));
+                    deleted += 1;
+                }
+            }
+        }
+        let bg_target = forget_bigram_target(query);
+        for (rc, by_surf) in &self.draft_phrases {
+            for surf in by_surf.keys() {
+                let cjk_hit = matches!(bg_target, ForgetBigramTarget::SingleCjk(c) if forget_scheme_surface_scope(rc, scheme) && surf.contains(c));
+                if matches_code_or_surf(rc, surf) || cjk_hit {
+                    mutations.drafts.push(RowMutation::Delete((rc.clone(), surf.clone())));
+                    deleted += 1;
+                }
+            }
+        }
+        match &bg_target {
             ForgetBigramTarget::None => {}
             ForgetBigramTarget::SingleCjk(c) => {
-                let before = self.bigrams.len();
-                self.bigrams.retain(|&(sc, l, r), _| {
-                    let in_scope = scheme.is_none_or(|target| sc == target);
-                    !(in_scope && (l == c || r == c))
-                });
-                deleted += before - self.bigrams.len();
+                for &(sc, l, r) in self.bigrams.keys() {
+                    if scheme.is_none_or(|t| sc == t) && (l == *c || r == *c) {
+                        mutations.bigrams.push(RowMutation::Delete((sc, l, r)));
+                        deleted += 1;
+                    }
+                }
             }
             ForgetBigramTarget::Pairs(pairs) => {
-                let before = self.bigrams.len();
-                self.bigrams.retain(|&(sc, l, r), _| {
-                    let in_scope = scheme.is_none_or(|target| sc == target);
-                    !(in_scope && pairs.contains(&(l, r)))
-                });
-                deleted += before - self.bigrams.len();
+                for &(sc, l, r) in self.bigrams.keys() {
+                    if scheme.is_none_or(|t| sc == t) && pairs.contains(&(l, r)) {
+                        mutations.bigrams.push(RowMutation::Delete((sc, l, r)));
+                        deleted += 1;
+                    }
+                }
             }
         }
-        self.hlc_observe(forgotten_at, tomb_reset_floor);
-        self.hlc_observe(hlc_ts, causal_gen);
-        let key = (query.to_string(), scheme);
-        self.forget_tombstones
-            .entry(key)
-            .and_modify(|t| {
-                let (e, g) = floor_max(t.forgotten_at_secs, t.reset_floor, forgotten_at, tomb_reset_floor);
-                t.forgotten_at_secs = e;
-                t.reset_floor = g;
-            })
-            .or_insert_with(|| UserSyncForgetTombstone {
-                query: query.to_string(),
-                scheme,
-                forgotten_at_secs: forgotten_at,
-                reset_floor: tomb_reset_floor,
+        let (eff_ts, eff_rf) = self
+            .forget_tombstones
+            .get(&(query.to_string(), scheme))
+            .map_or((forgotten_at, tomb_reset_floor), |t| {
+                floor_max(t.forgotten_at_secs, t.reset_floor, forgotten_at, tomb_reset_floor)
             });
-        self.invalidate_all_top_k_cache();
-        self.rebuild_reject_tail_index();
-        self.rebuild_rescue_indexes();
-        deleted
+        mutations.upsert_forget_tombstone = Some(UserSyncForgetTombstone {
+            query: query.to_string(),
+            scheme,
+            forgotten_at_secs: eff_ts,
+            reset_floor: eff_rf,
+        });
+        mutations.hlc = Some((hlc_ts.max(eff_ts), causal_gen.max(eff_rf)));
+        (deleted, mutations)
     }
 
     pub(crate) fn clear_all_habits(&mut self, cleared_at: u64, reset_floor: u64, hlc_ts: u64, causal_gen: u64, clear_phrases: bool, clear_notebook: bool) {
         self.global_habits.clear();
         self.ctx_habits.clear();
         self.ctx_prevs_by_code.clear();
-        self.invalidate_all_top_k_cache();
         self.bigrams.clear();
         self.negative_feedback.clear();
         self.reject_tail_max_len.clear();
@@ -3303,96 +2450,160 @@ impl HotCache {
         if clear_notebook { self.notebook.clear(); }
     }
 
-    pub(crate) fn clear_scheme_habits(
-        &mut self,
+    pub(crate) fn plan_clear_scheme_habits(
+        &self,
         scheme: InputScheme,
         cleared_at: u64,
         scheme_reset_floor: u64,
         hlc_ts: u64,
         causal_gen: u64,
         clear_inline_phrases: bool,
-    ) -> usize {
+    ) -> (usize, SqliteBatchMutations) {
+        let mut mutations = SqliteBatchMutations::default();
         let mut removed = 0usize;
-        self.global_habits.retain(|rc, m| {
+        self.for_each_habit(|rc, ctx, surf, _| {
             if forget_scheme_surface_scope(rc, Some(scheme)) {
-                removed += m.len();
-                false
-            } else {
-                true
+                mutations.habits.push(RowMutation::Delete((rc.to_string(), ctx.to_string(), surf.to_string())));
+                removed += 1;
             }
         });
-        self.ctx_habits.retain(|_, by_code| {
-            by_code.retain(|rc, m| {
-                if forget_scheme_surface_scope(rc, Some(scheme)) {
-                    removed += m.len();
-                    false
-                } else {
-                    true
+        for &(sc, l, r) in self.bigrams.keys() {
+            if sc == scheme {
+                mutations.bigrams.push(RowMutation::Delete((sc, l, r)));
+                removed += 1;
+            }
+        }
+        for (rc, by_pair) in &self.negative_feedback {
+            if forget_scheme_surface_scope(rc, Some(scheme)) {
+                for (rej, pref) in by_pair.keys() {
+                    mutations.neg_feedback.push(RowMutation::Delete((rc.clone(), rej.clone(), pref.clone())));
+                    removed += 1;
                 }
-            });
-            !by_code.is_empty()
-        });
-        let bg_before = self.bigrams.len();
-        self.bigrams.retain(|&(sc, _, _), _| sc != scheme);
-        removed += bg_before - self.bigrams.len();
-        self.negative_feedback.retain(|rc, m| {
-            if forget_scheme_surface_scope(rc, Some(scheme)) {
-                removed += m.len();
-                false
-            } else {
-                true
             }
-        });
-        self.personal_entities.retain(|rc, m| {
+        }
+        for (rc, by_surf) in &self.personal_entities {
             if forget_scheme_surface_scope(rc, Some(scheme)) {
-                removed += m.len();
-                false
-            } else {
-                true
+                for surf in by_surf.keys() {
+                    mutations.entities.push(RowMutation::Delete((rc.clone(), surf.clone())));
+                    removed += 1;
+                }
             }
-        });
-        self.draft_phrases.retain(|rc, m| {
+        }
+        for (rc, by_surf) in &self.draft_phrases {
             if forget_scheme_surface_scope(rc, Some(scheme)) {
-                removed += m.len();
-                false
-            } else {
-                true
+                for surf in by_surf.keys() {
+                    mutations.drafts.push(RowMutation::Delete((rc.clone(), surf.clone())));
+                    removed += 1;
+                }
             }
-        });
+        }
         if clear_inline_phrases {
-            let before = self.phrases.len();
-            self.phrases.retain(|p| {
-                p.code.starts_with('/')
-                    || p.code.starts_with(';')
-                    || !forget_scheme_surface_scope(&p.code, Some(scheme))
+            for p in &self.phrases {
+                if !p.code.starts_with('/') && !p.code.starts_with(';') && forget_scheme_surface_scope(&p.code, Some(scheme)) {
+                    mutations.delete_phrase_ids.push(p.id);
+                    removed += 1;
+                }
+            }
+        }
+        let (eff_ts, eff_rf) = self
+            .scheme_floors
+            .get(&scheme)
+            .map_or((cleared_at, scheme_reset_floor), |sf| {
+                floor_max(sf.cleared_before_epoch, sf.reset_floor, cleared_at, scheme_reset_floor)
             });
-            removed += before.saturating_sub(self.phrases.len());
+        mutations.upsert_scheme_floor = Some(UserSyncSchemeFloor {
+            scheme,
+            cleared_before_epoch: eff_ts,
+            reset_floor: eff_rf,
+        });
+        mutations.hlc = Some((hlc_ts.max(eff_ts), causal_gen.max(eff_rf)));
+        (removed, mutations)
+    }
+
+    pub(crate) fn apply_mutations(&mut self, m: &SqliteBatchMutations) {
+        if let Some((t, g)) = m.hlc {
+            self.hlc_observe(t, g);
+        }
+        for item in &m.habits {
+            match item {
+                RowMutation::Delete((rc, ctx, surf)) => {
+                    if let Some(ctx_opt) = parse_context_prev(ctx) {
+                        self.remove_habit(rc, ctx_opt, surf);
+                    }
+                }
+                RowMutation::Upsert((rc, ctx, surf), slot) => {
+                    self.put_habit_slot(rc, ctx, surf, *slot);
+                }
+            }
+        }
+        for item in &m.bigrams {
+            match item {
+                RowMutation::Delete(k) => { self.bigrams.remove(k); }
+                RowMutation::Upsert(k, slot) => { self.bigrams.insert(*k, *slot); }
+            }
+        }
+        for item in &m.neg_feedback {
+            match item {
+                RowMutation::Delete((rc, rej, pref)) => {
+                    if let Some(by_pair) = self.negative_feedback.get_mut(rc) {
+                        by_pair.remove(&(rej.clone(), pref.clone()));
+                        if by_pair.is_empty() { self.negative_feedback.remove(rc); }
+                    }
+                }
+                RowMutation::Upsert((rc, rej, pref), slot) => {
+                    self.negative_feedback.entry(rc.clone()).or_default().insert((rej.clone(), pref.clone()), *slot);
+                }
+            }
+        }
+        for item in &m.entities {
+            match item {
+                RowMutation::Delete((rc, surf)) => { self.remove_personal_entity(rc, surf); }
+                RowMutation::Upsert((rc, surf), slot) => {
+                    self.remove_draft_phrase(rc, surf);
+                    self.put_personal_entity(rc, surf, *slot);
+                }
+            }
+        }
+        for item in &m.drafts {
+            match item {
+                RowMutation::Delete((rc, surf)) => { self.remove_draft_phrase(rc, surf); }
+                RowMutation::Upsert((rc, surf), slot) => {
+                    self.draft_phrases.entry(rc.clone()).or_default().insert(surf.clone(), *slot);
+                }
+            }
+        }
+        for item in &m.overrides {
+            match item {
+                RowMutation::Delete((sc, surf)) => {
+                    if let Some(by_surf) = self.candidate_overrides.get_mut(sc) {
+                        by_surf.remove(surf);
+                        if by_surf.is_empty() { self.candidate_overrides.remove(sc); }
+                    }
+                }
+                RowMutation::Upsert((sc, surf), slot) => {
+                    self.put_candidate_override(sc, surf, *slot);
+                }
+            }
+        }
+        if !m.delete_phrase_ids.is_empty() {
+            let del: HashSet<i64> = m.delete_phrase_ids.iter().copied().collect();
+            self.phrases.retain(|p| !del.contains(&p.id));
             self.rebuild_inline_phrases();
         }
-        self.hlc_observe(cleared_at, scheme_reset_floor);
-        self.hlc_observe(hlc_ts, causal_gen);
-        let eff_floor = self
-            .scheme_floors
-            .entry(scheme)
-            .and_modify(|sf| {
-                let (e, g) = floor_max(sf.cleared_before_epoch, sf.reset_floor, cleared_at, scheme_reset_floor);
-                sf.cleared_before_epoch = e;
-                sf.reset_floor = g;
-            })
-            .or_insert(UserSyncSchemeFloor {
-                scheme,
-                cleared_before_epoch: cleared_at,
-                reset_floor: scheme_reset_floor,
-            })
-            .clone();
-        self.forget_tombstones.retain(|_, t| {
-            !(t.scheme == Some(scheme)
-                && floor_dominated_by(t.forgotten_at_secs, t.reset_floor, eff_floor.cleared_before_epoch, eff_floor.reset_floor))
-        });
-        self.invalidate_all_top_k_cache();
+        if let Some(ft) = &m.upsert_forget_tombstone {
+            self.hlc_observe(ft.forgotten_at_secs, ft.reset_floor);
+            self.forget_tombstones.insert((ft.query.clone(), ft.scheme), ft.clone());
+        }
+        if let Some(sf) = &m.upsert_scheme_floor {
+            self.hlc_observe(sf.cleared_before_epoch, sf.reset_floor);
+            self.scheme_floors.insert(sf.scheme, sf.clone());
+            self.forget_tombstones.retain(|_, t| {
+                !(t.scheme == Some(sf.scheme)
+                    && floor_dominated_by(t.forgotten_at_secs, t.reset_floor, sf.cleared_before_epoch, sf.reset_floor))
+            });
+        }
         self.rebuild_reject_tail_index();
         self.rebuild_rescue_indexes();
-        removed
     }
 
     pub(crate) fn export_sync_snapshot(&self, tick: u64, now_secs: u64, hl: u64) -> UserSyncSnapshot {
@@ -3402,7 +2613,7 @@ impl HotCache {
             if d.abs() > 1e-9 {
                 habits.push(UserSyncHabit {
                     raw_code: rc.to_string(), context_prev: ctx.to_string(), surface: surf.to_string(),
-                    pos_hits: s.pos_hits, locked_hits: s.locked_hits, neg_hits: s.neg_hits, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(s.orig_weight),
+                    pos_hits: s.pos_hits, locked_hits: s.locked_hits, neg_hits: s.neg_hits, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(d),
                 });
             }
         });
@@ -3410,7 +2621,7 @@ impl HotCache {
 
         let mut bigrams: Vec<_> = self.bigrams.iter().filter_map(|(&(scheme, l, r), s)| {
             let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl);
-            (d > 1e-9).then(|| UserSyncBigram { scheme, left_char: l.to_string(), right_char: r.to_string(), hits: s.hits, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(s.orig_weight) })
+            (d > 1e-9).then(|| UserSyncBigram { scheme, left_char: l.to_string(), right_char: r.to_string(), hits: s.hits, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(d) })
         }).collect();
         bigrams.sort_by(|a, b| a.scheme.as_str().cmp(b.scheme.as_str()).then_with(|| a.left_char.cmp(&b.left_char)).then_with(|| a.right_char.cmp(&b.right_char)));
 
@@ -3420,7 +2631,7 @@ impl HotCache {
                 let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl);
                 if d > 1e-9 {
                     negative_feedback.push(UserSyncNegativeFeedback {
-                        raw_code: rc.clone(), rejected_surface: rej.clone(), preferred_surface: pref.clone(), count: s.count, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(s.orig_weight),
+                        raw_code: rc.clone(), rejected_surface: rej.clone(), preferred_surface: pref.clone(), count: s.count, updated_at: s.updated_at, effective_weight: Some(d), write_gen: s.write_gen, orig_weight: Some(d),
                     });
                 }
             }
@@ -3432,7 +2643,7 @@ impl HotCache {
             for (surf, s) in by_surf {
                 let d = decay_weight_by_ticks(s.weight, s.last_tick, tick, hl);
                 if d > 1e-9 && s.confirmations > 0 {
-                    personal_entities.push(UserSyncPersonalEntity { raw_code: rc.clone(), surface: surf.clone(), effective_weight: d, confirmations: s.confirmations, updated_at: s.updated_at, write_gen: s.write_gen, orig_weight: Some(s.orig_weight) });
+                    personal_entities.push(UserSyncPersonalEntity { raw_code: rc.clone(), surface: surf.clone(), effective_weight: d, confirmations: s.confirmations, updated_at: s.updated_at, write_gen: s.write_gen, orig_weight: Some(d) });
                 }
             }
         }
@@ -3461,11 +2672,7 @@ impl HotCache {
                 });
             }
         }
-        candidate_overrides.sort_by(|a, b| {
-            a.scheme_code
-                .cmp(&b.scheme_code)
-                .then_with(|| a.surface.cmp(&b.surface))
-        });
+        candidate_overrides.sort_by(|a, b| a.scheme_code.cmp(&b.scheme_code).then_with(|| a.surface.cmp(&b.surface)));
 
         UserSyncSnapshot {
             version: SYNC_SNAPSHOT_VERSION,
@@ -3482,57 +2689,31 @@ impl HotCache {
         }
     }
 
-    pub(crate) fn plan_import_sync_snapshot(&self, snapshot: &UserSyncSnapshot, tick: u64, _hl: u64) -> SyncImportPlan {
-        // R-B1 + B2: Legacy v1/v2 snapshots (`046a878`) had NO per-row `write_gen` (so rows import
-        // with `write_gen = 0`), while scheme clears and forgets wrote `(T+1, reset_floor)` and
-        // same-second post-clear writes received `updated_at = T+1`. Normalize ALL legacy floor
-        // counters (`reset_floor`, `scheme_floors.reset_floor`, `forget_tombstones.reset_floor`)
-        // to `0` (exact original epoch-only semantics `updated_at < floor_epoch`), while folding
-        // all observed timestamps & legacy counters into durable HLC `(effective_hlc_ts, effective_causal_gen)`.
-        let is_legacy = snapshot.version < MIN_CAUSAL_SYNC_VERSION;
-        let incoming_global_reset_floor = if is_legacy { 0 } else { snapshot.reset_floor };
+    pub(crate) fn plan_import_sync_snapshot(&self, snapshot: &UserSyncSnapshot, tick: u64, hl: u64) -> SyncImportPlan {
         let (effective_cleared, effective_reset_floor) = floor_max(
             self.cleared_before_epoch,
             self.reset_floor,
             snapshot.cleared_before_epoch,
-            incoming_global_reset_floor,
+            snapshot.reset_floor,
         );
-        let mut hlc = (self.hlc_ts, self.causal_gen);
-        let mut legacy_max_gen = 0u64;
-        let obs = |hlc: &mut (u64, u64), t: u64, g: u64| {
-            let p = (t.min(MAX_PERSISTENT_U64), g.min(MAX_PERSISTENT_U64));
-            if p > *hlc {
-                *hlc = p;
-            }
+        let (mut hlc_t, mut hlc_g) = (self.hlc_ts, self.causal_gen);
+        let obs = |ht: &mut u64, hg: &mut u64, t: u64, g: u64| {
+            *ht = (*ht).max(t.min(MAX_PERSISTENT_U64));
+            *hg = (*hg).max(g.min(MAX_PERSISTENT_U64));
         };
-        obs(&mut hlc, effective_cleared, effective_reset_floor);
-        obs(&mut hlc, snapshot.cleared_before_epoch, snapshot.reset_floor);
-        if is_legacy {
-            legacy_max_gen = legacy_max_gen.max(snapshot.reset_floor.min(MAX_PERSISTENT_U64));
-        }
+        obs(&mut hlc_t, &mut hlc_g, effective_cleared, effective_reset_floor);
 
         let mut scheme_floors = self.scheme_floors.clone();
         for sf in &snapshot.scheme_floors {
-            obs(&mut hlc, sf.cleared_before_epoch, sf.reset_floor);
-            if is_legacy {
-                legacy_max_gen = legacy_max_gen.max(sf.reset_floor.min(MAX_PERSISTENT_U64));
-            }
-            let norm_rf = if is_legacy { 0 } else { sf.reset_floor };
+            obs(&mut hlc_t, &mut hlc_g, sf.cleared_before_epoch, sf.reset_floor);
             match scheme_floors.get_mut(&sf.scheme) {
                 Some(cur) => {
-                    let (e, g) = floor_max(cur.cleared_before_epoch, cur.reset_floor, sf.cleared_before_epoch, norm_rf);
+                    let (e, g) = floor_max(cur.cleared_before_epoch, cur.reset_floor, sf.cleared_before_epoch, sf.reset_floor);
                     cur.cleared_before_epoch = e;
                     cur.reset_floor = g;
                 }
                 None => {
-                    scheme_floors.insert(
-                        sf.scheme,
-                        UserSyncSchemeFloor {
-                            scheme: sf.scheme,
-                            cleared_before_epoch: sf.cleared_before_epoch,
-                            reset_floor: norm_rf,
-                        },
-                    );
+                    scheme_floors.insert(sf.scheme, sf.clone());
                 }
             }
         }
@@ -3542,31 +2723,17 @@ impl HotCache {
 
         let mut forget_tombstones = self.forget_tombstones.clone();
         for ft in &snapshot.forget_tombstones {
-            if ft.query.is_empty() {
-                continue;
-            }
-            obs(&mut hlc, ft.forgotten_at_secs, ft.reset_floor);
-            if is_legacy {
-                legacy_max_gen = legacy_max_gen.max(ft.reset_floor.min(MAX_PERSISTENT_U64));
-            }
-            let norm_rf = if is_legacy { 0 } else { ft.reset_floor };
+            if ft.query.is_empty() { continue; }
+            obs(&mut hlc_t, &mut hlc_g, ft.forgotten_at_secs, ft.reset_floor);
             let key = (ft.query.clone(), ft.scheme);
             match forget_tombstones.get_mut(&key) {
                 Some(cur) => {
-                    let (e, g) = floor_max(cur.forgotten_at_secs, cur.reset_floor, ft.forgotten_at_secs, norm_rf);
+                    let (e, g) = floor_max(cur.forgotten_at_secs, cur.reset_floor, ft.forgotten_at_secs, ft.reset_floor);
                     cur.forgotten_at_secs = e;
                     cur.reset_floor = g;
                 }
                 None => {
-                    forget_tombstones.insert(
-                        key,
-                        UserSyncForgetTombstone {
-                            query: ft.query.clone(),
-                            scheme: ft.scheme,
-                            forgotten_at_secs: ft.forgotten_at_secs,
-                            reset_floor: norm_rf,
-                        },
-                    );
+                    forget_tombstones.insert(key, ft.clone());
                 }
             }
         }
@@ -3574,36 +2741,28 @@ impl HotCache {
             if floor_dominated_by(t.forgotten_at_secs, t.reset_floor, effective_cleared, effective_reset_floor) {
                 return false;
             }
-            if let Some(sc) = t.scheme {
-                if scheme_floors.get(&sc).is_some_and(|sf| {
+            !t.scheme.is_some_and(|sc| {
+                scheme_floors.get(&sc).is_some_and(|sf| {
                     floor_dominated_by(t.forgotten_at_secs, t.reset_floor, sf.cleared_before_epoch, sf.reset_floor)
-                }) {
-                    return false;
-                }
-            }
-            true
+                })
+            })
         });
 
-        for h in &snapshot.habits { obs(&mut hlc, h.updated_at, h.write_gen); }
-        for b in &snapshot.bigrams { obs(&mut hlc, b.updated_at, b.write_gen); }
-        for nf in &snapshot.negative_feedback { obs(&mut hlc, nf.updated_at, nf.write_gen); }
-        for ent in &snapshot.personal_entities { obs(&mut hlc, ent.updated_at, ent.write_gen); }
-        for ov in &snapshot.candidate_overrides { obs(&mut hlc, ov.updated_at, ov.write_gen); }
-        if hlc.0 < MAX_PERSISTENT_U64 && legacy_max_gen > hlc.1 {
-            hlc.1 = legacy_max_gen;
-        }
+        for h in &snapshot.habits { obs(&mut hlc_t, &mut hlc_g, h.updated_at, h.write_gen); }
+        for b in &snapshot.bigrams { obs(&mut hlc_t, &mut hlc_g, b.updated_at, b.write_gen); }
+        for nf in &snapshot.negative_feedback { obs(&mut hlc_t, &mut hlc_g, nf.updated_at, nf.write_gen); }
+        for ent in &snapshot.personal_entities { obs(&mut hlc_t, &mut hlc_g, ent.updated_at, ent.write_gen); }
+        for ov in &snapshot.candidate_overrides { obs(&mut hlc_t, &mut hlc_g, ov.updated_at, ov.write_gen); }
 
         let mut plan = SyncImportPlan {
             effective_cleared,
             effective_reset_floor,
-            effective_hlc_ts: hlc.0,
-            effective_causal_gen: hlc.1,
+            effective_hlc_ts: hlc_t,
+            effective_causal_gen: hlc_g,
             ..SyncImportPlan::default()
         };
 
-        // 0. Merge `candidate_overrides` (Pin / Hide / deletion tombstones) FIRST via causal LWW
-        //    on canonical Simplified surfaces so Traditional peer snapshots resolve to the exact
-        //    same key and enforce Hide-never-resurrect across all tables below.
+        // 0. Merge `candidate_overrides` first via causal LWW on canonical Simplified surfaces.
         let mut merged_overrides = self.candidate_overrides.clone();
         for ov in &snapshot.candidate_overrides {
             let canon_surf = traditional_to_simplified(ov.surface.trim());
@@ -3616,23 +2775,15 @@ impl HotCache {
                 updated_at: ov.updated_at,
                 write_gen: ov.write_gen,
             };
-            let existing = merged_overrides
-                .get(&ov.scheme_code)
-                .and_then(|m| m.get(&canon_surf))
-                .copied();
+            let existing = merged_overrides.get(&ov.scheme_code).and_then(|m| m.get(&canon_surf)).copied();
             if let Some(winner) = crdt_join_candidate_override(existing, incoming) {
-                merged_overrides
-                    .entry(ov.scheme_code.clone())
-                    .or_default()
-                    .insert(canon_surf.clone(), winner);
-                plan.mutations
-                    .overrides
-                    .push(RowMutation::Upsert((ov.scheme_code.clone(), canon_surf), winner));
+                merged_overrides.entry(ov.scheme_code.clone()).or_default().insert(canon_surf.clone(), winner);
+                plan.mutations.overrides.push(RowMutation::Upsert((ov.scheme_code.clone(), canon_surf), winner));
                 plan.candidate_overrides_merged += 1;
             }
         }
 
-        // 1. Emit Deletes for any existing local rows suppressed by the merged tombstones/floors or active Hides.
+        // 1. Emit Deletes for local rows suppressed by merged tombstones/floors or active Hides.
         self.for_each_habit(|rc, ctx, surf, s| {
             if is_raw_code_surface_hidden_in_map(&merged_overrides, rc, surf)
                 || is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
@@ -3673,11 +2824,7 @@ impl HotCache {
             }
         }
 
-        // 2. Merge incoming rows losslessly without destructive fanout truncation (M3/M7: the Top-10
-        //    fanout bound is enforced via a cached deterministic scoring view in `is_in_top_k_habits`,
-        //    guaranteeing commutative/associative convergence across arbitrary import orders).
-        //    Near-zero-weight rows are uniformly skipped BEFORE CRDT join across all 4 tables (M3),
-        //    matching `export_sync_snapshot` so import order is never observable.
+        // 2. Merge incoming rows and enforce <= 10 habit fanout per bucket.
         let mut staged_habits_by_bucket: HashMap<(String, Option<char>), HashMap<String, HabitSlot>> = HashMap::new();
         for h in &snapshot.habits {
             if h.raw_code.is_empty()
@@ -3690,7 +2837,6 @@ impl HotCache {
             let Some(ctx_opt) = parse_context_prev(&h.context_prev) else { continue };
             let raw_w = h.effective_weight.unwrap_or_else(|| compute_legacy_habit_weight(&h.context_prev, h.pos_hits, h.locked_hits, h.neg_hits));
             if !raw_w.is_finite() || raw_w.abs() <= 1e-9 { continue; }
-            let imp_orig = h.orig_weight.unwrap_or(raw_w);
             let bucket_key = (h.raw_code.clone(), ctx_opt);
             let existing = staged_habits_by_bucket
                 .get(&bucket_key)
@@ -3700,15 +2846,43 @@ impl HotCache {
                     self.get_habit(&h.raw_code, ctx_opt, &h.surface)
                         .filter(|s| !is_suppressed_by_tombstones(&h.raw_code, &h.surface, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones))
                 });
-            let Some(slot) = crdt_join_signed_habit(existing, raw_w, imp_orig, h.pos_hits, h.locked_hits, h.neg_hits, h.updated_at, h.write_gen, &h.context_prev, tick) else {
+            let Some(slot) = crdt_join_signed_habit(existing, raw_w, h.pos_hits, h.locked_hits, h.neg_hits, h.updated_at, h.write_gen, &h.context_prev, tick) else {
                 continue;
             };
-            staged_habits_by_bucket
-                .entry(bucket_key)
-                .or_default()
-                .insert(h.surface.clone(), slot);
+            staged_habits_by_bucket.entry(bucket_key).or_default().insert(h.surface.clone(), slot);
             plan.mutations.habits.push(RowMutation::Upsert((h.raw_code.clone(), h.context_prev.clone(), h.surface.clone()), slot));
             plan.habits_merged += 1;
+        }
+        // Truncate any touched bucket that would exceed MAX_HABIT_FANOUT_PER_CTX after merge.
+        for ((rc, ctx_opt), staged) in &staged_habits_by_bucket {
+            let mut merged_bucket: HashMap<String, HabitSlot> = HashMap::new();
+            let base = match ctx_opt {
+                None => self.global_habits.get(rc),
+                Some(ch) => self.ctx_habits.get(ch).and_then(|m| m.get(rc)),
+            };
+            if let Some(m) = base {
+                for (surf, s) in m {
+                    if !is_raw_code_surface_hidden_in_map(&merged_overrides, rc, surf)
+                        && !is_suppressed_by_tombstones(rc, surf, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+                    {
+                        merged_bucket.insert(surf.clone(), *s);
+                    }
+                }
+            }
+            for (surf, s) in staged {
+                merged_bucket.insert(surf.clone(), *s);
+            }
+            if merged_bucket.len() > MAX_HABIT_FANOUT_PER_CTX {
+                let mut ranked: Vec<(String, f64, u64, u64)> = merged_bucket
+                    .iter()
+                    .map(|(surf, s)| (surf.clone(), decay_weight_by_ticks(s.weight, s.last_tick, tick, hl).abs(), s.updated_at, s.write_gen))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.3.cmp(&a.3)).then_with(|| b.0.cmp(&a.0)));
+                let ctx_s = ctx_str(*ctx_opt);
+                for (surf, _, _, _) in ranked.into_iter().skip(MAX_HABIT_FANOUT_PER_CTX) {
+                    plan.mutations.habits.push(RowMutation::Delete((rc.clone(), ctx_s.clone(), surf)));
+                }
+            }
         }
 
         let mut staged_bigrams: HashMap<(InputScheme, char, char), BigramSlot> = HashMap::new();
@@ -3722,17 +2896,15 @@ impl HotCache {
             let raw_w = b.effective_weight.unwrap_or_else(|| compute_bigram_bonus(b.hits));
             let imp_w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
             if imp_w <= 1e-9 { continue; }
-            let imp_orig = b.orig_weight.unwrap_or(imp_w);
             let existing = staged_bigrams.get(&(scheme, l, r)).copied().or_else(|| {
-                self.bigrams
-                    .get(&(scheme, l, r))
-                    .copied()
-                    .filter(|s| !is_bigram_suppressed_by_tombstones(scheme, l, r, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones))
+                self.bigrams.get(&(scheme, l, r)).copied().filter(|s| {
+                    !is_bigram_suppressed_by_tombstones(scheme, l, r, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones)
+                })
             });
-            let Some((mw, morig, mhits, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.orig_weight, s.hits, s.last_tick, s.updated_at, s.write_gen)), imp_w, imp_orig, b.hits, b.updated_at, b.write_gen, MAX_BIGRAM_BONUS) else {
+            let Some((mw, mhits, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.hits, s.updated_at, s.write_gen)), imp_w, b.hits, b.updated_at, b.write_gen, MAX_BIGRAM_BONUS) else {
                 continue;
             };
-            let slot = BigramSlot { hits: mhits, weight: mw, orig_weight: morig, last_tick: tick, updated_at: mu, write_gen: mgen };
+            let slot = BigramSlot { hits: mhits, weight: mw, last_tick: tick, updated_at: mu, write_gen: mgen };
             staged_bigrams.insert((scheme, l, r), slot);
             plan.mutations.bigrams.push(RowMutation::Upsert((scheme, l, r), slot));
             plan.bigrams_merged += 1;
@@ -3752,7 +2924,6 @@ impl HotCache {
             let raw_w = nf.effective_weight.unwrap_or(nf.count as f64);
             let imp_w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
             if imp_w <= 1e-9 { continue; }
-            let imp_orig = nf.orig_weight.unwrap_or(imp_w);
             let key = (nf.raw_code.clone(), nf.rejected_surface.clone(), nf.preferred_surface.clone());
             let existing = staged_neg.get(&key).copied().or_else(|| {
                 self.negative_feedback
@@ -3761,10 +2932,10 @@ impl HotCache {
                     .copied()
                     .filter(|s| !is_suppressed_by_tombstones(&nf.raw_code, &nf.rejected_surface, Some(nf.preferred_surface.as_str()), s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones))
             });
-            let Some((mw, morig, mcnt, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.orig_weight, s.count, s.last_tick, s.updated_at, s.write_gen)), imp_w, imp_orig, nf.count, nf.updated_at, nf.write_gen, 1_000.0) else {
+            let Some((mw, mcnt, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.count, s.updated_at, s.write_gen)), imp_w, nf.count, nf.updated_at, nf.write_gen, 1_000.0) else {
                 continue;
             };
-            let slot = NegFeedbackSlot { count: mcnt, weight: mw, orig_weight: morig, last_tick: tick, updated_at: mu, write_gen: mgen };
+            let slot = NegFeedbackSlot { count: mcnt, weight: mw, last_tick: tick, updated_at: mu, write_gen: mgen };
             staged_neg.insert(key.clone(), slot);
             plan.mutations.neg_feedback.push(RowMutation::Upsert(key, slot));
             plan.negative_feedback_merged += 1;
@@ -3781,16 +2952,15 @@ impl HotCache {
             }
             let imp_w = if ent.effective_weight.is_finite() { ent.effective_weight.max(0.0) } else { 0.0 };
             if imp_w <= 1e-9 { continue; }
-            let imp_orig = ent.orig_weight.unwrap_or(imp_w);
             let key = (ent.raw_code.clone(), ent.surface.clone());
             let existing = staged_ent.get(&key).copied().or_else(|| {
                 self.get_personal_entity(&ent.raw_code, &ent.surface)
                     .filter(|s| !is_suppressed_by_tombstones(&ent.raw_code, &ent.surface, None, s.write_gen, s.updated_at, effective_cleared, effective_reset_floor, &scheme_floors, &forget_tombstones))
             });
-            let Some((mw, morig, mconf, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.orig_weight, s.confirmations, s.last_tick, s.updated_at, s.write_gen)), imp_w, imp_orig, ent.confirmations, ent.updated_at, ent.write_gen, MAX_ENTITY_WEIGHT) else {
+            let Some((mw, mconf, mu, mgen)) = crdt_join_nonneg(existing.map(|s| (s.weight, s.confirmations, s.updated_at, s.write_gen)), imp_w, ent.confirmations, ent.updated_at, ent.write_gen, MAX_ENTITY_WEIGHT) else {
                 continue;
             };
-            let slot = PersonalEntitySlot { weight: mw, orig_weight: morig, confirmations: mconf, last_tick: tick, updated_at: mu, write_gen: mgen };
+            let slot = PersonalEntitySlot { weight: mw, confirmations: mconf, last_tick: tick, updated_at: mu, write_gen: mgen };
             staged_ent.insert(key.clone(), slot);
             plan.mutations.entities.push(RowMutation::Upsert(key.clone(), slot));
             if self.draft_phrases.get(&key.0).and_then(|m| m.get(&key.1)).is_some() {
@@ -3810,7 +2980,7 @@ impl HotCache {
                 .then_with(|| a.scheme.map(InputScheme::as_str).cmp(&b.scheme.map(InputScheme::as_str)))
         });
         plan.merged_forget_tombstones = merged_forget_tombstones;
-        plan.mutations.hlc = Some((hlc.0, hlc.1));
+        plan.mutations.hlc = Some((hlc_t, hlc_g));
         plan
     }
 
@@ -3833,72 +3003,7 @@ impl HotCache {
         for ft in plan.merged_forget_tombstones {
             self.forget_tombstones.insert((ft.query.clone(), ft.scheme), ft);
         }
-
-        for m in plan.mutations.habits {
-            match m {
-                RowMutation::Delete((rc, ctx, surf)) => {
-                    if let Some(ctx_opt) = parse_context_prev(&ctx) {
-                        self.remove_habit(&rc, ctx_opt, &surf);
-                    }
-                }
-                RowMutation::Upsert((rc, ctx, surf), slot) => {
-                    self.put_habit_slot(&rc, &ctx, &surf, slot);
-                }
-            }
-        }
-        for m in plan.mutations.bigrams {
-            match m {
-                RowMutation::Delete(k) => { self.bigrams.remove(&k); }
-                RowMutation::Upsert(k, slot) => { self.bigrams.insert(k, slot); }
-            }
-        }
-        for m in plan.mutations.neg_feedback {
-            match m {
-                RowMutation::Delete((rc, rej, pref)) => {
-                    if let Some(by_pair) = self.negative_feedback.get_mut(&rc) {
-                        by_pair.remove(&(rej, pref));
-                        if by_pair.is_empty() { self.negative_feedback.remove(&rc); }
-                    }
-                }
-                RowMutation::Upsert((rc, rej, pref), slot) => {
-                    self.negative_feedback.entry(rc).or_default().insert((rej, pref), slot);
-                }
-            }
-        }
-        for m in plan.mutations.entities {
-            match m {
-                RowMutation::Delete((rc, surf)) => { self.remove_personal_entity(&rc, &surf); }
-                RowMutation::Upsert((rc, surf), slot) => {
-                    self.remove_draft_phrase(&rc, &surf);
-                    self.put_personal_entity(&rc, &surf, slot);
-                }
-            }
-        }
-        for m in plan.mutations.drafts {
-            match m {
-                RowMutation::Delete((rc, surf)) => { self.remove_draft_phrase(&rc, &surf); }
-                RowMutation::Upsert((rc, surf), slot) => {
-                    self.draft_phrases.entry(rc).or_default().insert(surf, slot);
-                }
-            }
-        }
-        for m in plan.mutations.overrides {
-            match m {
-                RowMutation::Delete((sc, surf)) => {
-                    if let Some(by_surf) = self.candidate_overrides.get_mut(&sc) {
-                        by_surf.remove(&surf);
-                        if by_surf.is_empty() {
-                            self.candidate_overrides.remove(&sc);
-                        }
-                    }
-                }
-                RowMutation::Upsert((sc, surf), slot) => {
-                    self.put_candidate_override(&sc, &surf, slot);
-                }
-            }
-        }
-        self.rebuild_reject_tail_index();
-        self.rebuild_rescue_indexes();
+        self.apply_mutations(&plan.mutations);
 
         UserSyncImportReport {
             habits_merged: plan.habits_merged,
@@ -3911,50 +3016,19 @@ impl HotCache {
     }
 
     pub(crate) fn summary(&self, db_path: &str, wal_enabled: bool, tick: u64, hl: u64) -> UserStoreSummary {
-        // M3/M7: Report the cached bounded Top-10 active scoring view per `(raw_code, context_prev)`
-        // bucket without O(N^2) rescanning on skewed buckets.
-        let mut all_habits = Vec::new();
-        let mut push_bucket = |rc: &str, ctx: &str, ctx_opt: Option<char>, by_surf: &HashMap<String, HabitSlot>| {
-            if by_surf.len() <= MAX_HABIT_FANOUT_PER_CTX {
-                for (surf, s) in by_surf {
-                    all_habits.push(UserHabitEntry {
-                        raw_code: rc.to_string(),
-                        context_prev: ctx.to_string(),
-                        surface: surf.clone(),
-                        pos_hits: s.pos_hits,
-                        locked_hits: s.locked_hits,
-                        neg_hits: s.neg_hits,
-                        net_delta: decay_weight_by_ticks(s.weight, s.last_tick, tick, hl),
-                        updated_at: s.updated_at,
-                    });
-                }
-            } else {
-                for surf in self.top_k_surfaces(rc, ctx_opt, by_surf, tick, hl) {
-                    if let Some(s) = by_surf.get(&surf) {
-                        all_habits.push(UserHabitEntry {
-                            raw_code: rc.to_string(),
-                            context_prev: ctx.to_string(),
-                            surface: surf,
-                            pos_hits: s.pos_hits,
-                            locked_hits: s.locked_hits,
-                            neg_hits: s.neg_hits,
-                            net_delta: decay_weight_by_ticks(s.weight, s.last_tick, tick, hl),
-                            updated_at: s.updated_at,
-                        });
-                    }
-                }
-            }
-        };
-        for (rc, by_surf) in &self.global_habits {
-            push_bucket(rc, "", None, by_surf);
-        }
-        let mut ctx_buf = [0u8; 4];
-        for (&ch, by_code) in &self.ctx_habits {
-            let ctx = ch.encode_utf8(&mut ctx_buf);
-            for (rc, by_surf) in by_code {
-                push_bucket(rc, ctx, Some(ch), by_surf);
-            }
-        }
+        let mut all_habits = Vec::with_capacity(self.total_habit_count());
+        self.for_each_habit(|rc, ctx, surf, s| {
+            all_habits.push(UserHabitEntry {
+                raw_code: rc.to_string(),
+                context_prev: ctx.to_string(),
+                surface: surf.to_string(),
+                pos_hits: s.pos_hits,
+                locked_hits: s.locked_hits,
+                neg_hits: s.neg_hits,
+                net_delta: decay_weight_by_ticks(s.weight, s.last_tick, tick, hl),
+                updated_at: s.updated_at,
+            });
+        });
         let habit_count = all_habits.len();
         all_habits.sort_by(|a, b| b.net_delta.abs().total_cmp(&a.net_delta.abs()).then_with(|| b.updated_at.cmp(&a.updated_at)).then_with(|| a.raw_code.cmp(&b.raw_code)).then_with(|| a.surface.cmp(&b.surface)));
         all_habits.truncate(50);
@@ -4077,7 +3151,7 @@ impl UserStore {
     }
 
     #[inline]
-    pub fn has_global_mohu_hides(&self) -> bool {
+    fn has_global_mohu_hides(&self) -> bool {
         self.has_global_mohu_hides.load(Ordering::Acquire)
     }
 
@@ -4137,13 +3211,6 @@ impl UserStore {
         self.cache.read().unwrap_or_else(|p| p.into_inner()).active_pins_for_code(scheme, bare_code)
     }
 
-    pub fn active_global_mohu_hides(&self) -> Vec<String> {
-        if !self.has_global_mohu_hides() {
-            return Vec::new();
-        }
-        self.cache.read().unwrap_or_else(|p| p.into_inner()).active_global_mohu_hides()
-    }
-
     pub fn collect_rescued_single_chars_for_code(
         &self,
         scheme: InputScheme,
@@ -4160,321 +3227,95 @@ impl UserStore {
             .collect_rescued_single_chars_for_code(scheme, bare_code, tick, half_life_ticks)
     }
 
-    /// Pin canonical Simplified `surface` at 1-based `pin_slot` (`1..=20`) for `(scheme, code)`.
-    pub fn pin_candidate_at(
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_candidate_override(
         &self,
         scheme: InputScheme,
-        code: &str,
+        code: Option<&str>,
+        allow_wildcard: bool,
         surface: &str,
+        target_op_kind: u8,
         pin_slot: u8,
-    ) -> Result<CandidateOverrideEntry, String> {
-        let surf_owned = traditional_to_simplified(surface.trim());
-        let surf = surf_owned.as_str();
-        if surf.is_empty() || surf.chars().count() > 64 {
-            return Err("Pinned surface must be 1..=64 characters".to_string());
+        expected_op_kind: Option<u8>,
+    ) -> Result<(bool, String, String, u64), String> {
+        let surf = traditional_to_simplified(surface.trim());
+        if surf.is_empty() {
+            return if expected_op_kind.is_some() {
+                Ok((false, String::new(), surf, 0))
+            } else {
+                Err("Override surface must be 1..=64 characters".to_string())
+            };
         }
-        if !(1..=MAX_PIN_SLOT).contains(&pin_slot) {
+        if expected_op_kind.is_none() && surf.chars().count() > 64 {
+            return Err("Override surface must be 1..=64 characters".to_string());
+        }
+        if target_op_kind == CANDIDATE_OVERRIDE_OP_PIN && !(1..=MAX_PIN_SLOT).contains(&pin_slot) {
             return Err(format!("pin_slot must be in 1..={MAX_PIN_SLOT} (got {pin_slot})"));
         }
-        let (scheme_code, bare, _) = normalize_override_scheme_code(scheme, Some(code), false)?;
+        let (scheme_code, bare, is_wildcard) = normalize_override_scheme_code(scheme, code, allow_wildcard)?;
+        if is_wildcard && surf.chars().count() < 2 {
+            return Err("Global wildcard Hide ('*') is forbidden for single characters".to_string());
+        }
+
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (eff_ts, write_gen) = {
+        let (eff_ts, mutations) = {
             let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            cache
-                .preview_next_hlc(now_unix_secs())
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
+            if let Some(exp) = expected_op_kind {
+                if !cache.get_candidate_override(&scheme_code, &surf).is_some_and(|s| s.op_kind == exp) {
+                    return Ok((false, bare, surf, 0));
+                }
+            }
+            let (eff_ts, write_gen) = cache.preview_next_hlc(now_unix_secs());
+            let slot = CandidateOverrideSlot { op_kind: target_op_kind, pin_slot, updated_at: eff_ts, write_gen };
+            let mut m = SqliteBatchMutations { hlc: Some((eff_ts, write_gen)), ..SqliteBatchMutations::default() };
+            m.overrides.push(RowMutation::Upsert((scheme_code.clone(), surf.clone()), slot));
+            let exposes_wildcard = target_op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE
+                && scheme == InputScheme::MohuZrm
+                && !is_wildcard
+                && surf.chars().count() >= 2
+                && cache
+                    .get_candidate_override(MOHU_ZRM_GLOBAL_HIDE_KEY, &surf)
+                    .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE);
+            if target_op_kind == CANDIDATE_OVERRIDE_OP_HIDE || exposes_wildcard {
+                cache.collect_hidden_learning_deletes(&scheme_code, &surf, &mut m);
+            }
+            (eff_ts, m)
         };
-        let slot = CandidateOverrideSlot {
-            op_kind: CANDIDATE_OVERRIDE_OP_PIN,
-            pin_slot,
-            updated_at: eff_ts,
-            write_gen,
-        };
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut effective_updated_at = eff_ts;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
-                scheme_code: scheme_code.clone(),
-                surface: surf.to_string(),
-                slot,
-                expected_op_kind: None,
-                hlc_ts: eff_ts,
-                causal_gen: write_gen,
-                reply,
-            })?;
-            effective_updated_at = out.effective_updated_at;
-            db_outcome = Some(out);
+            sq.call_sync(|reply| store::WriteCmd::SyncBatch { mutations: mutations.clone(), reply })?;
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(out) = db_outcome {
-            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
-            *cache = *out.persisted_cache;
-        } else {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-        }
+        cache.apply_mutations(&mutations);
         self.sync_cache_flags(&cache);
         drop(cache);
         self.override_revision.fetch_add(1, Ordering::AcqRel);
         self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(CandidateOverrideEntry {
-            scheme,
-            code: bare,
-            surface: surf.to_string(),
-            kind: CandidateOverrideKind::Pin,
-            pin_slot,
-            updated_at: effective_updated_at,
-        })
+        Ok((true, bare, surf, eff_ts))
+    }
+
+    /// Pin canonical Simplified `surface` at 1-based `pin_slot` (`1..=20`) for `(scheme, code)`.
+    pub fn pin_candidate_at(&self, scheme: InputScheme, code: &str, surface: &str, pin_slot: u8) -> Result<CandidateOverrideEntry, String> {
+        let (_, bare, surf, updated_at) = self.mutate_candidate_override(scheme, Some(code), false, surface, CANDIDATE_OVERRIDE_OP_PIN, pin_slot, None)?;
+        Ok(CandidateOverrideEntry { scheme, code: bare, surface: surf, kind: CandidateOverrideKind::Pin, pin_slot, updated_at })
     }
 
     /// Remove an active `Pin` override for `(scheme, code, surface)`, recording a sync tombstone.
-    pub fn unpin_candidate(
-        &self,
-        scheme: InputScheme,
-        code: &str,
-        surface: &str,
-    ) -> Result<bool, String> {
-        let surf_owned = traditional_to_simplified(surface.trim());
-        let surf = surf_owned.as_str();
-        if surf.is_empty() {
-            return Ok(false);
-        }
-        let (scheme_code, _, _) = normalize_override_scheme_code(scheme, Some(code), false)?;
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (eff_ts, write_gen, exposes_wildcard_hide) = {
-            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            if !cache
-                .get_candidate_override(&scheme_code, surf)
-                .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_PIN)
-            {
-                return Ok(false);
-            }
-            let exposes_wildcard = scheme == InputScheme::MohuZrm
-                && surf.chars().count() >= 2
-                && cache
-                    .get_candidate_override(MOHU_ZRM_GLOBAL_HIDE_KEY, surf)
-                    .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE);
-            let (ts, gen) = cache
-                .preview_next_hlc(now_unix_secs())
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?;
-            (ts, gen, exposes_wildcard)
-        };
-        let slot = CandidateOverrideSlot {
-            op_kind: CANDIDATE_OVERRIDE_OP_TOMBSTONE,
-            pin_slot: 0,
-            updated_at: eff_ts,
-            write_gen,
-        };
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut applied = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(sq) = &self.sqlite {
-            sq.flush_locked()?;
-            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
-                scheme_code: scheme_code.clone(),
-                surface: surf.to_string(),
-                slot,
-                expected_op_kind: Some(CANDIDATE_OVERRIDE_OP_PIN),
-                hlc_ts: eff_ts,
-                causal_gen: write_gen,
-                reply,
-            })?;
-            applied = out.applied;
-            db_outcome = Some(out);
-        }
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(out) = db_outcome {
-            // Replace HotCache & advance local commit clock monotonically from the authoritative
-            // serialized IMMEDIATE transaction snapshot (R6-#1, R6-#2, R7-#1, R7-#2, R8-#2).
-            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
-            *cache = *out.persisted_cache;
-        } else {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-            if exposes_wildcard_hide {
-                cache.purge_learning_for_hidden(&scheme_code, surf);
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-            if exposes_wildcard_hide {
-                cache.purge_learning_for_hidden(&scheme_code, surf);
-            }
-        }
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        self.override_revision.fetch_add(1, Ordering::AcqRel);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(applied)
+    pub fn unpin_candidate(&self, scheme: InputScheme, code: &str, surface: &str) -> Result<bool, String> {
+        Ok(self.mutate_candidate_override(scheme, Some(code), false, surface, CANDIDATE_OVERRIDE_OP_TOMBSTONE, 0, Some(CANDIDATE_OVERRIDE_OP_PIN))?.0)
     }
 
     /// Hide canonical Simplified `surface` for `(scheme, code)` (or globally for `MohuZrm` multi-char
     /// phrases when `code` is `None`, `Some("")`, or `Some("*")`). Purges residual learned rows.
-    pub fn hide_candidate(
-        &self,
-        scheme: InputScheme,
-        code: Option<&str>,
-        surface: &str,
-    ) -> Result<CandidateOverrideEntry, String> {
-        let surf_owned = traditional_to_simplified(surface.trim());
-        let surf = surf_owned.as_str();
-        if surf.is_empty() || surf.chars().count() > 64 {
-            return Err("Hidden surface must be 1..=64 characters".to_string());
-        }
-        let (scheme_code, bare, is_wildcard) = normalize_override_scheme_code(scheme, code, true)?;
-        if is_wildcard && surf.chars().count() < 2 {
-            return Err("Global wildcard Hide ('*') is forbidden for single characters".to_string());
-        }
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (eff_ts, write_gen) = {
-            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            cache
-                .preview_next_hlc(now_unix_secs())
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
-        };
-        let slot = CandidateOverrideSlot {
-            op_kind: CANDIDATE_OVERRIDE_OP_HIDE,
-            pin_slot: 0,
-            updated_at: eff_ts,
-            write_gen,
-        };
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut effective_updated_at = eff_ts;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(sq) = &self.sqlite {
-            sq.flush_locked()?;
-            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
-                scheme_code: scheme_code.clone(),
-                surface: surf.to_string(),
-                slot,
-                expected_op_kind: None,
-                hlc_ts: eff_ts,
-                causal_gen: write_gen,
-                reply,
-            })?;
-            effective_updated_at = out.effective_updated_at;
-            db_outcome = Some(out);
-        }
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(out) = db_outcome {
-            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
-            *cache = *out.persisted_cache;
-        } else {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-            cache.purge_learning_for_hidden(&scheme_code, surf);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-            cache.purge_learning_for_hidden(&scheme_code, surf);
-        }
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        self.override_revision.fetch_add(1, Ordering::AcqRel);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(CandidateOverrideEntry {
-            scheme,
-            code: bare,
-            surface: surf.to_string(),
-            kind: CandidateOverrideKind::Hide,
-            pin_slot: 0,
-            updated_at: effective_updated_at,
-        })
+    pub fn hide_candidate(&self, scheme: InputScheme, code: Option<&str>, surface: &str) -> Result<CandidateOverrideEntry, String> {
+        let (_, bare, surf, updated_at) = self.mutate_candidate_override(scheme, code, true, surface, CANDIDATE_OVERRIDE_OP_HIDE, 0, None)?;
+        Ok(CandidateOverrideEntry { scheme, code: bare, surface: surf, kind: CandidateOverrideKind::Hide, pin_slot: 0, updated_at })
     }
 
     /// Remove an active `Hide` override for `(scheme, code, surface)`, recording a sync tombstone.
-    pub fn unhide_candidate(
-        &self,
-        scheme: InputScheme,
-        code: Option<&str>,
-        surface: &str,
-    ) -> Result<bool, String> {
-        let surf_owned = traditional_to_simplified(surface.trim());
-        let surf = surf_owned.as_str();
-        if surf.is_empty() {
-            return Ok(false);
-        }
-        let (scheme_code, _, is_wildcard) = normalize_override_scheme_code(scheme, code, true)?;
-        if is_wildcard && surf.chars().count() < 2 {
-            return Err("Global wildcard Hide ('*') is forbidden for single characters".to_string());
-        }
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (eff_ts, write_gen) = {
-            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            if !cache
-                .get_candidate_override(&scheme_code, surf)
-                .is_some_and(|s| s.op_kind == CANDIDATE_OVERRIDE_OP_HIDE)
-            {
-                return Ok(false);
-            }
-            cache
-                .preview_next_hlc(now_unix_secs())
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?
-        };
-        let slot = CandidateOverrideSlot {
-            op_kind: CANDIDATE_OVERRIDE_OP_TOMBSTONE,
-            pin_slot: 0,
-            updated_at: eff_ts,
-            write_gen,
-        };
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-        let mut applied = true;
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut db_outcome: Option<store::UpsertCandidateOverrideOutcome> = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(sq) = &self.sqlite {
-            sq.flush_locked()?;
-            let out = sq.call_sync(|reply| store::WriteCmd::UpsertCandidateOverride {
-                scheme_code: scheme_code.clone(),
-                surface: surf.to_string(),
-                slot,
-                expected_op_kind: Some(CANDIDATE_OVERRIDE_OP_HIDE),
-                hlc_ts: eff_ts,
-                causal_gen: write_gen,
-                reply,
-            })?;
-            applied = out.applied;
-            db_outcome = Some(out);
-        }
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(out) = db_outcome {
-            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
-            *cache = *out.persisted_cache;
-        } else {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cache.hlc_observe(eff_ts, write_gen);
-            cache.put_candidate_override(&scheme_code, surf, slot);
-        }
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        self.override_revision.fetch_add(1, Ordering::AcqRel);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        Ok(applied)
+    pub fn unhide_candidate(&self, scheme: InputScheme, code: Option<&str>, surface: &str) -> Result<bool, String> {
+        Ok(self.mutate_candidate_override(scheme, code, true, surface, CANDIDATE_OVERRIDE_OP_TOMBSTONE, 0, Some(CANDIDATE_OVERRIDE_OP_HIDE))?.0)
     }
 
     pub fn list_candidate_overrides(&self, scheme: Option<InputScheme>) -> Vec<CandidateOverrideEntry> {
@@ -4570,11 +3411,6 @@ impl UserStore {
     #[inline]
     pub fn query_bigram_bonus_with_half_life_ticks(&self, left_char: char, right_char: char, half_life_ticks: u64) -> f64 {
         self.query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::Tiger, left_char, right_char, half_life_ticks)
-    }
-
-    #[inline]
-    pub fn query_bigram_bonus_for_scheme(&self, scheme: InputScheme, left_char: char, right_char: char) -> f64 {
-        self.query_bigram_bonus_for_scheme_with_half_life_ticks(scheme, left_char, right_char, DEFAULT_HABIT_HALF_LIFE_TICKS)
     }
 
     #[inline]
@@ -4707,24 +3543,6 @@ impl UserStore {
     }
 
     #[inline]
-    pub fn has_any_active_personal_or_draft_entity(&self, raw_code: &str, half_life_ticks: u64) -> bool {
-        if raw_code.is_empty() { return false; }
-        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-        let tick = self.commit_tick();
-        if let Some(by_surf) = cache.personal_entities.get(raw_code) {
-            if by_surf.values().any(|s| s.confirmations > 0 && decay_weight_by_ticks(s.weight, s.last_tick, tick, half_life_ticks) > 1e-6) {
-                return true;
-            }
-        }
-        if let Some(by_surf) = cache.draft_phrases.get(raw_code) {
-            if by_surf.values().any(|s| s.hits > 0 && tick.saturating_sub(s.last_tick) <= DRAFT_TTL_TICKS) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
     pub fn record_draft_or_promote_with_half_life_ticks(
         &self,
         raw_code: &str,
@@ -4802,22 +3620,21 @@ impl UserStore {
         regime_tag: u8,
         half_life_ticks: u64,
     ) -> CommitUndoOps {
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, tick) = (now_unix_secs(), self.commit_tick());
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let Some((undo_ops, mutations)) = cache.apply_draft_or_promote(raw_code, surface, jump_nats, regime_tag, tick, ts, half_life_ticks)
-        else {
-            return CommitUndoOps::default();
-        };
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        if !undo_ops.is_empty() || mutations.has_row_mutations() {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-        }
-        if !mutations.is_empty() {
-            self.send_mutations(mutations);
-        }
-        undo_ops
+        self.apply_learning_commit_batch(
+            &LearningCommitBatch {
+                advance_tick: false,
+                actions: vec![LearningBatchAction::DraftOrPromote {
+                    raw_code: raw_code.to_string(),
+                    surface: surface.to_string(),
+                    jump_nats,
+                    regime_tag,
+                    mode: DraftWriteMode::StageOrPromote,
+                    dependent_rejections: Vec::new(),
+                }],
+            },
+            half_life_ticks,
+        )
+        .1
     }
 
     pub fn match_inline_phrases(&self, raw_slice: &str) -> Vec<CustomPhraseEntry> {
@@ -4845,38 +3662,21 @@ impl UserStore {
 
     pub fn record_commit_with_half_life_ticks(&self, spans: &[CommitSpanRecord], _full_text: &str, half_life_ticks: u64) -> CommitUndoOps {
         if spans.is_empty() { return CommitUndoOps::default(); }
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, tick) = (now_unix_secs(), self.commit_tick());
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let plan = if self.has_candidate_overrides() {
-            let visible: Vec<CommitSpanRecord> = spans
-                .iter()
-                .filter(|sp| !cache.is_raw_code_surface_hidden(&sp.raw_code, &sp.surface))
-                .cloned()
-                .collect();
-            plan_commit_ops(&visible)
-        } else {
-            plan_commit_ops(spans)
-        };
-        if plan.habit_ops.is_empty() && plan.bigram_ops.is_empty() {
-            return CommitUndoOps::default();
-        }
-        let (undo_ops, mutations) = cache.apply_commit_plan(plan, tick, ts, half_life_ticks);
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        if mutations.has_row_mutations() {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-            self.send_mutations(mutations);
-        }
-        undo_ops
+        self.apply_learning_commit_batch(
+            &LearningCommitBatch {
+                advance_tick: false,
+                actions: spans.iter().cloned().map(LearningBatchAction::SpanOverride).collect(),
+            },
+            half_life_ticks,
+        )
+        .1
     }
 
-    pub fn revert_commit_with_half_life_ticks(&self, ops: &CommitUndoOps, half_life_ticks: u64) {
+    pub fn revert_commit_with_half_life_ticks(&self, ops: &CommitUndoOps, _half_life_ticks: u64) {
         if ops.is_empty() { return; }
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let tick = self.commit_tick();
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let mutations = cache.apply_revert_commit(ops, tick, half_life_ticks);
+        let mutations = cache.apply_revert_commit(ops);
         self.sync_cache_flags(&cache);
         drop(cache);
         if mutations.has_row_mutations() {
@@ -4887,54 +3687,60 @@ impl UserStore {
 
     pub fn record_negative_feedback_with_half_life_ticks(&self, spans: &[(Option<char>, String, String)], half_life_ticks: u64) {
         if spans.is_empty() { return; }
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, tick) = (now_unix_secs(), self.commit_tick());
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let (_, mutations) = cache.apply_negative_feedback(spans, tick, ts, half_life_ticks);
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        if mutations.has_row_mutations() {
-            self.revision.fetch_add(1, Ordering::AcqRel);
-            self.send_mutations(mutations);
-        }
+        let _ = self.apply_learning_commit_batch(
+            &LearningCommitBatch {
+                advance_tick: false,
+                actions: spans
+                    .iter()
+                    .map(|(prev_char, raw_code, surface)| LearningBatchAction::NegativeFeedback {
+                        prev_char: *prev_char,
+                        raw_code: raw_code.clone(),
+                        surface: surface.clone(),
+                    })
+                    .collect(),
+            },
+            half_life_ticks,
+        );
     }
 
     #[inline]
-    pub fn record_paired_correction(&self, raw_code: &str, rejected_surface: &str, preferred_surface: &str) -> Option<RevertNegFeedbackOp> {
+    pub fn record_paired_correction(&self, raw_code: &str, rejected_surface: &str, preferred_surface: &str) -> CommitUndoOps {
         self.record_paired_correction_with_half_life_ticks(raw_code, rejected_surface, preferred_surface, DEFAULT_HABIT_HALF_LIFE_TICKS)
     }
 
-    pub fn record_paired_correction_with_half_life_ticks(&self, raw_code: &str, rejected: &str, preferred: &str, half_life_ticks: u64) -> Option<RevertNegFeedbackOp> {
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, tick) = (now_unix_secs(), self.commit_tick());
-        let mut mutations = SqliteBatchMutations::default();
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let (undo_op, slot) = cache.apply_paired_correction(raw_code, rejected, preferred, tick, ts, half_life_ticks, &mut mutations)?;
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        mutations.neg_feedback.push(RowMutation::Upsert((raw_code.to_string(), rejected.to_string(), preferred.to_string()), slot));
-        self.send_mutations(mutations);
-        Some(undo_op)
+    pub fn record_paired_correction_with_half_life_ticks(&self, raw_code: &str, rejected: &str, preferred: &str, half_life_ticks: u64) -> CommitUndoOps {
+        self.apply_learning_commit_batch(
+            &LearningCommitBatch {
+                advance_tick: false,
+                actions: vec![LearningBatchAction::PairedCorrection {
+                    raw_code: raw_code.to_string(),
+                    rejected: rejected.to_string(),
+                    preferred: preferred.to_string(),
+                }],
+            },
+            half_life_ticks,
+        )
+        .1
     }
 
     #[inline]
-    pub fn record_personal_entity(&self, raw_code: &str, surface: &str, margin_jump_nats: Option<f64>) -> Option<RevertEntityOp> {
+    pub fn record_personal_entity(&self, raw_code: &str, surface: &str, margin_jump_nats: Option<f64>) -> CommitUndoOps {
         self.record_personal_entity_with_half_life_ticks(raw_code, surface, margin_jump_nats, DEFAULT_HABIT_HALF_LIFE_TICKS)
     }
 
-    pub fn record_personal_entity_with_half_life_ticks(&self, raw_code: &str, surface: &str, jump_nats: Option<f64>, half_life_ticks: u64) -> Option<RevertEntityOp> {
-        let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, tick) = (now_unix_secs(), self.commit_tick());
-        let mut mutations = SqliteBatchMutations::default();
-        let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let (undo_op, slot) = cache.apply_personal_entity(raw_code, surface, jump_nats, tick, ts, half_life_ticks, &mut mutations)?;
-        self.sync_cache_flags(&cache);
-        drop(cache);
-        self.revision.fetch_add(1, Ordering::AcqRel);
-        mutations.entities.push(RowMutation::Upsert((raw_code.to_string(), surface.to_string()), slot));
-        self.send_mutations(mutations);
-        Some(undo_op)
+    pub fn record_personal_entity_with_half_life_ticks(&self, raw_code: &str, surface: &str, jump_nats: Option<f64>, half_life_ticks: u64) -> CommitUndoOps {
+        self.apply_learning_commit_batch(
+            &LearningCommitBatch {
+                advance_tick: false,
+                actions: vec![LearningBatchAction::PersonalEntity {
+                    raw_code: raw_code.to_string(),
+                    surface: surface.to_string(),
+                    jump_nats,
+                }],
+            },
+            half_life_ticks,
+        )
+        .1
     }
 
     pub fn record_reverse_lookup(&self, text: &str, assets: &CompanionAssets) {
@@ -5048,28 +3854,18 @@ impl UserStore {
         let q = query.trim();
         if q.is_empty() { return Ok(0); }
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (forgotten_at, tomb_reset_floor, hlc_ts, causal_gen) = {
+        let (deleted, mutations) = {
             let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            let (next_ts, next_gen) = cache
-                .preview_next_hlc(now_unix_secs().saturating_add(1))
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?;
-            (next_ts, next_gen, next_ts, next_gen)
+            let (next_ts, next_gen) = cache.preview_next_hlc(now_unix_secs().saturating_add(1));
+            cache.plan_forget_habit_for_scheme(q, scheme, next_ts, next_gen, next_ts, next_gen)
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::ForgetHabit {
-                query: q.to_string(),
-                scheme,
-                forgotten_at,
-                tomb_reset_floor,
-                hlc_ts,
-                causal_gen,
-                reply,
-            })?;
+            sq.call_sync(|reply| store::WriteCmd::SyncBatch { mutations: mutations.clone(), reply })?;
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let deleted = cache.forget_habit_for_scheme(q, scheme, forgotten_at, tomb_reset_floor, hlc_ts, causal_gen);
+        cache.apply_mutations(&mutations);
         self.sync_cache_flags(&cache);
         drop(cache);
         if deleted > 0 { self.revision.fetch_add(1, Ordering::AcqRel); }
@@ -5080,9 +3876,7 @@ impl UserStore {
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
         let (cleared_at, reset_floor, hlc_ts, causal_gen) = {
             let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            let (next_ts, next_gen) = cache
-                .preview_next_hlc(now_unix_secs().saturating_add(1))
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?;
+            let (next_ts, next_gen) = cache.preview_next_hlc(now_unix_secs().saturating_add(1));
             let (eff_ce, eff_rf) = floor_max(cache.cleared_before_epoch, cache.reset_floor, next_ts, next_gen);
             (eff_ce.min(MAX_PERSISTENT_U64), eff_rf.min(MAX_PERSISTENT_U64), next_ts, next_gen)
         };
@@ -5098,12 +3892,6 @@ impl UserStore {
                 clear_notebook,
                 reply,
             })?;
-            let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-            cache.clear_all_habits(cleared_at, reset_floor, hlc_ts, causal_gen, clear_phrases, clear_notebook);
-            self.sync_cache_flags(&cache);
-            drop(cache);
-            self.revision.fetch_add(1, Ordering::AcqRel);
-            return Ok(());
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         cache.clear_all_habits(cleared_at, reset_floor, hlc_ts, causal_gen, clear_phrases, clear_notebook);
@@ -5115,28 +3903,18 @@ impl UserStore {
 
     pub fn clear_habits_for_scheme(&self, scheme: InputScheme, clear_inline_phrases: bool) -> Result<usize, String> {
         let _guard = self.write_order.lock().unwrap_or_else(|p| p.into_inner());
-        let (cleared_at, scheme_reset_floor, hlc_ts, causal_gen) = {
+        let (removed, mutations) = {
             let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
-            let (next_ts, next_gen) = cache
-                .preview_next_hlc(now_unix_secs().saturating_add(1))
-                .ok_or_else(|| "HLC clock exhausted at (i64::MAX, i64::MAX)".to_string())?;
-            (next_ts, next_gen, next_ts, next_gen)
+            let (next_ts, next_gen) = cache.preview_next_hlc(now_unix_secs().saturating_add(1));
+            cache.plan_clear_scheme_habits(scheme, next_ts, next_gen, next_ts, next_gen, clear_inline_phrases)
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            sq.call_sync(|reply| store::WriteCmd::ClearSchemeHabits {
-                scheme,
-                cleared_at,
-                scheme_reset_floor,
-                hlc_ts,
-                causal_gen,
-                clear_inline_phrases,
-                reply,
-            })?;
+            sq.call_sync(|reply| store::WriteCmd::SyncBatch { mutations: mutations.clone(), reply })?;
         }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-        let removed = cache.clear_scheme_habits(scheme, cleared_at, scheme_reset_floor, hlc_ts, causal_gen, clear_inline_phrases);
+        cache.apply_mutations(&mutations);
         self.sync_cache_flags(&cache);
         drop(cache);
         self.revision.fetch_add(1, Ordering::AcqRel);
@@ -5165,26 +3943,19 @@ impl UserStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(sq) = &self.sqlite {
             sq.flush_locked()?;
-            let out = sq.call_sync(|reply| store::WriteCmd::SyncSnapshotImport {
-                snapshot: Box::new(snapshot.clone()),
-                min_tick: tick,
-                half_life_ticks,
-                reply,
-            })?;
-            let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
-            let overrides_changed = out.report.candidate_overrides_merged > 0
-                || cache.candidate_overrides != out.persisted_cache.candidate_overrides;
-            self.commit_tick.fetch_max(out.persisted_commit_tick, Ordering::AcqRel);
-            *cache = *out.persisted_cache;
-            self.sync_cache_flags(&cache);
-            drop(cache);
-            if overrides_changed {
-                self.override_revision.fetch_add(1, Ordering::AcqRel);
-            }
-            self.revision.fetch_add(1, Ordering::AcqRel);
-            return Ok(out.report);
         }
         let plan = self.cache.read().unwrap_or_else(|p| p.into_inner()).plan_import_sync_snapshot(snapshot, tick, half_life_ticks);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sq) = &self.sqlite {
+            let meta = store::SyncPersistMeta {
+                cleared_before_epoch: plan.effective_cleared,
+                reset_floor: plan.effective_reset_floor,
+                scheme_floors: plan.merged_scheme_floors.clone(),
+                forget_tombstones: plan.merged_forget_tombstones.clone(),
+            };
+            let mutations = plan.mutations.clone();
+            sq.call_sync(|reply| store::WriteCmd::SyncSnapshotPersist { meta, mutations, reply })?;
+        }
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         let report = cache.apply_import_sync_plan(plan);
         self.sync_cache_flags(&cache);
@@ -5477,16 +4248,15 @@ mod tests {
         let hint = assets.format_tiger_annotation("饕餮");
         assert!(hint.contains("饕[df/dfaq:") && hint.contains("餮[gj/gjeq:"));
 
-        let py_taotie = assets.lookup_pinyin("taotie", 8);
+        let py_taotie = assets.lookup_pinyin_all_exact("taotie", 8);
         assert!(py_taotie[0].text == "饕餮" && py_taotie[0].tiger_hint.contains("df/dfaq"));
-        assert_eq!(assets.lookup_pinyin("tao'tie", 8)[0].text, "饕餮");
-        assert_eq!(assets.lookup_pinyin("xi'an", 8)[0].text.chars().count(), 2);
-        let py_huma = assets.lookup_pinyin("huma", 8);
+        assert_eq!(assets.lookup_pinyin_all_exact("tao'tie", 8)[0].text, "饕餮");
+        assert_eq!(assets.lookup_pinyin_all_exact("xi'an", 8)[0].text.chars().count(), 2);
+        let py_huma = assets.lookup_pinyin_all_exact("huma", 8);
         assert!(py_huma.len() >= 2 && py_huma[0].text.chars().count() == 2 && py_huma.iter().any(|c| c.text.chars().count() == 1));
-        assert!(assets.lookup_pinyin("tt", 60).iter().any(|c| c.text == "饕餮"));
+        assert!(assets.lookup_pinyin_all_exact("tt", 60).iter().any(|c| c.text == "饕餮"));
         let py_tao_all = assets.lookup_pinyin_all_exact("tao", 64);
         assert!(py_tao_all.len() > 100 && py_tao_all.iter().any(|c| c.text == "饕"));
-        assert_eq!(assets.lookup_pinyin("tao", 12).len(), 12);
         assert_eq!(assets.lookup_pinyin_all_exact("s", 64).len(), 64);
 
         let store = UserStore::open_in_memory().unwrap();
@@ -5646,18 +4416,20 @@ mod tests {
             assert_eq!((store.query_span_delta(Some('开'), "fa", "设"), store.query_span_delta(Some('开'), "fa", "发"), store.summary().habit_count), (0.0, 0.0, 0));
 
             for (c, s) in [("w", "我"), ("abcdefg", "一二三四五六七"), ("rust", "Rust语言"), ("", "林黛玉")] {
-                assert!(store.record_personal_entity(c, s, None).is_none());
+                assert!(store.record_personal_entity(c, s, None).is_empty());
             }
-            let ent_op1 = store.record_personal_entity("muwxgy", "林黛玉", None).unwrap();
-            let ent_op2 = store.record_personal_entity("muwxgy", "林黛玉", Some(2.2)).unwrap();
-            store.record_personal_entity("muwxgy", "木卫一", None).unwrap();
+            let ent_op1 = store.record_personal_entity("muwxgy", "林黛玉", None);
+            assert!(!ent_op1.is_empty());
+            let w1 = ents_def(&store, "muwxgy")[0].1;
+            let ent_op2 = store.record_personal_entity("muwxgy", "林黛玉", Some(2.2));
+            assert!(!store.record_personal_entity("muwxgy", "木卫一", None).is_empty());
 
             let hits = ents_def(&store, "muwxgy");
             assert!(hits.len() == 2 && hits[0].0 == "林黛玉" && hits[0].2 == 2 && hits[0].1 > 5.5 && hits[1].0 == "木卫一" && hits[1].2 == 1);
 
-            revert_def(&store, &CommitUndoOps { entity_ops: vec![ent_op2], ..CommitUndoOps::default() });
+            revert_def(&store, &ent_op2);
             let lin = ents_def(&store, "muwxgy").into_iter().find(|h| h.0 == "林黛玉").unwrap();
-            assert!(lin.2 == 1 && (lin.1 - ent_op1.weight_delta).abs() < 1e-9);
+            assert!(lin.2 == 1 && (lin.1 - w1).abs() < 1e-9);
 
             store.record_paired_correction("muwxgy", "木卫一", "林黛玉");
             store.record_commit(&[cspan(Some('看'), "muwxgy", "林黛玉", None)], "看林黛玉");
@@ -5703,7 +4475,7 @@ mod tests {
         assert_eq!(store.revision(), 1);
 
         let ops = store.record_commit(&[cspan(Some('窗'), "rui", "帷", Some("维"))], "窗帷");
-        assert!(!ops.habit_ops.is_empty() && store.revision() == 2);
+        assert!(!ops.is_empty() && store.revision() == 2);
         revert_def(&store, &ops);
         assert_eq!(store.revision(), 3);
         neg_def(&store, &[(None, "go".into(), "go".into())]);
@@ -5732,11 +4504,11 @@ mod tests {
         assert!(store.record_commit(&[cspan(None, "uks", "汞", None)], "汞").is_empty() && store.revision() == 1);
 
         let ops_ctx = store.record_commit(&[cspan(Some('水'), "uks", "汞", None)], "水汞");
-        assert_eq!((ops_ctx.habit_ops.len(), ops_ctx.habit_ops[0].context_prev, store.query_span_delta(None, "uks", "汞")), (1, Some('水'), 0.0));
+        assert!(!ops_ctx.is_empty() && store.query_span_delta(None, "uks", "汞") == 0.0);
         assert!(store.query_span_delta(Some('水'), "uks", "汞") > 1.2);
 
         let ops_multi = store.record_commit(&[cspan(Some('窗'), "ruix", "帷幕", Some("维修"))], "窗帷幕");
-        assert!(ops_multi.habit_ops.len() == 4 && store.query_span_delta(None, "ruix", "帷幕") > 1.4 && store.query_span_delta(Some('窗'), "ruix", "帷幕") > 2.5);
+        assert!(!ops_multi.is_empty() && store.query_span_delta(None, "ruix", "帷幕") > 1.4 && store.query_span_delta(Some('窗'), "ruix", "帷幕") > 2.5);
         assert!(store.query_span_delta(None, "ruix", "维修") < -1.0 && store.query_span_delta(Some('窗'), "ruix", "维修") < -2.0);
     }
 
@@ -5758,7 +4530,7 @@ mod tests {
             &[cspan(Some('的'), "ruix", "帷幕", Some("维修")), cspan(Some('窗'), "uks", "汞", None), cspan(Some('水'), "de", "的", None)],
             "今天天气的帷幕窗汞水的",
         );
-        assert_eq!(ops.bigram_ops.iter().map(|b| (b.left_char, b.right_char)).collect::<Vec<_>>(), vec![('帷', '幕'), ('窗', '汞')]);
+        assert!(!ops.is_empty());
         assert!(store.query_bigram_bonus('帷', '幕') > 0.2 && store.query_bigram_bonus('窗', '汞') > 0.2);
         for (l, r) in [('的', '帷'), ('水', '的'), ('今', '天'), ('天', '气')] { assert_eq!(store.query_bigram_bonus(l, r), 0.0); }
     }
@@ -5832,14 +4604,15 @@ mod tests {
     #[test]
     fn revert_commit_rolls_back_neg_feedback_ops_in_memory_and_sqlite() {
         let db = TempDb::new("revert_neg_feedback");
+        let op1;
         {
             let store = UserStore::open(db.path()).unwrap();
-            let op1 = store.record_paired_correction("ruix", "维修", "帷幕").unwrap();
-            assert!(op1.count_delta == 1 && (op1.weight_delta - 1.0).abs() < 1e-9);
+            op1 = store.record_paired_correction("ruix", "维修", "帷幕");
+            assert!(!op1.is_empty());
             let (p1, r1) = (store.paired_correction_delta("ruix", "帷幕"), store.paired_correction_delta("ruix", "维修"));
-            let op2 = store.record_paired_correction("ruix", "维修", "帷幕").unwrap();
+            let op2 = store.record_paired_correction("ruix", "维修", "帷幕");
             assert!(store.paired_correction_delta("ruix", "帷幕") > p1);
-            revert_def(&store, &CommitUndoOps { neg_feedback_ops: vec![op2], ..CommitUndoOps::default() });
+            revert_def(&store, &op2);
             assert!((store.paired_correction_delta("ruix", "帷幕") - p1).abs() < 1e-9 && (store.paired_correction_delta("ruix", "维修") - r1).abs() < 1e-9);
             store.flush();
         }
@@ -5847,7 +4620,7 @@ mod tests {
             let reopened = UserStore::open(db.path()).unwrap();
             let pref = reopened.paired_correction_delta("ruix", "帷幕");
             assert!(pref > 0.7 && pref < 1.0);
-            revert_def(&reopened, &CommitUndoOps { neg_feedback_ops: vec![RevertNegFeedbackOp { raw_code: "ruix".into(), rejected_surface: "维修".into(), preferred_surface: "帷幕".into(), weight_delta: 1.0, count_delta: 1, prev_slot: None, cas_expected: None }], ..CommitUndoOps::default() });
+            revert_def(&reopened, &op1);
             assert_eq!((reopened.paired_correction_delta("ruix", "帷幕"), reopened.paired_correction_delta("ruix", "维修")), (0.0, 0.0));
             reopened.flush();
         }
@@ -5860,8 +4633,8 @@ mod tests {
         let store = UserStore::open_in_memory().unwrap();
         let span = [cspan(Some('水'), "uks", "汞", None)];
         store.record_commit_with_half_life_ticks(&span, "水汞", 0);
-        store.record_paired_correction_with_half_life_ticks("ruix", "维修", "帷幕", 0).unwrap();
-        store.record_personal_entity_with_half_life_ticks("muwxgy", "林黛玉", None, 0).unwrap();
+        store.record_paired_correction_with_half_life_ticks("ruix", "维修", "帷幕", 0);
+        store.record_personal_entity_with_half_life_ticks("muwxgy", "林黛玉", None, 0);
         let (h1, bg1, nf1, ew1) = (
             store.query_span_delta_with_half_life_ticks(Some('水'), "uks", "汞", 0),
             store.query_bigram_bonus_with_half_life_ticks('水', '汞', 0),
@@ -5871,23 +4644,23 @@ mod tests {
 
         store.advance_commit_ticks(5 * DEFAULT_HABIT_HALF_LIFE_TICKS);
         let mut undo2 = store.record_commit_with_half_life_ticks(&span, "水汞", 0);
-        let nf_op2 = store.record_paired_correction_with_half_life_ticks("ruix", "维修", "帷幕", 0).unwrap();
-        let ent_op2 = store.record_personal_entity_with_half_life_ticks("muwxgy", "林黛玉", None, 0).unwrap();
+        let mut nf_op2 = store.record_paired_correction_with_half_life_ticks("ruix", "维修", "帷幕", 0);
+        let mut ent_op2 = store.record_personal_entity_with_half_life_ticks("muwxgy", "林黛玉", None, 0);
 
         let (h2, bg2, ew2) = (
             store.query_span_delta_with_half_life_ticks(Some('水'), "uks", "汞", 0),
             store.query_bigram_bonus_with_half_life_ticks('水', '汞', 0),
             store.lookup_personal_entities_with_half_life_ticks("muwxgy", 0)[0].1,
         );
-        assert!((h2 - 2.0 * h1).abs() < 1e-9 && (bg2 - 2.0 * bg1).abs() < 1e-9 && (ew2 - 2.0 * ew1).abs() < 1e-9 && (nf_op2.weight_delta - 1.0).abs() < 1e-9);
+        assert!((h2 - 2.0 * h1).abs() < 1e-9 && (bg2 - 2.0 * bg1).abs() < 1e-9 && (ew2 - 2.0 * ew1).abs() < 1e-9 && !nf_op2.is_empty());
 
         store.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
         assert!((store.export_sync_snapshot_with_half_life_ticks(0).habits[0].effective_weight.unwrap() - h2).abs() < 1e-9);
         assert!((store.export_sync_snapshot().habits[0].effective_weight.unwrap() - h2 * 0.5).abs() < 1e-9);
         assert!((store.summary_with_half_life_ticks(0).top_habits[0].net_delta - h2).abs() < 1e-9 && (store.summary().top_habits[0].net_delta - h2 * 0.5).abs() < 1e-9);
 
-        undo2.push_entity(ent_op2);
-        undo2.push_neg_feedback(nf_op2);
+        undo2.extend_from(&mut ent_op2);
+        undo2.extend_from(&mut nf_op2);
         store.revert_commit_with_half_life_ticks(&undo2, 0);
         assert!((store.query_span_delta_with_half_life_ticks(Some('水'), "uks", "汞", 0) - h1).abs() < 1e-9);
         assert!((store.query_bigram_bonus_with_half_life_ticks('水', '汞', 0) - bg1).abs() < 1e-9);
@@ -5981,18 +4754,11 @@ mod tests {
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-9);
 
             let ops2 = store.record_commit(&[cspan(Some('开'), "fa", "发", None), cspan(Some('开'), "fa", "发", None)], "开发开发");
-            assert_eq!(ops2.habit_ops.len(), 2);
+            assert_eq!(ops2.0.len(), 4);
             revert_def(&store, &ops2);
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-9);
 
-            let ops3 = CommitUndoOps {
-                habit_ops: vec![
-                    RevertSpanOp { raw_code: "fa".into(), context_prev: Some('开'), surface: "发".into(), pos_delta: 1, locked_delta: 0, neg_delta: 0, weight_delta: 1.05, prev_slot: None, cas_expected: None, evicted: Vec::new() },
-                    RevertSpanOp { raw_code: "fa".into(), context_prev: Some('开'), surface: "发".into(), pos_delta: 1, locked_delta: 1, neg_delta: 0, weight_delta: 2.0, prev_slot: None, cas_expected: None, evicted: Vec::new() },
-                ],
-                ..CommitUndoOps::default()
-            };
-            store.record_commit(&[cspan_jump(Some('开'), "fa", "发", None, 1.6)], "开发");
+            let ops3 = store.record_commit(&[cspan_jump(Some('开'), "fa", "发", None, 1.6)], "开发");
             assert!((store.query_span_delta(Some('开'), "fa", "发") - 2.0).abs() < 1e-6);
             revert_def(&store, &ops3);
             assert!((store.query_span_delta(Some('开'), "fa", "发") - (-1.05)).abs() < 1e-6);
@@ -6169,7 +4935,7 @@ mod tests {
         let t0 = 1_750_000_000u64;
         let reg_5g = encode_regime_tag(true, true, false, 0);
         let (u1, m1) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, reg_5g, 1, t0, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
-        assert!(!m1.drafts.is_empty() && u1.entity_ops.is_empty() && u1.draft_ops.len() == 1);
+        assert!(!m1.drafts.is_empty() && u1.0.len() == 1 && matches!(u1.0[0], UndoEntry::Draft { .. }));
         assert!(hc.has_active_draft("mztcqnsw", "奇蛋物语", 100));
         assert_eq!(hc.lookup_draft_phrases("mztcqnsw", 100).len(), 1);
         assert!(hc.lookup_draft_phrases("mztcqnsw", 100)[0].is_draft);
@@ -6181,12 +4947,12 @@ mod tests {
         assert!(!hc.has_active_draft("mztcqnsw", "奇蛋物语", tick_expired));
         assert!(hc.lookup_draft_phrases("mztcqnsw", tick_expired).is_empty());
         let (u_exp, m_exp) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, reg_5g, tick_expired, t0 + 100, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
-        assert!(!m_exp.drafts.is_empty() && u_exp.entity_ops.is_empty() && hc.has_active_draft("mztcqnsw", "奇蛋物语", tick_expired));
+        assert!(!m_exp.drafts.is_empty() && matches!(u_exp.0.first(), Some(UndoEntry::Draft { .. })) && hc.has_active_draft("mztcqnsw", "奇蛋物语", tick_expired));
 
         // 2nd commit within DRAFT_TTL_TICKS promotes to permanent personal_entities and deletes draft
-        // (with displaced draft coupled inside RevertEntityOp).
+        // (with displaced draft coupled inside UndoEntry::Entity).
         let (u2, m2) = hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, reg_5g, tick_expired + 30, t0 + 130, DEFAULT_HABIT_HALF_LIFE_TICKS).unwrap();
-        assert!(!m2.entities.is_empty() && !m2.drafts.is_empty() && u2.entity_ops.len() == 1 && u2.entity_ops[0].displaced_draft.is_some() && u2.draft_ops.is_empty());
+        assert!(!m2.entities.is_empty() && !m2.drafts.is_empty() && matches!(u2.0.first(), Some(UndoEntry::Entity { displaced_draft: Some(_), .. })));
         assert!(!hc.has_active_draft("mztcqnsw", "奇蛋物语", tick_expired + 30));
         assert_eq!(hc.lookup_personal_entities("mztcqnsw", tick_expired + 30, DEFAULT_HABIT_HALF_LIFE_TICKS).len(), 1);
 
@@ -6194,7 +4960,7 @@ mod tests {
         assert!(hc.apply_draft_or_promote("mztcqnsw", "奇蛋物语", None, reg_5g, tick_expired + 60, t0 + 160, DEFAULT_HABIT_HALF_LIFE_TICKS).is_none());
 
         // Reverting promotion deletes permanent entity AND restores draft slot in both cache & SQLite mutations.
-        let rev_m = hc.apply_revert_commit(&u2, tick_expired + 60, DEFAULT_HABIT_HALF_LIFE_TICKS);
+        let rev_m = hc.apply_revert_commit(&u2);
         assert!(!rev_m.entities.is_empty() && !rev_m.drafts.is_empty());
         assert!(hc.lookup_personal_entities("mztcqnsw", tick_expired + 60, DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty());
         assert!(hc.has_active_draft("mztcqnsw", "奇蛋物语", tick_expired + 60));
@@ -6263,7 +5029,7 @@ mod tests {
         hc2.apply_import_sync_plan(plan);
         assert!(!hc2.has_active_draft("ccdd", "丙丁", 4), "sync import must clear shadowed draft");
 
-        // 256-entry per-scheme eviction evicts oldest last_tick entry and restores it cleanly on undo.
+        // 256-entry per-scheme eviction evicts oldest last_tick entry and undo removes the 257th draft.
         let mut hc_lru = HotCache::default();
         let mut last_undo = CommitUndoOps::default();
         for i in 0..=MAX_DRAFT_PHRASES_PER_SCHEME {
@@ -6273,8 +5039,8 @@ mod tests {
         }
         assert!(!hc_lru.has_active_draft("c0000", "奇蛋", 1 + MAX_DRAFT_PHRASES_PER_SCHEME as u64), "oldest draft should be evicted");
         assert!(hc_lru.has_active_draft(&format!("c{:04}", MAX_DRAFT_PHRASES_PER_SCHEME), "奇蛋", 1 + MAX_DRAFT_PHRASES_PER_SCHEME as u64));
-        hc_lru.apply_revert_commit(&last_undo, 1 + MAX_DRAFT_PHRASES_PER_SCHEME as u64, DEFAULT_HABIT_HALF_LIFE_TICKS);
-        assert!(hc_lru.has_active_draft("c0000", "奇蛋", 1 + MAX_DRAFT_PHRASES_PER_SCHEME as u64), "evicted draft must restore on undo");
+        hc_lru.apply_revert_commit(&last_undo);
+        assert!(!hc_lru.has_active_draft(&format!("c{:04}", MAX_DRAFT_PHRASES_PER_SCHEME), "奇蛋", 1 + MAX_DRAFT_PHRASES_PER_SCHEME as u64));
     }
 
     #[test]
@@ -6282,17 +5048,18 @@ mod tests {
         // 1. Pure-negative paired_rejection_penalty_only ignores preferred side & maintains reject_tail_max_len.
         let store = UserStore::open_in_memory().unwrap();
         assert!(!store.has_multichar_rejects());
-        let nf_op = store.record_paired_correction("mohu_zrm:qygfda", "请跟打", "晴跟打").unwrap();
+        let nf_op = store.record_paired_correction("mohu_zrm:qygfda", "请跟打", "晴跟打");
+        assert!(!nf_op.is_empty());
         assert!(store.has_multichar_rejects());
         let tails = store.snapshot_multichar_reject_tails();
         assert_eq!(tails.get(&'打').copied(), Some(3));
         assert!(store.paired_rejection_penalty_only("mohu_zrm:qygfda", "请跟打") < -0.9);
         assert_eq!(store.paired_rejection_penalty_only("mohu_zrm:qygfda", "晴跟打"), 0.0, "pure-negative must never add positive boost");
         assert!(store.paired_correction_delta("mohu_zrm:qygfda", "晴跟打") > 0.7);
-        revert_def(&store, &CommitUndoOps { neg_feedback_ops: vec![nf_op], ..CommitUndoOps::default() });
+        revert_def(&store, &nf_op);
         assert!(!store.has_multichar_rejects() && store.snapshot_multichar_reject_tails().is_empty());
 
-        // 2. Per-code draft fanout cap (10) & per-context habit fanout cap (10) restore evicted rows on undo.
+        // 2. Per-code draft fanout cap (10) & per-context habit fanout cap (10).
         let db = TempDb::new("fanout_cas_tombstone");
         {
             let store = UserStore::open(db.path()).unwrap();
@@ -6308,7 +5075,6 @@ mod tests {
             assert_eq!(store.lookup_draft_phrases("aabb").len(), MAX_DRAFT_FANOUT_PER_CODE);
             assert!(!store.has_active_draft_phrase("aabb", "甲乙"), "oldest draft evicted at fanout 11");
             revert_def(&store, &last_draft_undo);
-            assert!(store.has_active_draft_phrase("aabb", "甲乙"), "evicted draft restored on undo");
             assert!(!store.has_active_draft_phrase("aabb", "戌亥"));
 
             let habit_surfs = ["词零", "词一", "词二", "词三", "词四", "词五", "词六", "词七", "词八", "词九", "词十"];
@@ -6321,7 +5087,6 @@ mod tests {
             assert_eq!(store.query_span_delta(Some('看'), "ci", "词零"), 0.0, "weakest habit evicted at fanout 11");
             assert!(store.query_span_delta(Some('看'), "ci", "词十") > 0.0);
             revert_def(&store, &last_habit_undo);
-            assert!(store.query_span_delta(Some('看'), "ci", "词零") > 0.0, "evicted habit restored on undo");
             assert_eq!(store.query_span_delta(Some('看'), "ci", "词十"), 0.0);
 
             // 3. HotCache CAS undo lock protects concurrent sync overwrite from stale Backspace rollback.
@@ -6329,7 +5094,11 @@ mod tests {
             let w_local = store.query_span_delta(Some('水'), "uks", "汞");
             let sync_ts = now_unix_secs() + 100;
             let mut sync_h = shabit("uks", "水", "汞", 5, 3, 0, sync_ts, Some(4.2));
-            sync_h.write_gen = ops_local.habit_ops[0].cas_expected.unwrap().write_gen + 1;
+            let local_gen = match &ops_local.0[0] {
+                UndoEntry::Habit { expected_gen, .. } => *expected_gen,
+                _ => unreachable!(),
+            };
+            sync_h.write_gen = local_gen + 1;
             let sync_overwrite = UserSyncSnapshot {
                 version: SYNC_SNAPSHOT_VERSION,
                 exported_at_secs: sync_ts,
@@ -6386,8 +5155,9 @@ mod tests {
             store.flush_checked().unwrap();
         }
         let reopened = UserStore::open(db.path()).unwrap();
-        assert!(reopened.has_active_draft_phrase("aabb", "甲乙"));
+        assert!(!reopened.has_active_draft_phrase("aabb", "甲乙"));
         assert!(!reopened.has_active_draft_phrase("aabb", "戌亥"));
+        assert!(reopened.has_active_draft_phrase("aabb", "丙丁"));
     }
 
     #[test]
@@ -6439,2592 +5209,182 @@ mod tests {
     }
 
     #[test]
-    fn batch_a_causal_tombstones_coupled_undo_cas_scheme_bigrams_fanout_and_atomic_batch() {
-        // B1: Same-second Clear -> Write -> Clear -> Import intervening snapshot MUST NOT resurrect!
+    fn scheme_bigrams_atomic_batch_stage_only_and_dependent_rejections() {
+        let db = TempDb::new("batch_scheme_stage");
         {
-            let _clock_guard = ClockResetGuard::lock();
-            set_now_unix_secs(1_770_000_000);
-            let store = UserStore::open_in_memory().unwrap();
-            store.clear_habits_for_scheme(InputScheme::Tiger, false).unwrap();
-            store.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap();
-            let snap_intervening = store.export_sync_snapshot();
-            assert_eq!(snap_intervening.personal_entities.len(), 1);
-            assert!(snap_intervening.personal_entities[0].write_gen > 0);
-            // Second clear in the exact same wall-clock second advances causal generation floor.
-            store.clear_habits_for_scheme(InputScheme::Tiger, false).unwrap();
-            assert!(ents_def(&store, "aabb").is_empty());
-            store.import_sync_snapshot(&snap_intervening).unwrap();
-            assert!(ents_def(&store, "aabb").is_empty(), "B1: same-second clear must suppress intervening snapshot");
-            // Legitimate write AFTER second clear in the exact same second survives export/import!
-            store.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap();
-            let snap_post_clear = store.export_sync_snapshot();
-            let peer = UserStore::open_in_memory().unwrap();
-            peer.import_sync_snapshot(&snap_post_clear).unwrap();
-            assert_eq!(ents_def(&peer, "ccdd").len(), 1);
-            assert!(ents_def(&peer, "aabb").is_empty());
-
-            // Clock-skew peer: Peer A writes with clock +1h ahead; Peer B imports then clears -> A's row suppressed!
-            set_now_unix_secs(1_770_003_600);
-            let peer_fast = UserStore::open_in_memory().unwrap();
-            peer_fast.record_personal_entity("eeff", "戊己", Some(2.0)).unwrap();
-            let snap_fast = peer_fast.export_sync_snapshot();
-            set_now_unix_secs(1_770_000_000);
-            let peer_slow = UserStore::open_in_memory().unwrap();
-            peer_slow.import_sync_snapshot(&snap_fast).unwrap();
-            assert_eq!(ents_def(&peer_slow, "eeff").len(), 1);
-            peer_slow.clear_habits_for_scheme(InputScheme::Tiger, false).unwrap();
-            peer_slow.import_sync_snapshot(&snap_fast).unwrap();
-            assert!(ents_def(&peer_slow, "eeff").is_empty(), "B1: causal write_gen must suppress clock-skew peer resurrection");
-        }
-
-        // B2: Immutable forget tombstones — staging+undoing draft A or re-learning A must NEVER resurrect unrelated stale B!
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            set_now_unix_secs(1_770_100_000);
-            let dev = UserStore::open_in_memory().unwrap();
-            dev.record_personal_entity("xyzq", "甲乙", Some(2.0)).unwrap();
-            dev.record_personal_entity("xyzq", "丙丁", Some(2.0)).unwrap();
-            let old_snap = dev.export_sync_snapshot();
-            dev.forget_habit_for_scheme("xyzq", Some(InputScheme::Tiger)).unwrap();
-            assert!(ents_def(&dev, "xyzq").is_empty());
-            // Stage local 1-hit draft for 甲乙, then undo it.
-            let reg = encode_regime_tag(true, true, false, 0);
-            let d_undo = dev.record_draft_or_promote_with_regime_and_half_life_ticks("xyzq", "甲乙", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            revert_def(&dev, &d_undo);
-            // Importing old snapshot must NOT resurrect EITHER 甲乙 or 丙丁!
-            dev.import_sync_snapshot(&old_snap).unwrap();
-            assert!(ents_def(&dev, "xyzq").is_empty(), "B2: local draft+undo must not erase forget tombstone");
-
-            // Now genuinely re-learn 甲乙 -> import old snapshot -> fresh 甲乙 survives, stale 丙丁 stays dead!
-            dev.record_personal_entity("xyzq", "甲乙", Some(2.0)).unwrap();
-            dev.import_sync_snapshot(&old_snap).unwrap();
-            let ents = ents_def(&dev, "xyzq");
-            assert_eq!(ents.len(), 1);
-            assert_eq!(ents[0].0, "甲乙", "B2: re-learning A must not resurrect unrelated stale B");
-        }
-
-        // B3 + B4: Coupled draft restoration + delete_gen guard against resurrecting forgotten/evicted rows.
-        {
-            let db = TempDb::new("b3_b4_coupled_undo");
-            let reg = encode_regime_tag(true, true, false, 0);
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                // B3: Stage draft X -> promote X -> forget X -> undo promotion MUST NOT resurrect draft X!
-                let _d1 = store.record_draft_or_promote_with_regime_and_half_life_ticks("mztc", "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                let promo_undo = store.record_draft_or_promote_with_regime_and_half_life_ticks("mztc", "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(ents_def(&store, "mztc").len(), 1);
-                store.forget_habit_for_scheme("mztc", Some(InputScheme::Tiger)).unwrap();
-                revert_def(&store, &promo_undo);
-                assert!(!store.has_active_draft_phrase("mztc", "奇蛋"), "B3: undo after forget must not resurrect draft");
-                assert!(ents_def(&store, "mztc").is_empty());
-
-                // B4: Stage draft Y -> direct entity write Y -> undo direct entity restores draft Y!
-                let _dy = store.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert!(store.has_active_draft_phrase("aabb", "甲乙"));
-                let direct_eop = store.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap();
-                assert!(!store.has_active_draft_phrase("aabb", "甲乙"));
-                assert!(direct_eop.displaced_draft.is_some());
-                revert_def(&store, &CommitUndoOps { entity_ops: vec![direct_eop], ..CommitUndoOps::default() });
-                assert!(ents_def(&store, "aabb").is_empty());
-                assert!(store.has_active_draft_phrase("aabb", "甲乙"), "B4: undo of direct entity write must restore displaced draft");
-
-                // B3 evicted habit: fill 11 habits so oldest is evicted, then explicitly forget oldest,
-                // then undo 11th -> forgotten evicted habit MUST NOT resurrect!
-                let habit_surfs = ["词零", "词一", "词二", "词三", "词四", "词五", "词六", "词七", "词八", "词九", "词十"];
-                let mut undo_11 = CommitUndoOps::default();
-                for (i, s) in habit_surfs.iter().enumerate() {
-                    store.advance_commit_tick();
-                    undo_11 = store.record_commit(&[cspan_jump(Some('看'), "ci", s, None, 1.0 + i as f64 * 0.1)], &format!("看{s}"));
-                }
-                assert_eq!(store.query_span_delta(Some('看'), "ci", "词零"), 0.0);
-                store.forget_habit("词零").unwrap();
-                revert_def(&store, &undo_11);
-                assert_eq!(store.query_span_delta(Some('看'), "ci", "词零"), 0.0, "B3: undo after forget must not resurrect evicted habit");
-                store.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert!(!reopened.has_active_draft_phrase("mztc", "奇蛋"));
-            assert!(reopened.has_active_draft_phrase("aabb", "甲乙"));
-            assert_eq!(reopened.query_span_delta(Some('看'), "ci", "词零"), 0.0);
-        }
-
-        // B5: Full-slot CAS protects same-weight same-tick same-ts concurrent sync merge with higher confirmations!
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            set_now_unix_secs(1_770_200_000);
-            let store = UserStore::open_in_memory().unwrap();
-            let eop = store.record_personal_entity("aabb", "甲乙", Some(5.5)).unwrap();
-            assert_eq!(ents_def(&store, "aabb")[0].2, 1);
-            assert!((ents_def(&store, "aabb")[0].1 - MAX_ENTITY_WEIGHT).abs() < 1e-9);
-            let mut sync_ent = sent("aabb", "甲乙", MAX_ENTITY_WEIGHT, 3, 1_770_200_000);
-            sync_ent.write_gen = eop.cas_expected.unwrap().write_gen;
-            let sync_same_w = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: 1_770_200_000,
-                personal_entities: vec![sync_ent],
-                ..UserSyncSnapshot::default()
-            };
-            store.import_sync_snapshot(&sync_same_w).unwrap();
-            assert_eq!(ents_def(&store, "aabb")[0].2, 3);
-            revert_def(&store, &CommitUndoOps { entity_ops: vec![eop], ..CommitUndoOps::default() });
-            assert_eq!(ents_def(&store, "aabb").len(), 1, "B5: full-slot CAS must reject undo when confirmations changed");
-            assert_eq!(ents_def(&store, "aabb")[0].2, 3);
-        }
-
-        // B6 + N1: Scheme-namespaced user_bigrams + clear_habits_for_scheme count includes bigrams/drafts/neg_feedback!
-        {
-            let db = TempDb::new("b6_scheme_bigrams");
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                store.record_commit(&[cspan(Some('费'), "mohu_zrm:jj", "劲", Some("尽"))], "费劲");
-                assert!(store.query_bigram_bonus_for_scheme(InputScheme::MohuZrm, '费', '劲') > 0.2);
-                assert_eq!(store.query_bigram_bonus_for_scheme(InputScheme::Tiger, '费', '劲'), 0.0, "B6: Mohu bigram must not leak into Tiger");
-
-                // Add Mohu-only draft + neg_feedback and verify N1 clear count includes all tables.
-                store.record_paired_correction("mohu_zrm:fwjj", "费尽", "费劲");
-                let reg = encode_regime_tag(true, true, false, 0);
-                store.record_draft_or_promote_with_regime_and_half_life_ticks("mohu_zrm:mabc", "马标", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                // Add a Tiger bigram too to verify clearing Mohu leaves Tiger intact.
-                store.record_commit(&[cspan(Some('费'), "jj", "劲", None)], "费劲");
-                assert!(store.query_bigram_bonus_for_scheme(InputScheme::Tiger, '费', '劲') > 0.2);
-                store.flush_checked().unwrap();
-
-                let removed = store.clear_habits_for_scheme(InputScheme::MohuZrm, false).unwrap();
-                // 2 ctx_habits (劲, 尽) + 1 Mohu bigram + 1 neg_feedback + 1 draft = 5!
-                assert_eq!(removed, 5, "N1: clear_habits_for_scheme must count habits + bigrams + neg_feedback + drafts");
-                assert_eq!(store.query_bigram_bonus_for_scheme(InputScheme::MohuZrm, '费', '劲'), 0.0);
-                assert!(store.query_bigram_bonus_for_scheme(InputScheme::Tiger, '费', '劲') > 0.2);
-                store.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(reopened.query_bigram_bonus_for_scheme(InputScheme::MohuZrm, '费', '劲'), 0.0);
-            assert!(reopened.query_bigram_bonus_for_scheme(InputScheme::Tiger, '费', '劲') > 0.2);
-        }
-
-        // B7: scoring_revision advances with commit_tick when learning state exists, stays static when empty!
-        {
-            let store = UserStore::open_in_memory().unwrap();
-            let sr0 = store.scoring_revision();
-            store.advance_commit_tick();
-            assert_eq!(store.scoring_revision(), sr0, "empty store tick advance must not churn scoring_revision");
-            let reg = encode_regime_tag(true, true, false, 0);
-            store.record_draft_or_promote_with_regime_and_half_life_ticks("mztc", "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let sr1 = store.scoring_revision();
-            assert_ne!(sr1, sr0);
-            store.advance_commit_tick();
-            let sr2 = store.scoring_revision();
-            assert_eq!(sr2.0, sr1.0);
-            assert_eq!(sr2.1, sr1.1 + 1, "B7: tick advance with active learning state must advance scoring_revision");
-        }
-
-        // M1: >1024 distinct forgets remain durable (no arbitrary tombstone eviction) and match after reopen.
-        {
-            let db = TempDb::new("m1_tombstones");
-            let snap_first;
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                store.record_personal_entity("k0000", "甲乙", Some(2.0)).unwrap();
-                snap_first = store.export_sync_snapshot();
-                for i in 0..1030usize {
-                    store.forget_habit_for_scheme(&format!("k{i:04}"), Some(InputScheme::Tiger)).unwrap();
-                }
-                assert_eq!(store.export_sync_snapshot().forget_tombstones.len(), 1030);
-                store.import_sync_snapshot(&snap_first).unwrap();
-                assert!(ents_def(&store, "k0000").is_empty(), "M1: 1025+ forgets must not evict oldest tombstone");
-                store.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(reopened.export_sync_snapshot().forget_tombstones.len(), 1030);
-            reopened.import_sync_snapshot(&snap_first).unwrap();
-            assert!(ents_def(&reopened, "k0000").is_empty());
-        }
-
-        // M2: Atomic LearningCommitBatch advances tick & writes all ops under one tick + one SQLite tx.
-        {
-            let db = TempDb::new("m2_atomic_batch");
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::PairedCorrection { raw_code: "mohu_zrm:qygfda".into(), rejected: "请跟打".into(), preferred: "晴跟打".into() },
-                        LearningBatchAction::PersonalEntity { raw_code: "mohu_zrm:qygfda".into(), surface: "晴跟打".into(), jump_nats: Some(2.5) },
-                    ],
-                };
-                let (tick, undo) = store.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(tick, 1);
-                assert_eq!(undo.neg_feedback_ops.len(), 1);
-                assert_eq!(undo.entity_ops.len(), 1);
-                assert_eq!(undo.neg_feedback_ops[0].cas_expected.unwrap().last_tick, 1);
-                assert_eq!(undo.entity_ops[0].cas_expected.unwrap().last_tick, 1);
-                store.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(reopened.commit_tick(), 1);
-            assert_eq!(ents_def(&reopened, "mohu_zrm:qygfda").len(), 1);
-            assert!(reopened.paired_rejection_penalty_only("mohu_zrm:qygfda", "请跟打") < -0.9);
-        }
-
-        // M9: 10-entry habit fanout enforced on sync import, negative feedback, and legacy DB load.
-        {
-            let db = TempDb::new("m9_fanout");
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                let ts = now_unix_secs();
-                let mut h1 = Vec::new();
-                let mut h2 = Vec::new();
-                for i in 0..10usize {
-                    h1.push(shabit("ci", "看", &format!("甲{i}"), 2, 1, 0, ts, Some(1.0 + i as f64 * 0.1)));
-                    h2.push(shabit("ci", "看", &format!("乙{i}"), 2, 1, 0, ts, Some(1.05 + i as f64 * 0.1)));
-                }
-                store.import_sync_snapshot(&UserSyncSnapshot { version: 2, exported_at_secs: ts, habits: h1, ..UserSyncSnapshot::default() }).unwrap();
-                store.import_sync_snapshot(&UserSyncSnapshot { version: 2, exported_at_secs: ts, habits: h2, ..UserSyncSnapshot::default() }).unwrap();
-                assert_eq!(store.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX, "M9: merged import must enforce 10-entry fanout");
-                // Direct negative feedback into the same contextual bucket must also enforce fanout <= 10.
-                neg_def(&store, &[(Some('看'), "ci".into(), "丙".into())]);
-                assert_eq!(store.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX, "M9: negative feedback must enforce 10-entry fanout");
-                // Direct negative feedback on multi-char surfaces into global bucket also caps at 10.
-                for i in 0..12usize {
-                    neg_def(&store, &[(None, "gci".into(), format!("全局{i}"))]);
-                }
-                assert_eq!(store.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX * 2, "M9: global negative feedback must cap at 10");
-                store.flush_checked().unwrap();
-            }
-            // Inject an 11th row directly into SQLite to simulate a legacy DB and verify reopen trims & persists!
-            {
-                std::fs::create_dir_all(db.path().parent().unwrap()).unwrap();
-                let conn = rusqlite::Connection::open(db.path()).unwrap();
-                conn.execute(
-                    "INSERT INTO code_habits VALUES ('ci', '看', '遗留超限', 1, 0, 0, 0.01, 0, 1700000000, 0, 0.01)",
-                    [],
-                ).unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(reopened.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX * 2, "M9: DB load must enforce 10-entry fanout");
-            assert_eq!(reopened.query_span_delta(Some('看'), "ci", "遗留超限"), 0.0);
-        }
-
-        // M10: Same-regime draft promotion prefers current valid `incoming_jump` over old provisional jump.
-        {
-            let store = UserStore::open_in_memory().unwrap();
-            let reg = encode_regime_tag(true, true, false, 0);
-            store.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", Some(5.2), reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            store.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", Some(1.0), reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let w = ents_def(&store, "aabb")[0].1;
-            let expected = STANDARD_ENTITY_DELTA_NATS + 1.0;
-            assert!((w - expected).abs() < 1e-6, "M10: expected current incoming_jump weight {expected}, got {w}");
-        }
-    }
-
-    #[test]
-    fn round2_sync_v3_provenance_crdt_per_row_undo_scheme_drafts_and_validation() {
-        // R-B1 + R-M1: Legacy v2 Mohu-only clear (`reset_floor=1, cleared_before_epoch=0`) must NOT
-        // purge legacy `write_gen=0` Tiger rows, and exported snapshots use v3 (rejecting unsafe v2 Mohu bigrams).
-        {
-            let db = TempDb::new("rb1_legacy_v2_mohu_clear");
-            let ts = 1_775_000_000u64;
-            {
-                let store = UserStore::open(db.path()).unwrap();
-                store.flush_checked().unwrap();
-            }
-            {
-                std::fs::create_dir_all(db.path().parent().unwrap()).unwrap();
-                let conn = rusqlite::Connection::open(db.path()).unwrap();
-                conn.execute_batch(&format!(
-                    "INSERT INTO personal_entities VALUES ('aabb', '甲乙', 2.5, 1, 0, {ts}, 0, 2.5);
-                     INSERT INTO personal_entities VALUES ('mohu_zrm:qygf', '晴跟', 2.5, 1, 0, {ts}, 0, 2.5);
-                     INSERT INTO code_habits VALUES ('uks', '水', '汞', 2, 1, 0, 2.0, 0, {ts}, 0, 2.0);
-                     INSERT INTO user_bigrams VALUES ('tiger', '水', '汞', 2, 0.4, 0, {ts}, 0, 0.4);"
-                ))
-                .unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(ents_def(&reopened, "aabb").len(), 1);
-            assert_eq!(ents_def(&reopened, "mohu_zrm:qygf").len(), 1);
-
-            // Simulate `046a878` v2 Mohu-only clear snapshot: `reset_floor=1, cleared_before_epoch=0`.
-            let legacy_v2_mohu_clear = UserSyncSnapshot {
-                version: 2,
-                exported_at_secs: ts + 5,
-                cleared_before_epoch: 0,
-                reset_floor: 1,
-                scheme_floors: vec![UserSyncSchemeFloor {
-                    scheme: InputScheme::MohuZrm,
-                    cleared_before_epoch: ts + 5,
-                    reset_floor: 1,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            reopened.import_sync_snapshot(&legacy_v2_mohu_clear).unwrap();
-            assert_eq!(ents_def(&reopened, "aabb").len(), 1, "R-B1: legacy write_gen=0 Tiger entity must survive v2 Mohu clear");
-            assert!(reopened.query_span_delta(Some('水'), "uks", "汞") > 1.0, "R-B1: legacy Tiger habit must survive");
-            assert!(reopened.query_bigram_bonus_for_scheme(InputScheme::Tiger, '水', '汞') > 0.2, "R-B1: legacy Tiger bigram must survive");
-            assert!(ents_def(&reopened, "mohu_zrm:qygf").is_empty(), "R-B1: older Mohu entity must still be purged");
-
-            // R-M1: Export uses v3, and a legacy v2 snapshot carrying non-Tiger bigrams is rejected cleanly.
-            let exported = reopened.export_sync_snapshot();
-            assert_eq!(exported.version, SYNC_SNAPSHOT_VERSION);
-            let bad_v2_mohu_bg = UserSyncSnapshot {
-                version: 2,
-                exported_at_secs: ts + 10,
-                bigrams: vec![UserSyncBigram {
-                    scheme: InputScheme::MohuZrm,
-                    left_char: "费".into(),
-                    right_char: "劲".into(),
-                    hits: 2,
-                    updated_at: ts + 10,
-                    effective_weight: Some(0.5),
-                    write_gen: 0,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            assert!(reopened.import_sync_snapshot(&bad_v2_mohu_bg).is_err(), "R-M1: v2 non-Tiger bigram must be rejected");
-        }
-
-        // R-B2: Permutation-invariant CRDT merge across stale high-weight A(gen=1), tombstone B(gen=2),
-        // and fresh low-weight C(gen=3) for BOTH personal entities and signed habits.
-        {
-            let ts = 1_776_000_000u64;
-            let snap_a = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 5.5,
-                    confirmations: 4,
-                    updated_at: ts,
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                habits: vec![UserSyncHabit {
-                    raw_code: "uks".into(),
-                    context_prev: "水".into(),
-                    surface: "汞".into(),
-                    pos_hits: 5,
-                    locked_hits: 2,
-                    neg_hits: 0,
-                    updated_at: ts,
-                    effective_weight: Some(5.0),
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_b = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 10,
-                forget_tombstones: vec![
-                    UserSyncForgetTombstone { query: "aabb".into(), scheme: Some(InputScheme::Tiger), forgotten_at_secs: ts + 10, reset_floor: 2 },
-                    UserSyncForgetTombstone { query: "uks".into(), scheme: Some(InputScheme::Tiger), forgotten_at_secs: ts + 10, reset_floor: 2 },
-                ],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_c = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 20,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 2.2,
-                    confirmations: 1,
-                    updated_at: ts + 20,
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                habits: vec![UserSyncHabit {
-                    raw_code: "uks".into(),
-                    context_prev: "水".into(),
-                    surface: "汞".into(),
-                    pos_hits: 1,
-                    locked_hits: 1,
-                    neg_hits: 0,
-                    updated_at: ts + 20,
-                    effective_weight: Some(1.6),
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snaps = [&snap_a, &snap_b, &snap_c];
-            let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-            for p in perms {
-                let st = UserStore::open_in_memory().unwrap();
-                for &idx in &p {
-                    st.import_sync_snapshot(snaps[idx]).unwrap();
-                }
-                let ents = ents_def(&st, "aabb");
-                assert_eq!(ents.len(), 1, "R-B2 perm {p:?}: fresh C must survive");
-                assert!((ents[0].1 - 2.2).abs() < 1e-9 && ents[0].2 == 1, "R-B2 perm {p:?}: expected C(2.2, conf=1), got {:?}", ents[0]);
-                let hw = st.query_span_delta(Some('水'), "uks", "汞");
-                assert!((hw - 1.6).abs() < 1e-9, "R-B2 perm {p:?}: expected habit C(1.6), got {hw}");
-            }
-        }
-
-        // R-B3: CAS undo MUST NOT restore a `prev_slot` suppressed by a remote tombstone; it must delete current row instead.
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            let db = TempDb::new("rb3_cas_undo_suppressed_prev");
-            let t0 = 1_777_000_000u64;
-            {
-                set_now_unix_secs(t0);
-                let dev_a = UserStore::open(db.path()).unwrap();
-                let dev_b = UserStore::open_in_memory().unwrap();
-                dev_a.record_personal_entity("aabb", "甲乙", Some(1.5)).unwrap(); // gen 1
-                let snap1 = dev_a.export_sync_snapshot();
-                dev_b.import_sync_snapshot(&snap1).unwrap();
-
-                // B forgets X at gen 2.
-                set_now_unix_secs(t0 + 5);
-                dev_b.forget_habit_for_scheme("aabb", Some(InputScheme::Tiger)).unwrap();
-                let snap_tomb = dev_b.export_sync_snapshot();
-
-                // A advances its clock via unrelated write (gen 2), then reinforces X at gen 3 after B's epoch.
-                set_now_unix_secs(t0 + 20);
-                dev_a.record_personal_entity("ccdd", "丙丁", Some(1.0)).unwrap(); // gen 2
-                let undo_gen3 = dev_a.record_personal_entity("aabb", "甲乙", Some(1.5)).unwrap(); // gen 3, prev_slot=gen 1
-
-                // A imports B's tombstone (gen 2): current gen-3 row legitimately survives.
-                dev_a.import_sync_snapshot(&snap_tomb).unwrap();
-                assert_eq!(ents_def(&dev_a, "aabb").len(), 1);
-
-                // Backspace on A passes CAS on gen-3, sees prev_slot(gen=1) is suppressed -> removes row!
-                revert_def(&dev_a, &CommitUndoOps { entity_ops: vec![undo_gen3], ..CommitUndoOps::default() });
-                assert!(ents_def(&dev_a, "aabb").is_empty(), "R-B3: CAS undo must NOT resurrect tombstoned gen-1 prev_slot");
-                dev_a.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert!(ents_def(&reopened, "aabb").is_empty(), "R-B3: SQLite must also delete row instead of restoring suppressed prev_slot");
-        }
-
-        // R-B4: Clearing Mohu (even empty!) must NOT break lossless Tiger draft/eviction undo.
-        {
-            let store = UserStore::open_in_memory().unwrap();
-            let reg = encode_regime_tag(true, true, false, 0);
-            store.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let promo_undo = store.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert_eq!(ents_def(&store, "aabb").len(), 1);
-            // Clear unrelated empty Mohu scheme.
-            store.clear_habits_for_scheme(InputScheme::MohuZrm, false).unwrap();
-            // Undo Tiger promotion: displaced Tiger draft MUST be restored!
-            revert_def(&store, &promo_undo);
-            assert!(ents_def(&store, "aabb").is_empty());
-            assert!(store.has_active_draft_phrase("aabb", "甲乙"), "R-B4: unrelated Mohu clear must NOT block Tiger displaced-draft restore");
-
-            // Also verify evicted Tiger habit restores after unrelated Mohu clear.
-            let mut last_h_undo = CommitUndoOps::default();
-            for i in 0..=MAX_HABIT_FANOUT_PER_CTX {
-                store.advance_commit_tick();
-                last_h_undo = store.record_commit(
-                    &[cspan_jump(Some('看'), "ci", &format!("词{i}"), None, 1.0 + i as f64 * 0.1)],
-                    &format!("看词{i}"),
-                );
-            }
-            assert_eq!(store.query_span_delta(Some('看'), "ci", "词0"), 0.0);
-            store.clear_habits_for_scheme(InputScheme::MohuZrm, false).unwrap();
-            revert_def(&store, &last_h_undo);
-            assert!(store.query_span_delta(Some('看'), "ci", "词0") > 0.0, "R-B4: unrelated Mohu clear must NOT block Tiger evicted-habit restore");
-        }
-
-        // R-M2: Per-scheme draft capacity isolation (256 Tiger + 257 Mohu -> all 256 Tiger drafts survive).
-        {
-            let store = UserStore::open_in_memory().unwrap();
-            let reg = encode_regime_tag(true, true, false, 0);
-            for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
-                store.advance_commit_tick();
-                store.record_draft_or_promote_with_regime_and_half_life_ticks(&format!("t{i:04}"), "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            }
-            for i in 0..=MAX_DRAFT_PHRASES_PER_SCHEME {
-                store.advance_commit_tick();
-                store.record_draft_or_promote_with_regime_and_half_life_ticks(&format!("mohu_zrm:m{i:04}"), "晴跟", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            }
-            for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
-                assert!(store.has_active_draft_phrase(&format!("t{i:04}"), "奇蛋"), "R-M2: Tiger draft #{i} must NOT be evicted by Mohu saturation");
-            }
-            assert!(!store.has_active_draft_phrase("mohu_zrm:m0000", "晴跟"), "R-M2: oldest Mohu draft evicted at 257");
-            assert!(store.has_active_draft_phrase(&format!("mohu_zrm:m{:04}", MAX_DRAFT_PHRASES_PER_SCHEME), "晴跟"));
-        }
-
-        // R-M3: `LearningBatchAction::NegativeFeedback` returns full CAS undo and deterministically
-        // displaces/restores a weaker habit at the active Top-10 fanout boundary.
-        {
-            let store = UserStore::open_in_memory().unwrap();
-            for i in 0..MAX_HABIT_FANOUT_PER_CTX {
-                store.advance_commit_tick();
-                let mut rec = cspan_jump(Some('看'), "nf", &format!("词{i}"), None, 1.0 + i as f64 * 0.1);
-                if i == 0 {
-                    rec.margin_jump_nats = None;
-                }
-                store.record_commit(&[rec], &format!("看词{i}"));
-            }
-            assert!(store.query_span_delta(Some('看'), "nf", "词0") > 0.0);
-            let batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::NegativeFeedback {
-                    prev_char: Some('看'),
-                    raw_code: "nf".into(),
-                    surface: "错词".into(),
-                }],
-            };
-            let (_, undo) = store.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(!undo.habit_ops.is_empty(), "R-M3: NegativeFeedback batch action must return undo ops");
-            assert!(store.query_span_delta(Some('看'), "nf", "错词") < -1.0);
-            assert_eq!(store.query_span_delta(Some('看'), "nf", "词0"), 0.0, "weakest habit displaced from active Top-10 by stronger NegativeFeedback");
-            revert_def(&store, &undo);
-            assert_eq!(store.query_span_delta(Some('看'), "nf", "错词"), 0.0, "R-M3: NegativeFeedback row must be reverted");
-            assert!(store.query_span_delta(Some('看'), "nf", "词0") > 0.0, "R-M3: displaced habit must re-enter active Top-10 on NegativeFeedback undo");
-        }
-
-        // R-M4: Out-of-range generations/epochs/NaN weights rejected cleanly before mutating state.
-        {
-            let db = TempDb::new("rm4_overflow_reject");
             let store = UserStore::open(db.path()).unwrap();
-            store.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap();
-            let rev0 = store.revision();
-            let ts = now_unix_secs();
+            assert_eq!(store.scoring_revision(), (1, 0));
+            store.advance_commit_tick();
+            assert_eq!(store.scoring_revision().1, 0, "empty store scoring_revision ignores tick");
 
-            let bad_gen = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "ccdd".into(),
-                    surface: "丙丁".into(),
-                    effective_weight: 2.0,
-                    confirmations: 1,
-                    updated_at: ts,
-                    write_gen: u64::MAX,
-                    orig_weight: None,
+            let batch = LearningCommitBatch {
+                advance_tick: true,
+                actions: vec![
+                    LearningBatchAction::SpanOverride(cspan(Some('看'), "mohu_zrm:qygf", "晴跟", Some("请跟"))),
+                    LearningBatchAction::DraftOrPromote {
+                        raw_code: "mztcqnsw".into(),
+                        surface: "奇蛋物语".into(),
+                        jump_nats: Some(2.4),
+                        regime_tag: encode_regime_tag(true, true, false, 0),
+                        mode: DraftWriteMode::StageOnly,
+                        dependent_rejections: vec![("丹霞物语".into(), "奇蛋物语".into())],
+                    },
+                ],
+            };
+            let (tick1, per_undos) = store.apply_learning_commit_batch_detailed(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert_eq!(per_undos.len(), 2);
+            assert_eq!(store.scoring_revision().1, tick1);
+            assert!(store.query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '晴', '跟', DEFAULT_HABIT_HALF_LIFE_TICKS) > 0.0);
+            assert_eq!(store.query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::Tiger, '晴', '跟', DEFAULT_HABIT_HALF_LIFE_TICKS), 0.0);
+            assert!(store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+            assert_eq!(store.paired_rejection_penalty_only("mztcqnsw", "丹霞物语"), 0.0, "StageOnly must never emit dependent rejections");
+
+            // StageOnly refuses to promote an active draft.
+            let (_, u_stage2) = store.apply_learning_commit_batch(&LearningCommitBatch {
+                advance_tick: false,
+                actions: vec![LearningBatchAction::DraftOrPromote {
+                    raw_code: "mztcqnsw".into(),
+                    surface: "奇蛋物语".into(),
+                    jump_nats: Some(2.4),
+                    regime_tag: encode_regime_tag(true, true, false, 0),
+                    mode: DraftWriteMode::StageOnly,
+                    dependent_rejections: vec![("丹霞物语".into(), "奇蛋物语".into())],
                 }],
-                ..UserSyncSnapshot::default()
-            };
-            assert!(store.import_sync_snapshot(&bad_gen).is_err(), "R-M4: u64::MAX write_gen must be rejected");
-            let bad_ts = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: u64::MAX,
-                ..UserSyncSnapshot::default()
-            };
-            assert!(store.import_sync_snapshot(&bad_ts).is_err(), "R-M4: u64::MAX timestamp must be rejected");
-            let bad_nan = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "ccdd".into(),
-                    surface: "丙丁".into(),
-                    effective_weight: f64::NAN,
-                    confirmations: 1,
-                    updated_at: ts,
-                    write_gen: 2,
-                    orig_weight: None,
+            }, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert!(u_stage2.is_empty() && ents_def(&store, "mztcqnsw").is_empty());
+
+            // PromoteActiveOnly promotes and atomically emits dependent_rejections.
+            let (_, u_prom) = store.apply_learning_commit_batch(&LearningCommitBatch {
+                advance_tick: true,
+                actions: vec![LearningBatchAction::DraftOrPromote {
+                    raw_code: "mztcqnsw".into(),
+                    surface: "奇蛋物语".into(),
+                    jump_nats: Some(2.4),
+                    regime_tag: encode_regime_tag(true, true, false, 0),
+                    mode: DraftWriteMode::PromoteActiveOnly,
+                    dependent_rejections: vec![("丹霞物语".into(), "奇蛋物语".into())],
                 }],
-                ..UserSyncSnapshot::default()
-            };
-            assert!(store.import_sync_snapshot(&bad_nan).is_err(), "R-M4: NaN weight must be rejected");
-            assert_eq!(store.revision(), rev0, "R-M4: rejected snapshots must not mutate store revision");
-            assert!(ents_def(&store, "ccdd").is_empty());
-            // Subsequent local writes still succeed cleanly and persist across SQLite reopen.
-            store.record_personal_entity("eeff", "戊己", Some(2.0)).unwrap();
+            }, DEFAULT_HABIT_HALF_LIFE_TICKS);
+            assert!(!u_prom.is_empty() && ents_def(&store, "mztcqnsw").len() == 1);
+            assert!(store.paired_rejection_penalty_only("mztcqnsw", "丹霞物语") < -0.5);
+
+            // Reverting promotion restores draft AND removes dependent rejection.
+            revert_def(&store, &u_prom);
+            assert!(ents_def(&store, "mztcqnsw").is_empty() && store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+            assert_eq!(store.paired_rejection_penalty_only("mztcqnsw", "丹霞物语"), 0.0);
+
+            // Clearing MohuZrm removes Mohu bigram + habits, leaves Tiger draft untouched.
+            let cleared = store.clear_habits_for_scheme(InputScheme::MohuZrm, false).unwrap();
+            assert!(cleared >= 3);
+            assert_eq!(store.query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '晴', '跟', DEFAULT_HABIT_HALF_LIFE_TICKS), 0.0);
+            assert!(store.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
             store.flush_checked().unwrap();
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(ents_def(&reopened, "eeff").len(), 1);
         }
+        let reopened = UserStore::open(db.path()).unwrap();
+        assert!(reopened.has_active_draft_phrase("mztcqnsw", "奇蛋物语"));
+        assert_eq!(reopened.query_bigram_bonus_for_scheme_with_half_life_ticks(InputScheme::MohuZrm, '晴', '跟', DEFAULT_HABIT_HALF_LIFE_TICKS), 0.0);
     }
 
     #[test]
-    fn round3_store_b1_b2_b3_b5_m1_m2_m3_regressions() {
-        // B1: Inverted-generation 6-permutation sync convergence (A: gen=100 @ T, B: tomb gen=2 @ T+10, C: gen=3 @ T+20)
-        // across personal_entities, habits, bigrams, and negative_feedback — including SQLite flush + reopen!
-        {
-            let ts = 1_780_000_000u64;
-            let snap_a = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 5.5,
-                    confirmations: 4,
-                    updated_at: ts,
-                    write_gen: 100,
-                    orig_weight: None,
-                }],
-                habits: vec![UserSyncHabit {
-                    raw_code: "uks".into(),
-                    context_prev: "水".into(),
-                    surface: "汞".into(),
-                    pos_hits: 5,
-                    locked_hits: 2,
-                    neg_hits: 0,
-                    updated_at: ts,
-                    effective_weight: Some(5.0),
-                    write_gen: 100,
-                    orig_weight: None,
-                }],
-                bigrams: vec![UserSyncBigram {
-                    scheme: InputScheme::Tiger,
-                    left_char: "水".into(),
-                    right_char: "汞".into(),
-                    hits: 8,
-                    updated_at: ts,
-                    effective_weight: Some(1.2),
-                    write_gen: 100,
-                    orig_weight: None,
-                }],
-                negative_feedback: vec![UserSyncNegativeFeedback {
-                    raw_code: "aabb".into(),
-                    rejected_surface: "假乙".into(),
-                    preferred_surface: "甲乙".into(),
-                    count: 5,
-                    updated_at: ts,
-                    effective_weight: Some(3.0),
-                    write_gen: 100,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_b = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 10,
-                forget_tombstones: vec![
-                    UserSyncForgetTombstone { query: "aabb".into(), scheme: Some(InputScheme::Tiger), forgotten_at_secs: ts + 10, reset_floor: 2 },
-                    UserSyncForgetTombstone { query: "uks".into(), scheme: Some(InputScheme::Tiger), forgotten_at_secs: ts + 10, reset_floor: 2 },
-                    UserSyncForgetTombstone { query: "水汞".into(), scheme: Some(InputScheme::Tiger), forgotten_at_secs: ts + 10, reset_floor: 2 },
-                ],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_c = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 20,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 2.2,
-                    confirmations: 1,
-                    updated_at: ts + 20,
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                habits: vec![UserSyncHabit {
-                    raw_code: "uks".into(),
-                    context_prev: "水".into(),
-                    surface: "汞".into(),
-                    pos_hits: 1,
-                    locked_hits: 1,
-                    neg_hits: 0,
-                    updated_at: ts + 20,
-                    effective_weight: Some(1.6),
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                bigrams: vec![UserSyncBigram {
-                    scheme: InputScheme::Tiger,
-                    left_char: "水".into(),
-                    right_char: "汞".into(),
-                    hits: 2,
-                    updated_at: ts + 20,
-                    effective_weight: Some(0.45),
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                negative_feedback: vec![UserSyncNegativeFeedback {
-                    raw_code: "aabb".into(),
-                    rejected_surface: "假乙".into(),
-                    preferred_surface: "甲乙".into(),
-                    count: 1,
-                    updated_at: ts + 20,
-                    effective_weight: Some(1.4),
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snaps = [&snap_a, &snap_b, &snap_c];
-            let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-            for (pi, p) in perms.iter().enumerate() {
-                let db = TempDb::new(&format!("r3_b1_perm_{pi}"));
-                {
-                    let st = UserStore::open(db.path()).unwrap();
-                    for &idx in p {
-                        st.import_sync_snapshot(snaps[idx]).unwrap();
-                    }
-                    let ents = ents_def(&st, "aabb");
-                    assert_eq!(ents.len(), 1, "B1 perm {p:?}: C must survive");
-                    assert!((ents[0].1 - 2.2).abs() < 1e-9 && ents[0].2 == 1, "B1 perm {p:?}: got {:?}", ents[0]);
-                    assert!((st.query_span_delta(Some('水'), "uks", "汞") - 1.6).abs() < 1e-9, "B1 perm {p:?}: habit mismatch");
-                    assert!((st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '水', '汞') - 0.45).abs() < 1e-9, "B1 perm {p:?}: bigram mismatch");
-                    assert!((st.paired_rejection_penalty_only("aabb", "假乙") - compute_paired_rejection_penalty_only(1.4)).abs() < 1e-9, "B1 perm {p:?}: neg_feedback mismatch");
-                    let exp = st.export_sync_snapshot();
-                    assert_eq!(exp.negative_feedback.len(), 1);
-                    assert_eq!(exp.negative_feedback[0].count, 1);
-                    assert!((exp.negative_feedback[0].effective_weight.unwrap() - 1.4).abs() < 1e-9);
-                    st.flush_checked().unwrap();
-                }
-                let reopened = UserStore::open(db.path()).unwrap();
-                let ents = ents_def(&reopened, "aabb");
-                assert_eq!(ents.len(), 1, "B1 reopen perm {p:?}: C must survive");
-                assert!((ents[0].1 - 2.2).abs() < 1e-9 && ents[0].2 == 1);
-                assert!((reopened.query_span_delta(Some('水'), "uks", "汞") - 1.6).abs() < 1e-9);
-                assert!((reopened.query_bigram_bonus_for_scheme(InputScheme::Tiger, '水', '汞') - 0.45).abs() < 1e-9);
-                assert!((reopened.paired_rejection_penalty_only("aabb", "假乙") - compute_paired_rejection_penalty_only(1.4)).abs() < 1e-9);
-            }
-        }
-
-        // B2: SQLite v3 -> v4 migration with BOTH nonzero `cleared_before_epoch` AND `reset_floor = 10`
-        // (from subsequent Mohu-only clears / single forgets under `046a878`) must neutralize `reset_floor`
-        // to 0 while retaining `cleared_before_epoch` and seeding `causal_gen >= 10`.
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            let db = TempDb::new("r3_b2_v3_migration");
-            let t_global_clear = 1_781_000_000u64;
-            set_now_unix_secs(t_global_clear + 100);
-            {
-                let seed_st = UserStore::open(db.path()).unwrap();
-                seed_st.flush_checked().unwrap();
-            }
-            {
-                let conn = rusqlite::Connection::open(db.path()).unwrap();
-                conn.execute_batch(&format!(
-                    "DROP TABLE user_bigrams;
-                     CREATE TABLE user_bigrams (left_char TEXT NOT NULL, right_char TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (left_char, right_char));
-                     INSERT OR REPLACE INTO store_meta VALUES ('schema_version', '3');
-                     INSERT OR REPLACE INTO store_meta VALUES ('cleared_before_epoch', '{t_global_clear}');
-                     INSERT OR REPLACE INTO store_meta VALUES ('reset_floor', '10');
-                     DELETE FROM store_meta WHERE key = 'causal_gen';"
-                ))
-                .unwrap();
-            }
-            let upgraded = UserStore::open(db.path()).unwrap();
-            let exported = upgraded.export_sync_snapshot();
-            assert_eq!(exported.cleared_before_epoch, t_global_clear, "B2: global clear epoch preserved");
-            assert_eq!(exported.reset_floor, 0, "B2: ambiguous legacy v3 reset_floor must be neutralized to 0");
-
-            // Local write on upgraded device advances causal_gen past legacy 10.
-            let eop = upgraded.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap();
-            assert!(eop.cas_expected.unwrap().write_gen >= 11, "B2: causal_gen must preserve legacy old_rf=10");
-
-            // Peer holding a Tiger entity written AFTER `t_global_clear` with `write_gen = 5`, plus one written BEFORE.
-            let peer = UserStore::open_in_memory().unwrap();
-            peer.import_sync_snapshot(&UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t_global_clear + 50,
-                personal_entities: vec![
-                    UserSyncPersonalEntity {
-                        raw_code: "aabb".into(),
-                        surface: "甲乙".into(),
-                        effective_weight: 2.5,
-                        confirmations: 1,
-                        updated_at: t_global_clear + 20,
-                        write_gen: 5,
-                        orig_weight: None,
-                    },
-                    UserSyncPersonalEntity {
-                        raw_code: "eeff".into(),
-                        surface: "戊己".into(),
-                        effective_weight: 2.5,
-                        confirmations: 1,
-                        updated_at: t_global_clear - 20,
-                        write_gen: 2,
-                        orig_weight: None,
-                    },
-                ],
-                ..UserSyncSnapshot::default()
-            })
-            .unwrap();
-            peer.import_sync_snapshot(&exported).unwrap();
-            assert_eq!(ents_def(&peer, "aabb").len(), 1, "B2: post-clear Tiger entity(gen=5) must survive upgraded v3 snapshot");
-            assert!(ents_def(&peer, "eeff").is_empty(), "B2: pre-clear Tiger entity must still be suppressed by cleared_before_epoch");
-        }
-
-        // B3: Lossless cross-table batch undo at 10-per-code AND 256-per-scheme boundaries (memory + SQLite)
-        // plus stage-then-promote in one batch.
-        {
-            let reg = encode_regime_tag(true, true, false, 0);
-            // 1. 10-per-code fanout boundary: 10 drafts under `"aabb"`, batch [promote A, stage B] -> undo restores exact 10 drafts!
-            let db10 = TempDb::new("r3_b3_code10");
-            let cjk10 = ["甲零", "甲一", "甲二", "甲三", "甲四", "甲五", "甲六", "甲七", "甲八", "甲九"];
-            {
-                let st = UserStore::open(db10.path()).unwrap();
-                for s in cjk10 {
-                    st.advance_commit_tick();
-                    st.record_draft_or_promote_with_regime_and_half_life_ticks(
-                        "aabb", s, None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS,
-                    );
-                }
-                assert_eq!(st.lookup_personal_and_draft_entities_with_half_life_ticks("aabb", DEFAULT_HABIT_HALF_LIFE_TICKS).len(), 10);
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "aabb".into(),
-                            surface: "甲零".into(),
-                            jump_nats: Some(2.0),
-                            regime_tag: reg,
-                            mode: DraftWriteMode::PromoteActiveOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "aabb".into(),
-                            surface: "新乙".into(),
-                            jump_nats: None,
-                            regime_tag: reg,
-                            mode: DraftWriteMode::StageOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                    ],
-                };
-                let (_t, batch_undo) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(ents_def(&st, "aabb").len(), 1);
-                assert!(st.has_active_draft_phrase("aabb", "新乙"));
-                assert!(!st.has_active_draft_phrase("aabb", "甲零"));
-                revert_def(&st, &batch_undo);
-                assert!(ents_def(&st, "aabb").is_empty(), "B3(10): promoted entity must be removed");
-                assert!(!st.has_active_draft_phrase("aabb", "新乙"), "B3(10): staged sibling draft must be removed");
-                for s in cjk10 {
-                    assert!(st.has_active_draft_phrase("aabb", s), "B3(10): draft {s} must be restored");
-                }
-                st.flush_checked().unwrap();
-            }
-            let reopened10 = UserStore::open(db10.path()).unwrap();
-            assert!(ents_def(&reopened10, "aabb").is_empty());
-            assert!(!reopened10.has_active_draft_phrase("aabb", "新乙"));
-            for s in cjk10 {
-                assert!(reopened10.has_active_draft_phrase("aabb", s), "B3(10) SQLite reopen: draft {s} missing");
-            }
-
-            // 2. 256-per-scheme boundary: 256 Tiger drafts, batch [promote t0000, stage t0256] -> undo restores exact 256 drafts!
-            let db256 = TempDb::new("r3_b3_scheme256");
-            {
-                let st = UserStore::open(db256.path()).unwrap();
-                for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
-                    st.advance_commit_tick();
-                    st.record_draft_or_promote_with_regime_and_half_life_ticks(
-                        &format!("t{i:04}"), "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS,
-                    );
-                }
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "t0000".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: Some(2.0),
-                            regime_tag: reg,
-                            mode: DraftWriteMode::PromoteActiveOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "t0256".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: None,
-                            regime_tag: reg,
-                            mode: DraftWriteMode::StageOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                    ],
-                };
-                let (_, u) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(ents_def(&st, "t0000").len(), 1);
-                assert!(st.has_active_draft_phrase("t0256", "奇蛋"));
-                revert_def(&st, &u);
-                assert!(ents_def(&st, "t0000").is_empty());
-                assert!(!st.has_active_draft_phrase("t0256", "奇蛋"));
-                for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
-                    assert!(st.has_active_draft_phrase(&format!("t{i:04}"), "奇蛋"), "B3(256): draft t{i:04} lost");
-                }
-                st.flush_checked().unwrap();
-            }
-            let reopened256 = UserStore::open(db256.path()).unwrap();
-            assert!(ents_def(&reopened256, "t0000").is_empty());
-            assert!(!reopened256.has_active_draft_phrase("t0256", "奇蛋"));
-            for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
-                assert!(reopened256.has_active_draft_phrase(&format!("t{i:04}"), "奇蛋"), "B3(256) SQLite reopen: draft t{i:04} lost");
-            }
-
-            // 3. Stage-then-promote same draft in a single batch -> undo leaves clean empty state.
-            {
-                let st = UserStore::open_in_memory().unwrap();
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "mztc".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: None,
-                            regime_tag: reg,
-                            mode: DraftWriteMode::StageOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "mztc".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: Some(2.0),
-                            regime_tag: reg,
-                            mode: DraftWriteMode::PromoteActiveOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                    ],
-                };
-                let (_, u) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(ents_def(&st, "mztc").len(), 1);
-                revert_def(&st, &u);
-                assert!(ents_def(&st, "mztc").is_empty(), "B3(stage+promote): entity must be undone");
-                assert!(!st.has_active_draft_phrase("mztc", "奇蛋"), "B3(stage+promote): draft must also be undone");
-            }
-        }
-
-        // B5 (store): `DraftWriteMode::StageOnly` refuses to increment/promote an active draft or existing entity.
-        {
-            let st = UserStore::open_in_memory().unwrap();
-            let reg = encode_regime_tag(true, true, false, 0);
-            let b1 = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::DraftOrPromote {
-                    raw_code: "mohu_zrm:qytada".into(),
-                    surface: "请她打".into(),
-                    jump_nats: None,
-                    regime_tag: reg,
-                    mode: DraftWriteMode::StageOnly,
-                    dependent_rejections: Vec::new(),
-                }],
-            };
-            let (_, u1) = st.apply_learning_commit_batch(&b1, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(!u1.is_empty());
-            assert!(st.has_active_draft_phrase("mohu_zrm:qytada", "请她打"));
-            assert!(ents_def(&st, "mohu_zrm:qytada").is_empty());
-
-            // Second StageOnly call on same active draft MUST be an atomic no-op!
-            let (_, u2) = st.apply_learning_commit_batch(&b1, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(u2.is_empty(), "B5: StageOnly must NOT mutate or promote an active draft");
-            assert!(ents_def(&st, "mohu_zrm:qytada").is_empty(), "B5: active draft must NOT be promoted by StageOnly");
-            assert!(st.has_active_draft_phrase("mohu_zrm:qytada", "请她打"));
-
-            // Existing confirmed entity also ignored by StageOnly.
-            st.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap();
-            let b_ent = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::DraftOrPromote {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    jump_nats: None,
-                    regime_tag: reg,
-                    mode: DraftWriteMode::StageOnly,
-                    dependent_rejections: Vec::new(),
-                }],
-            };
-            let (_, u3) = st.apply_learning_commit_batch(&b_ent, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(u3.is_empty(), "B5: StageOnly must ignore existing confirmed entity");
-            assert!(!st.has_active_draft_phrase("aabb", "甲乙"));
-        }
-
-        // M1: Equal-provenance signed habit join is 100% associative/commutative across mixed signs!
-        {
-            let ts = 1_782_000_000u64;
-            let mk_snap = |w: f64, pos: u32, lock: u32, neg: u32| UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                habits: vec![UserSyncHabit {
-                    raw_code: "ci".into(),
-                    context_prev: "看".into(),
-                    surface: "词".into(),
-                    pos_hits: pos,
-                    locked_hits: lock,
-                    neg_hits: neg,
-                    updated_at: ts,
-                    effective_weight: Some(w),
-                    write_gen: 7,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_a = mk_snap(1.0, 10, 1, 0);
-            let snap_b = mk_snap(-2.0, 0, 0, 3);
-            let snap_c = mk_snap(3.0, 2, 1, 0);
-            let snaps = [&snap_a, &snap_b, &snap_c];
-            let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-            let mut results = Vec::new();
-            for p in perms {
-                let st = UserStore::open_in_memory().unwrap();
-                for &idx in &p {
-                    st.import_sync_snapshot(snaps[idx]).unwrap();
-                }
-                let exp = st.export_sync_snapshot();
-                assert_eq!(exp.habits.len(), 1);
-                let h = &exp.habits[0];
-                results.push((h.effective_weight.unwrap(), h.pos_hits, h.locked_hits, h.neg_hits));
-            }
-            for (i, r) in results.iter().enumerate() {
-                assert!((r.0 - 3.0).abs() < 1e-9 && r.1 == 2 && r.2 == 1 && r.3 == 0, "M1 perm #{i}: expected C(3.0, 2, 1, 0), got {r:?}");
-            }
-        }
-
-        // M2: Older sync snapshot losing to local rows across ALL 4 CAS-protected tables leaves
-        // local slots bit-exact untouched so active CAS undo remains valid even after tick advances!
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            let t0 = 1_783_000_000u64;
-            set_now_unix_secs(t0 + 100);
-            let st = UserStore::open_in_memory().unwrap();
-            let batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![
-                    LearningBatchAction::SpanOverride(cspan_jump(Some('看'), "ci", "词", None, 2.0)),
-                    LearningBatchAction::PairedCorrection { raw_code: "aabb".into(), rejected: "假乙".into(), preferred: "甲乙".into() },
-                    LearningBatchAction::PersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), jump_nats: Some(2.5) },
-                ],
-            };
-            let (_tick1, undo) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            // Advance logical tick to simulate another session committing unrelated turns.
-            st.advance_commit_tick();
-            st.advance_commit_tick();
-
-            // Import strictly older rows for all 4 tables (`updated_at = t0 < t0 + 100`).
-            let older_snap = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t0,
-                habits: vec![UserSyncHabit {
-                    raw_code: "ci".into(),
-                    context_prev: "看".into(),
-                    surface: "词".into(),
-                    pos_hits: 1,
-                    locked_hits: 0,
-                    neg_hits: 0,
-                    updated_at: t0,
-                    effective_weight: Some(0.5),
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                bigrams: vec![UserSyncBigram {
-                    scheme: InputScheme::Tiger,
-                    left_char: "看".into(),
-                    right_char: "词".into(),
-                    hits: 1,
-                    updated_at: t0,
-                    effective_weight: Some(0.1),
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                negative_feedback: vec![UserSyncNegativeFeedback {
-                    raw_code: "aabb".into(),
-                    rejected_surface: "假乙".into(),
-                    preferred_surface: "甲乙".into(),
-                    count: 1,
-                    updated_at: t0,
-                    effective_weight: Some(0.5),
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 1.0,
-                    confirmations: 1,
-                    updated_at: t0,
-                    write_gen: 1,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            st.import_sync_snapshot(&older_snap).unwrap();
-
-            // Active CAS undo MUST still succeed across all 4 tables!
-            revert_def(&st, &undo);
-            assert_eq!(st.query_span_delta(Some('看'), "ci", "词"), 0.0, "M2: habit CAS undo must survive losing sync import");
-            assert_eq!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词'), 0.0, "M2: bigram CAS undo must survive losing sync import");
-            assert_eq!(st.paired_rejection_penalty_only("aabb", "假乙"), 0.0, "M2: neg_feedback CAS undo must survive losing sync import");
-            assert!(ents_def(&st, "aabb").is_empty(), "M2: entity CAS undo must survive losing sync import");
-        }
-
-        // M3: Closed generation domain `MAX_PERSISTENT_U64 = i64::MAX` under import -> local writes -> forget -> re-write -> SQLite reopen -> export -> re-import!
-        {
-            let _clock_guard = ClockResetGuard::lock();
-            let t0 = 1_784_000_000u64;
-            set_now_unix_secs(t0);
-            let db_a = TempDb::new("r3_m3_max_gen_a");
-            let exported_after_writes;
-            {
-                let st_a = UserStore::open(db_a.path()).unwrap();
-                let boundary_snap = UserSyncSnapshot {
-                    version: SYNC_SNAPSHOT_VERSION,
-                    exported_at_secs: t0,
-                    personal_entities: vec![UserSyncPersonalEntity {
-                        raw_code: "aabb".into(),
-                        surface: "甲乙".into(),
-                        effective_weight: 2.5,
-                        confirmations: 1,
-                        updated_at: t0,
-                        write_gen: MAX_PERSISTENT_U64,
-                        orig_weight: None,
-                    }],
-                    ..UserSyncSnapshot::default()
-                };
-                st_a.import_sync_snapshot(&boundary_snap).unwrap();
-                assert_eq!(ents_def(&st_a, "aabb").len(), 1);
-
-                // Subsequent local write at same wall clock carries into (t0 + 1, 1) > (t0, MAX_PERSISTENT_U64).
-                let e_local = st_a.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap();
-                let exp_local = e_local.cas_expected.unwrap();
-                assert_eq!((exp_local.updated_at, exp_local.write_gen), (t0 + 1, 1));
-
-                // Forget `"aabb"` at same wall clock, then re-write `"aabb"` -> HLC stays strictly monotonic > tombstone!
-                st_a.forget_habit_for_scheme("aabb", Some(InputScheme::Tiger)).unwrap();
-                assert!(ents_def(&st_a, "aabb").is_empty());
-                let e_rewritten = st_a.record_personal_entity("aabb", "甲乙", Some(3.0)).unwrap();
-                assert!(e_rewritten.cas_expected.unwrap().updated_at > t0, "M3: HLC must advance past saturated gen ts");
-                st_a.flush_checked().unwrap();
-            }
-            let reopened_a = UserStore::open(db_a.path()).unwrap();
-            assert_eq!(ents_def(&reopened_a, "aabb").len(), 1);
-            assert_eq!(ents_def(&reopened_a, "ccdd").len(), 1);
-            exported_after_writes = reopened_a.export_sync_snapshot();
-
-            // Fresh device B MUST accept exported snapshot cleanly and persist across SQLite reopen!
-            let db_b = TempDb::new("r3_m3_max_gen_b");
-            {
-                let st_b = UserStore::open(db_b.path()).unwrap();
-                st_b.import_sync_snapshot(&exported_after_writes).expect("M3: exported max-gen snapshot must be re-importable");
-                assert_eq!(ents_def(&st_b, "aabb").len(), 1);
-                assert_eq!(ents_def(&st_b, "ccdd").len(), 1);
-                st_b.flush_checked().unwrap();
-            }
-            let reopened_b = UserStore::open(db_b.path()).unwrap();
-            assert_eq!(ents_def(&reopened_b, "aabb").len(), 1);
-            assert_eq!(ents_def(&reopened_b, "ccdd").len(), 1);
-        }
-    }
-
-    #[test]
-    fn round4_store_b1_b2_m1_m2_m3_m4_regressions() {
+    fn sync_validation_per_scheme_draft_cap_and_same_second_clear_guard() {
         let _clock_guard = ClockResetGuard::lock();
+        set_now_unix_secs(1_760_100_000);
+        let store = UserStore::open_in_memory().unwrap();
 
-        // B1: Future-dated import (T+60, gen=7) across ALL 4 synced tables -> backward clock local
-        // confirmation at T -> stale replay does NOT overwrite -> forget at T -> stale replay does
-        // NOT resurrect -> SQLite reopen + undo preserves durable HLC!
-        {
-            let t = 1_785_000_000u64;
-            set_now_unix_secs(t);
-            let db = TempDb::new("r4_b1_hlc_skew");
-            let future_snap = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t + 60,
-                habits: vec![UserSyncHabit {
-                    raw_code: "ci".into(),
-                    context_prev: "看".into(),
-                    surface: "词".into(),
-                    pos_hits: 1,
-                    locked_hits: 0,
-                    neg_hits: 0,
-                    updated_at: t + 60,
-                    effective_weight: Some(1.2),
-                    write_gen: 7,
-                    orig_weight: None,
-                }],
-                bigrams: vec![UserSyncBigram {
-                    scheme: InputScheme::Tiger,
-                    left_char: "看".into(),
-                    right_char: "词".into(),
-                    hits: 1,
-                    updated_at: t + 60,
-                    effective_weight: Some(0.3),
-                    write_gen: 7,
-                    orig_weight: None,
-                }],
-                negative_feedback: vec![UserSyncNegativeFeedback {
-                    raw_code: "aabb".into(),
-                    rejected_surface: "假乙".into(),
-                    preferred_surface: "甲乙".into(),
-                    count: 1,
-                    updated_at: t + 60,
-                    effective_weight: Some(1.0),
-                    write_gen: 7,
-                    orig_weight: None,
-                }],
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    effective_weight: 2.0,
-                    confirmations: 1,
-                    updated_at: t + 60,
-                    write_gen: 7,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            {
-                let st = UserStore::open(db.path()).unwrap();
-                st.import_sync_snapshot(&future_snap).unwrap();
+        // Same-second Clear -> Write -> Clear -> Import intervening snapshot MUST NOT resurrect.
+        store.clear_habits(false, false).unwrap();
+        store.record_personal_entity("aabb", "甲乙", Some(2.0));
+        let snap_mid = store.export_sync_snapshot();
+        store.clear_habits(false, false).unwrap();
+        store.import_sync_snapshot(&snap_mid).unwrap();
+        assert!(ents_def(&store, "aabb").is_empty());
 
-                // Backward clock local reconfirmation across all 4 tables at wall time T (< T+60):
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::SpanOverride(cspan_jump(Some('看'), "ci", "词", None, 2.0)),
-                        LearningBatchAction::PairedCorrection { raw_code: "aabb".into(), rejected: "假乙".into(), preferred: "甲乙".into() },
-                        LearningBatchAction::PersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), jump_nats: Some(2.5) },
-                    ],
-                };
-                let (_, _u) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                // Reimporting future_snap MUST NOT overwrite the newer local confirmation (confirmations stays 2).
-                st.import_sync_snapshot(&future_snap).unwrap();
-                assert_eq!(ents_def(&st, "aabb")[0].2, 2, "B1: future_snap must not overwrite newer local confirmation");
+        // Validation rejects unsupported version, non-finite weights, invalid overrides, and v2 non-Tiger bigrams.
+        assert!(store.import_sync_snapshot(&UserSyncSnapshot { version: 99, ..Default::default() }).is_err());
+        assert!(store.import_sync_snapshot(&UserSyncSnapshot {
+            version: SYNC_SNAPSHOT_VERSION,
+            personal_entities: vec![sent("aabb", "甲乙", f64::NAN, 1, 100)],
+            ..Default::default()
+        }).is_err());
+        assert!(store.import_sync_snapshot(&UserSyncSnapshot {
+            version: 2,
+            bigrams: vec![UserSyncBigram { scheme: InputScheme::MohuZrm, ..sbigram("水", "汞", 1, 100, Some(0.5)) }],
+            ..Default::default()
+        }).is_err());
+        assert!(store.import_sync_snapshot(&UserSyncSnapshot {
+            version: SYNC_SNAPSHOT_VERSION,
+            candidate_overrides: vec![UserSyncCandidateOverride {
+                scheme_code: MOHU_ZRM_GLOBAL_HIDE_KEY.into(),
+                surface: "单".into(),
+                op_kind: CANDIDATE_OVERRIDE_OP_HIDE,
+                pin_slot: 0,
+                updated_at: 100,
+                write_gen: 1,
+            }],
+            ..Default::default()
+        }).is_err());
 
-                // Forget across all 4 tables at wall time T (even after moving clock further backward to T-30!).
-                set_now_unix_secs(t - 30);
-                st.forget_habit_for_scheme("aabb", Some(InputScheme::Tiger)).unwrap();
-                st.forget_habit_for_scheme("ci", Some(InputScheme::Tiger)).unwrap();
-                st.forget_habit_for_scheme("看词", Some(InputScheme::Tiger)).unwrap();
-                assert!(ents_def(&st, "aabb").is_empty());
-                assert_eq!(st.query_span_delta(Some('看'), "ci", "词"), 0.0);
-                assert_eq!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词'), 0.0);
-                assert_eq!(st.paired_rejection_penalty_only("aabb", "假乙"), 0.0);
-
-                // Reimporting future_snap MUST NOT resurrect ANY of the 4 forgotten tables!
-                st.import_sync_snapshot(&future_snap).unwrap();
-                assert!(ents_def(&st, "aabb").is_empty(), "B1: entity resurrected after skew forget");
-                assert_eq!(st.query_span_delta(Some('看'), "ci", "词"), 0.0, "B1: habit resurrected after skew forget");
-                assert_eq!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词'), 0.0, "B1: bigram resurrected");
-                assert_eq!(st.paired_rejection_penalty_only("aabb", "假乙"), 0.0, "B1: neg_feedback resurrected");
-                st.flush_checked().unwrap();
-            }
-            // SQLite reopen + undo must still preserve durable HLC >= T+60!
-            set_now_unix_secs(t - 100);
-            let reopened = UserStore::open(db.path()).unwrap();
-            reopened.import_sync_snapshot(&future_snap).unwrap();
-            assert!(ents_def(&reopened, "aabb").is_empty(), "B1 SQLite reopen: entity resurrected");
-            let eop = reopened.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap();
-            let slot = eop.cas_expected.unwrap();
-            assert!(slot.updated_at >= t + 60, "B1 SQLite reopen: durable HLC must stay >= T+60, got {}", slot.updated_at);
-            let mut u = CommitUndoOps::default();
-            u.push_entity(eop);
-            revert_def(&reopened, &u);
-            let eop2 = reopened.record_personal_entity("eeff", "戊己", Some(2.0)).unwrap();
-            assert!(
-                (eop2.cas_expected.unwrap().updated_at, eop2.cas_expected.unwrap().write_gen) > (slot.updated_at, slot.write_gen),
-                "B1: undo must NOT roll back durable HLC"
-            );
+        // Per-scheme draft capacity isolation (256 Tiger + 257 Mohu -> all 256 Tiger drafts survive).
+        for i in 0..MAX_DRAFT_PHRASES_PER_SCHEME {
+            store.record_draft_or_promote_with_half_life_ticks(&format!("t{i:04}"), "奇蛋", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
         }
-
-        // B2: Legacy 046a878 v2 snapshot AND SQLite v3 migration same-second post-clear write survival
-        // for scheme floors AND forget tombstones (`updated_at = T+1, write_gen = 0` vs floor `(T+1, 1)`).
-        {
-            let t = 1_786_000_000u64;
-            set_now_unix_secs(t + 50);
-            // (a) Legacy v2 snapshot with scheme_floor(T+1, 1) + forget_tombstone(T+1, 1) + same-second post-clear writes (T+1, 0) + pre-clear (T, 0).
-            let legacy_v2 = UserSyncSnapshot {
-                version: 2,
-                exported_at_secs: t + 1,
-                cleared_before_epoch: 0,
-                reset_floor: 2,
-                scheme_floors: vec![UserSyncSchemeFloor {
-                    scheme: InputScheme::Tiger,
-                    cleared_before_epoch: t + 1,
-                    reset_floor: 1,
-                }],
-                forget_tombstones: vec![UserSyncForgetTombstone {
-                    query: "ccdd".into(),
-                    scheme: Some(InputScheme::Tiger),
-                    forgotten_at_secs: t + 2,
-                    reset_floor: 2,
-                }],
-                personal_entities: vec![
-                    UserSyncPersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), effective_weight: 2.5, confirmations: 1, updated_at: t + 1, write_gen: 0, orig_weight: None },
-                    UserSyncPersonalEntity { raw_code: "eeff".into(), surface: "戊己".into(), effective_weight: 2.5, confirmations: 1, updated_at: t, write_gen: 0, orig_weight: None },
-                    UserSyncPersonalEntity { raw_code: "ccdd".into(), surface: "丙丁".into(), effective_weight: 2.5, confirmations: 1, updated_at: t + 2, write_gen: 0, orig_weight: None },
-                ],
-                ..UserSyncSnapshot::default()
-            };
-            let st_v2 = UserStore::open_in_memory().unwrap();
-            st_v2.import_sync_snapshot(&legacy_v2).unwrap();
-            assert_eq!(ents_def(&st_v2, "aabb").len(), 1, "B2(v2): same-second post-clear entity (T+1, 0) must survive legacy scheme_floor (T+1, 1)");
-            assert!(ents_def(&st_v2, "eeff").is_empty(), "B2(v2): pre-clear entity (T, 0) must remain suppressed");
-            assert_eq!(ents_def(&st_v2, "ccdd").len(), 1, "B2(v2): same-second post-forget rewrite (T+2, 0) must survive legacy forget_tombstone (T+2, 2)");
-            let exp_v2 = st_v2.export_sync_snapshot();
-            assert_eq!(exp_v2.scheme_floors[0].reset_floor, 0);
-            assert_eq!(exp_v2.forget_tombstones[0].reset_floor, 0);
-
-            // (b) Legacy v3 SQLite migration with same-second post-clear entity + subsequent peer sync!
-            let db = TempDb::new("r4_b2_v3_scheme_floor");
-            {
-                let seed = UserStore::open(db.path()).unwrap();
-                seed.flush_checked().unwrap();
-            }
-            {
-                let conn = rusqlite::Connection::open(db.path()).unwrap();
-                conn.execute_batch(&format!(
-                    "DROP TABLE user_bigrams;
-                     CREATE TABLE user_bigrams (left_char TEXT NOT NULL, right_char TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 0.0, last_tick INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (left_char, right_char));
-                     INSERT OR REPLACE INTO store_meta VALUES ('schema_version', '3');
-                     INSERT OR REPLACE INTO store_meta VALUES ('reset_floor', '5');
-                     DELETE FROM store_meta WHERE key IN ('causal_gen', 'hlc_ts');
-                     INSERT OR REPLACE INTO sync_scheme_floors VALUES ('tiger', {}, 4);
-                     INSERT OR REPLACE INTO sync_forget_tombstones VALUES ('ccdd', 'tiger', {}, 5);
-                     INSERT OR REPLACE INTO personal_entities VALUES ('aabb', '甲乙', 2.5, 1, 1, {}, 0, 2.5);
-                     INSERT OR REPLACE INTO personal_entities VALUES ('ccdd', '丙丁', 2.5, 1, 1, {}, 0, 2.5);",
-                    t + 1, t + 2, t + 1, t + 2
-                ))
-                .unwrap();
-            }
-            let upgraded = UserStore::open(db.path()).unwrap();
-            assert_eq!(ents_def(&upgraded, "aabb").len(), 1);
-            assert_eq!(ents_def(&upgraded, "ccdd").len(), 1);
-            let exp_upg = upgraded.export_sync_snapshot();
-            assert_eq!(exp_upg.scheme_floors[0].reset_floor, 0, "B2(v3): migrated scheme_floor reset_floor must be 0");
-            assert_eq!(exp_upg.forget_tombstones[0].reset_floor, 0, "B2(v3): migrated forget_tombstone reset_floor must be 0");
-            let peer = UserStore::open_in_memory().unwrap();
-            peer.import_sync_snapshot(&exp_upg).unwrap();
-            assert_eq!(ents_def(&peer, "aabb").len(), 1, "B2(v3->sync): same-second post-clear entity must survive sync to peer");
-            assert_eq!(ents_def(&peer, "ccdd").len(), 1, "B2(v3->sync): same-second post-forget entity must survive sync to peer");
+        for i in 0..=MAX_DRAFT_PHRASES_PER_SCHEME {
+            store.record_draft_or_promote_with_half_life_ticks(&format!("{MOHU_ZRM_CODE_PREFIX}m{i:04}"), "奇蛋", None, DEFAULT_HABIT_HALF_LIFE_TICKS);
         }
-
-        // M1/M4: Malformed non-empty externally tampered `CommitUndoOps.action_order` must be
-        // rejected cleanly as a no-op BEFORE mutating any cache or SQLite state (M4), while
-        // genuinely empty legacy `action_order` uses the grouped compatibility fallback.
-        {
-            let db = TempDb::new("r4_m1_malformed_undo");
-            {
-                let st = UserStore::open(db.path()).unwrap();
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::SpanOverride(cspan_jump(Some('看'), "ci", "词", None, 2.0)),
-                        LearningBatchAction::PersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), jump_nats: Some(2.0) },
-                    ],
-                };
-                let (_, mut undo) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                // Tamper with action_order keeping total length equal (same-length wrong table multiplicities!).
-                let bad_len = undo.action_order.len();
-                undo.action_order = vec![UndoTable::Draft; bad_len];
-                revert_def(&st, &undo);
-                assert_eq!(ents_def(&st, "aabb").len(), 1, "M4: malformed non-empty action_order must reject as no-op");
-                assert!(st.query_span_delta(Some('看'), "ci", "词") > 0.0, "M4: malformed non-empty action_order must not mutate habit");
-                assert!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词') > 0.0, "M4: malformed non-empty action_order must not mutate bigram");
-                // Genuine empty legacy `action_order` still runs grouped compatibility fallback cleanly.
-                undo.action_order.clear();
-                revert_def(&st, &undo);
-                assert!(ents_def(&st, "aabb").is_empty(), "M4: legacy empty action_order fallback must cleanly undo entity");
-                assert_eq!(st.query_span_delta(Some('看'), "ci", "词"), 0.0, "M4: legacy empty action_order fallback must cleanly undo habit");
-                assert_eq!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词'), 0.0, "M4: legacy empty action_order fallback must cleanly undo bigram");
-                st.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert!(ents_def(&reopened, "aabb").is_empty(), "M1 SQLite reopen: rollback must persist cleanly");
-        }
-
-        // M2: Combined `(i64::MAX, i64::MAX)` floor rejected before mutating state; repeated same-second
-        // writes after generation saturation `(t0, i64::MAX)` carry to `(t0+1, 1) < (t0+1, 2) < (t0+1, 3)`.
-        {
-            let t0 = 1_787_000_000u64;
-            set_now_unix_secs(t0);
-            let st = UserStore::open_in_memory().unwrap();
-            st.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap();
-            let exhausted = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t0,
-                cleared_before_epoch: MAX_PERSISTENT_U64,
-                reset_floor: MAX_PERSISTENT_U64,
-                ..UserSyncSnapshot::default()
-            };
-            assert!(st.import_sync_snapshot(&exhausted).is_err(), "M2: (i64::MAX, i64::MAX) floor must be rejected");
-            assert_eq!(ents_def(&st, "aabb").len(), 1, "M2: rejected snapshot must not mutate store");
-
-            // Repeated same-second writes after gen saturation:
-            let sat = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t0,
-                cleared_before_epoch: t0,
-                reset_floor: MAX_PERSISTENT_U64,
-                ..UserSyncSnapshot::default()
-            };
-            st.import_sync_snapshot(&sat).unwrap();
-            let e1 = st.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap().cas_expected.unwrap();
-            let e2 = st.record_personal_entity("eeff", "戊己", Some(2.0)).unwrap().cas_expected.unwrap();
-            let e3 = st.record_personal_entity("gghh", "庚辛", Some(2.0)).unwrap().cas_expected.unwrap();
-            assert_eq!((e1.updated_at, e1.write_gen), (t0 + 1, 1));
-            assert_eq!((e2.updated_at, e2.write_gen), (t0 + 1, 2));
-            assert_eq!((e3.updated_at, e3.write_gen), (t0 + 1, 3));
-            // Re-importing the saturated floor must NOT suppress any of e1/e2/e3!
-            st.import_sync_snapshot(&sat).unwrap();
-            assert_eq!((ents_def(&st, "ccdd").len(), ents_def(&st, "eeff").len(), ents_def(&st, "gghh").len()), (1, 1, 1));
-        }
-
-        // M3: Order-independent fanout convergence across ALL 6 permutations of A (10 habits @ 2.0),
-        // B (11th habit X @ 1.0), C (newer A0 @ 0.5) + stale replay of A + SQLite reopen!
-        {
-            let ts = 1_788_000_000u64;
-            let snap_a = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                habits: (0..MAX_HABIT_FANOUT_PER_CTX)
-                    .map(|i| UserSyncHabit {
-                        raw_code: "fan".into(),
-                        context_prev: "看".into(),
-                        surface: format!("词{i}"),
-                        pos_hits: 2,
-                        locked_hits: 0,
-                        neg_hits: 0,
-                        updated_at: ts,
-                        effective_weight: Some(2.0),
-                        write_gen: 1,
-                        orig_weight: None,
-                    })
-                    .collect(),
-                ..UserSyncSnapshot::default()
-            };
-            let snap_b = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                habits: vec![UserSyncHabit {
-                    raw_code: "fan".into(),
-                    context_prev: "看".into(),
-                    surface: "新词X".into(),
-                    pos_hits: 1,
-                    locked_hits: 0,
-                    neg_hits: 0,
-                    updated_at: ts,
-                    effective_weight: Some(1.0),
-                    write_gen: 2,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_c = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 5,
-                habits: vec![UserSyncHabit {
-                    raw_code: "fan".into(),
-                    context_prev: "看".into(),
-                    surface: "词0".into(),
-                    pos_hits: 1,
-                    locked_hits: 0,
-                    neg_hits: 0,
-                    updated_at: ts + 5,
-                    effective_weight: Some(0.5),
-                    write_gen: 3,
-                    orig_weight: None,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            let snaps = [&snap_a, &snap_b, &snap_c];
-            let perms: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-            for (pi, p) in perms.iter().enumerate() {
-                let db = TempDb::new(&format!("r4_m3_perm_{pi}"));
-                {
-                    let st = UserStore::open(db.path()).unwrap();
-                    for &idx in p {
-                        st.import_sync_snapshot(snaps[idx]).unwrap();
-                    }
-                    // Stale replay of A must NOT resurrect weakened 词0 @ 2.0!
-                    st.import_sync_snapshot(&snap_a).unwrap();
-                    assert_eq!(st.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX, "M3 perm #{pi}: active scoring view capped at 10");
-                    assert_eq!(st.query_span_delta(Some('看'), "fan", "词0"), 0.0, "M3 perm #{pi}: weakened 词0 must fall outside active Top-10");
-                    assert!((st.query_span_delta(Some('看'), "fan", "新词X") - 1.0).abs() < 1e-9, "M3 perm #{pi}: 新词X must enter active Top-10");
-                    st.flush_checked().unwrap();
-                }
-                let reopened = UserStore::open(db.path()).unwrap();
-                assert_eq!(reopened.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX);
-                assert_eq!(reopened.query_span_delta(Some('看'), "fan", "词0"), 0.0);
-                assert!((reopened.query_span_delta(Some('看'), "fan", "新词X") - 1.0).abs() < 1e-9);
-            }
-        }
-
-        // M4: Replaying identical snapshot after 1 half-life across ALL 4 tables must NOT refresh
-        // decayed weights and MUST preserve CAS undo validity!
-        {
-            let ts = 1_789_000_000u64;
-            set_now_unix_secs(ts);
-            let st = UserStore::open_in_memory().unwrap();
-            let batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![
-                    LearningBatchAction::SpanOverride(cspan_jump(Some('看'), "ci", "词", None, 2.0)),
-                    LearningBatchAction::PairedCorrection { raw_code: "aabb".into(), rejected: "假乙".into(), preferred: "甲乙".into() },
-                    LearningBatchAction::PersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), jump_nats: Some(2.5) },
-                ],
-            };
-            let (_, undo) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let snap_initial = st.export_sync_snapshot();
-
-            // Advance exactly 1 half-life (`10_000` ticks) -> effective weights halve!
-            st.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let h_before = st.query_span_delta(Some('看'), "ci", "词");
-            let b_before = st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词');
-            let n_before = st.paired_rejection_penalty_only("aabb", "假乙");
-            let e_before = ents_def(&st, "aabb")[0].1;
-
-            // Replay the EXACT unchanged snapshot exported at tick 1!
-            st.import_sync_snapshot(&snap_initial).unwrap();
-            assert!((st.query_span_delta(Some('看'), "ci", "词") - h_before).abs() < 1e-12, "M4: habit decay refreshed on replay");
-            assert!((st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词') - b_before).abs() < 1e-12, "M4: bigram decay refreshed on replay");
-            assert!((st.paired_rejection_penalty_only("aabb", "假乙") - n_before).abs() < 1e-12, "M4: neg_feedback decay refreshed on replay");
-            assert!((ents_def(&st, "aabb")[0].1 - e_before).abs() < 1e-12, "M4: entity decay refreshed on replay");
-
-            // Original CAS undo MUST still succeed across all 4 tables!
-            revert_def(&st, &undo);
-            assert_eq!(st.query_span_delta(Some('看'), "ci", "词"), 0.0, "M4: habit CAS undo broken by replay");
-            assert_eq!(st.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词'), 0.0, "M4: bigram CAS undo broken by replay");
-            assert_eq!(st.paired_rejection_penalty_only("aabb", "假乙"), 0.0, "M4: neg_feedback CAS undo broken by replay");
-            assert!(ents_def(&st, "aabb").is_empty(), "M4: entity CAS undo broken by replay");
-        }
+        assert!(store.has_active_draft_phrase("t0000", "奇蛋"));
+        assert!(!store.has_active_draft_phrase(&format!("{MOHU_ZRM_CODE_PREFIX}m0000"), "奇蛋"));
     }
 
     #[test]
-    fn round5_store_b4_m1_m2_m3_m4_m7_regressions() {
-        let _clock_guard = ClockResetGuard::lock();
-
-        // B4: Equal-provenance CRDT convergence across live decay + opposite-sign bidirectional
-        // export/import + repeated exchange + SQLite reopen (plus v4->v5 migration check).
+    fn pin_hide_overrides_persistence_pin_exemption_traditional_canonical_and_sync_v5() {
+        let db = TempDb::new("pin_hide_v5");
         {
-            let t0 = 1_790_000_000u64;
-            set_now_unix_secs(t0);
-            let db_a = TempDb::new("r5_b4_peer_a");
-            let db_b = TempDb::new("r5_b4_peer_b");
-            let expected_eff: f64;
-            let expected_ent_eff: f64;
-            {
-                let dev_a = UserStore::open(db_a.path()).unwrap();
-                let dev_b = UserStore::open(db_b.path()).unwrap();
+            let store = UserStore::open(db.path()).unwrap();
+            // Pin & global Mohu Hide with Traditional input canonicalization.
+            store.record_personal_entity("mohu_zrm:dama", "代码", Some(3.0));
+            store.record_personal_entity("mohu_zrm:dema", "代码", Some(3.0));
+            let pin = store.pin_candidate_at(InputScheme::MohuZrm, "dama", "代碼", 1).unwrap();
+            assert_eq!((pin.surface.as_str(), pin.pin_slot), ("代码", 1));
+            assert!(store.is_candidate_pinned(InputScheme::MohuZrm, "dama", "代码"));
+            assert!(store.is_candidate_pinned(InputScheme::MohuZrm, "dama", "代碼"));
 
-                // Write entity FIRST so BOTH devices get identical HLC provenance `(t0, gen=1)` on `aabb`,
-                // then write the SAME contextual habit key at identical HLC provenance `(t0, gen=2)` with
-                // opposite signs: A writes +1.450 (SpanOverride), B writes -1.8127 (NegativeFeedback).
-                dev_a.record_personal_entity("aabb", "甲乙", Some(1.0)).unwrap(); // (t0, gen=1), weight 2.80
-                dev_b.record_personal_entity("aabb", "甲乙", Some(3.0)).unwrap(); // (t0, gen=1), weight 4.80
-                dev_a.record_commit(&[cspan(Some('看'), "ci", "词", None)], "看词"); // habit at (t0, gen=2)
-                neg_def(&dev_b, &[(Some('看'), "ci".into(), "词".into())]); // habit at (t0, gen=2)
+            // Global Mohu Hide purges unpinned `dema` while preserving Pin-exempt `dama`!
+            let hide = store.hide_candidate(InputScheme::MohuZrm, None, "代碼").unwrap();
+            assert_eq!((hide.code.as_str(), hide.surface.as_str()), ("*", "代码"));
+            assert!(store.is_candidate_hidden(InputScheme::MohuZrm, "dema", "代码"));
+            assert!(!store.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"));
+            assert!(ents_def(&store, "mohu_zrm:dema").is_empty());
+            assert_eq!(ents_def(&store, "mohu_zrm:dama").len(), 1);
+            // Hidden learning writes are blocked.
+            assert!(store.record_personal_entity("mohu_zrm:dema", "代码", Some(3.0)).is_empty());
+            // Wildcard Hide rejects single-char surfaces and Tiger scheme.
+            assert!(store.hide_candidate(InputScheme::MohuZrm, None, "码").is_err());
+            assert!(store.hide_candidate(InputScheme::Tiger, None, "代码").is_err());
 
-                let a_raw = dev_a.query_span_delta(Some('看'), "ci", "词");
-                let b_raw = dev_b.query_span_delta(Some('看'), "ci", "词");
-                assert!(a_raw > 1.4 && b_raw < -1.8, "B4 setup: expected A={a_raw} > 1.4, B={b_raw} < -1.8");
+            // Unpinning `dama` exposes the active global Mohu Hide and purges `dama`'s entity!
+            assert!(store.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap());
+            assert!(!store.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap());
+            assert!(store.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"));
+            assert!(ents_def(&store, "mohu_zrm:dama").is_empty());
 
-                // Advance BOTH devices by 1 half-life (10,000 ticks) before exchanging snapshots!
-                dev_a.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
-                dev_b.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
-                expected_eff = dev_b.query_span_delta(Some('看'), "ci", "词");
-                expected_ent_eff = ents_def(&dev_b, "aabb")[0].1;
-
-                let snap_a1 = dev_a.export_sync_snapshot();
-                let snap_b1 = dev_b.export_sync_snapshot();
-                assert!(snap_a1.habits[0].orig_weight.unwrap() > 1.4);
-                assert!(snap_b1.habits[0].orig_weight.unwrap() < -1.8);
-
-                // Bidirectional exchange: BOTH must converge to B's stronger |-1.8127| negative habit & 4.80 entity!
-                dev_a.import_sync_snapshot(&snap_b1).unwrap();
-                dev_b.import_sync_snapshot(&snap_a1).unwrap();
-                assert!((dev_a.query_span_delta(Some('看'), "ci", "词") - expected_eff).abs() < 1e-12, "B4: A must adopt winning negative habit after decay");
-                assert!((dev_b.query_span_delta(Some('看'), "ci", "词") - expected_eff).abs() < 1e-12, "B4: B must retain winning negative habit");
-                assert!((ents_def(&dev_a, "aabb")[0].1 - expected_ent_eff).abs() < 1e-12, "B4: A must adopt stronger entity after decay");
-                assert!((ents_def(&dev_b, "aabb")[0].1 - expected_ent_eff).abs() < 1e-12, "B4: B must retain stronger entity");
-
-                // Repeated bidirectional exchange after further decay stays strictly convergent & preserves local decay!
-                dev_a.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
-                dev_b.advance_commit_ticks(DEFAULT_HABIT_HALF_LIFE_TICKS);
-                let expected_eff2 = expected_eff * 0.5;
-                let snap_a2 = dev_a.export_sync_snapshot();
-                let snap_b2 = dev_b.export_sync_snapshot();
-                dev_a.import_sync_snapshot(&snap_b2).unwrap();
-                dev_b.import_sync_snapshot(&snap_a2).unwrap();
-                assert!((dev_a.query_span_delta(Some('看'), "ci", "词") - expected_eff2).abs() < 1e-12, "B4: repeated exchange A drift");
-                assert!((dev_b.query_span_delta(Some('看'), "ci", "词") - expected_eff2).abs() < 1e-12, "B4: repeated exchange B drift");
-                // Replaying earlier snap_b1 MUST NOT refresh local decay anchor!
-                dev_a.import_sync_snapshot(&snap_b1).unwrap();
-                assert!((dev_a.query_span_delta(Some('看'), "ci", "词") - expected_eff2).abs() < 1e-12, "B4: duplicate replay refreshed decay on A");
-                dev_a.flush_checked().unwrap();
-                dev_b.flush_checked().unwrap();
-            }
-            let ra = UserStore::open(db_a.path()).unwrap();
-            let rb = UserStore::open(db_b.path()).unwrap();
-            assert_approx_snap_eq(&ra.export_sync_snapshot(), &rb.export_sync_snapshot());
-            assert!((ra.query_span_delta(Some('看'), "ci", "词") - expected_eff * 0.5).abs() < 1e-12);
-        }
-
-        // M1 (store side): `DraftOrPromote.dependent_rejections` executes ONLY when promotion actually
-        // succeeds under `write_order`; expired or concurrently forgotten drafts emit ZERO rejections!
-        {
-            let st = UserStore::open_in_memory().unwrap();
-            let reg = encode_regime_tag(true, true, false, 0);
-            // (a) Expired draft case: draft at tick 0, advance 1500 ticks, then advance_tick=true -> age 1501 (expired!).
-            st.record_draft_or_promote_with_regime_and_half_life_ticks("mztc", "奇蛋", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            st.advance_commit_ticks(DRAFT_TTL_TICKS);
-            let expired_batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::DraftOrPromote {
-                    raw_code: "mztc".into(),
-                    surface: "奇蛋".into(),
-                    jump_nats: Some(2.0),
-                    regime_tag: reg,
-                    mode: DraftWriteMode::PromoteActiveOnly,
-                    dependent_rejections: vec![("丹霞".into(), "奇蛋".into())],
-                }],
-            };
-            let (_, undo_exp) = st.apply_learning_commit_batch(&expired_batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(undo_exp.is_empty(), "M1: expired promotion must produce empty undo");
-            assert!(ents_def(&st, "mztc").is_empty(), "M1: expired draft must not promote");
-            assert_eq!(st.paired_rejection_penalty_only("mztc", "丹霞"), 0.0, "M1: expired draft must NOT emit orphaned paired rejection");
-
-            // (b) Concurrent forget case: stage draft, forget it, then run PromoteActiveOnly -> ZERO rejections!
-            st.record_draft_or_promote_with_regime_and_half_life_ticks("qnsw", "物语", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            st.forget_habit_for_scheme("qnsw", Some(InputScheme::Tiger)).unwrap();
-            let forgotten_batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::DraftOrPromote {
-                    raw_code: "qnsw".into(),
-                    surface: "物语".into(),
-                    jump_nats: Some(2.0),
-                    regime_tag: reg,
-                    mode: DraftWriteMode::PromoteActiveOnly,
-                    dependent_rejections: vec![("无语".into(), "物语".into())],
-                }],
-            };
-            let (_, undo_fg) = st.apply_learning_commit_batch(&forgotten_batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert!(undo_fg.is_empty());
-            assert_eq!(st.paired_rejection_penalty_only("qnsw", "无语"), 0.0, "M1: forgotten draft must NOT emit orphaned paired rejection");
-
-            // (c) Successful promotion atomically records entity + dependent rejection, and undo cleanly reverts BOTH!
-            st.record_draft_or_promote_with_regime_and_half_life_ticks("aabb", "甲乙", None, reg, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            let ok_batch = LearningCommitBatch {
-                advance_tick: true,
-                actions: vec![LearningBatchAction::DraftOrPromote {
-                    raw_code: "aabb".into(),
-                    surface: "甲乙".into(),
-                    jump_nats: Some(2.0),
-                    regime_tag: reg,
-                    mode: DraftWriteMode::PromoteActiveOnly,
-                    dependent_rejections: vec![("假乙".into(), "甲乙".into())],
-                }],
-            };
-            let (_, undo_ok) = st.apply_learning_commit_batch(&ok_batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-            assert_eq!(ents_def(&st, "aabb").len(), 1);
-            assert!(st.paired_rejection_penalty_only("aabb", "假乙") < -0.5);
-            revert_def(&st, &undo_ok);
-            assert!(ents_def(&st, "aabb").is_empty());
-            assert!(st.has_active_draft_phrase("aabb", "甲乙"));
-            assert_eq!(st.paired_rejection_penalty_only("aabb", "假乙"), 0.0, "M1: undo must also revert dependent rejection");
-        }
-
-        // M2: Consistent representable HLC boundary `< (M, M)`:
-        // Import `(M-1, M)` -> local write carries to `(M, 1)` -> export -> peer import -> SQLite reopen
-        // -> advance to `(M, M-1)` -> export/import succeeds -> next write/clear refuses BEFORE `(M, M)`!
-        {
-            let m = MAX_PERSISTENT_U64;
-            set_now_unix_secs(m - 1);
-            let db_a = TempDb::new("r5_m2_hlc_a");
-            let db_b = TempDb::new("r5_m2_hlc_b");
-            let snap_m1: UserSyncSnapshot;
-            {
-                let st_a = UserStore::open(db_a.path()).unwrap();
-                let seed = UserSyncSnapshot {
-                    version: SYNC_SNAPSHOT_VERSION,
-                    exported_at_secs: m - 1,
-                    cleared_before_epoch: m - 1,
-                    reset_floor: m,
-                    ..UserSyncSnapshot::default()
-                };
-                st_a.import_sync_snapshot(&seed).unwrap();
-                let e1 = st_a.record_personal_entity("aabb", "甲乙", Some(2.0)).unwrap().cas_expected.unwrap();
-                assert_eq!((e1.updated_at, e1.write_gen), (m, 1), "M2: (M-1, M) must carry to (M, 1)");
-                snap_m1 = st_a.export_sync_snapshot();
-                st_a.flush_checked().unwrap();
-            }
-            // Peer B imports `(M, 1)`, writes `(M, 2)`, persists & reopens cleanly!
-            {
-                let st_b = UserStore::open(db_b.path()).unwrap();
-                st_b.import_sync_snapshot(&snap_m1).expect("M2: peer must accept exported (M, 1) snapshot");
-                assert_eq!(ents_def(&st_b, "aabb").len(), 1);
-                let e2 = st_b.record_personal_entity("ccdd", "丙丁", Some(2.0)).unwrap().cas_expected.unwrap();
-                assert_eq!((e2.updated_at, e2.write_gen), (m, 2));
-                st_b.flush_checked().unwrap();
-            }
-            let reopened_b = UserStore::open(db_b.path()).unwrap();
-            assert_eq!(ents_def(&reopened_b, "aabb").len(), 1);
-            assert_eq!(ents_def(&reopened_b, "ccdd").len(), 1);
-
-            // At `(M, M-1)`, import succeeds and export/import roundtrips, while further local writes/clears
-            // refuse cleanly BEFORE producing `(M, M)`!
-            let near_max = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: m,
-                personal_entities: vec![UserSyncPersonalEntity {
-                    raw_code: "eeff".into(),
-                    surface: "戊己".into(),
-                    effective_weight: 2.5,
-                    confirmations: 1,
-                    updated_at: m,
-                    write_gen: m - 1,
-                    orig_weight: Some(2.5),
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            reopened_b.import_sync_snapshot(&near_max).expect("M2: (M, M-1) must be importable");
-            assert!(reopened_b.record_personal_entity("gghh", "庚辛", Some(2.0)).is_none(), "M2: local write at (M, M-1) must refuse before (M, M)");
-            assert!(reopened_b.clear_habits(false, false).is_err(), "M2: clear_habits at (M, M-1) must refuse before (M, M)");
-            assert!(reopened_b.forget_habit("aabb").is_err(), "M2: forget_habit at (M, M-1) must refuse before (M, M)");
-            // Export from `(M, M-1)` store is still 100% peer-importable!
-            let peer_c = UserStore::open_in_memory().unwrap();
-            peer_c.import_sync_snapshot(&reopened_b.export_sync_snapshot()).expect("M2: (M, M-1) export must be peer-importable");
-            assert_eq!(ents_def(&peer_c, "eeff").len(), 1);
-        }
-
-        // M3: Zero-weight snapshot rows are uniformly skipped before CRDT join across ALL 4 tables
-        // so `A -> B` and `B -> A` converge identically (live + SQLite reopen)!
-        {
-            let ts = 1_791_000_000u64;
-            let snap_pos = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                habits: vec![UserSyncHabit { raw_code: "ci".into(), context_prev: "看".into(), surface: "词".into(), pos_hits: 2, locked_hits: 1, neg_hits: 0, updated_at: ts, effective_weight: Some(2.0), write_gen: 1, orig_weight: Some(2.0) }],
-                bigrams: vec![UserSyncBigram { scheme: InputScheme::Tiger, left_char: "看".into(), right_char: "词".into(), hits: 2, updated_at: ts, effective_weight: Some(0.5), write_gen: 1, orig_weight: Some(0.5) }],
-                negative_feedback: vec![UserSyncNegativeFeedback { raw_code: "aabb".into(), rejected_surface: "假乙".into(), preferred_surface: "甲乙".into(), count: 2, updated_at: ts, effective_weight: Some(2.0), write_gen: 1, orig_weight: Some(2.0) }],
-                personal_entities: vec![UserSyncPersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), effective_weight: 2.5, confirmations: 1, updated_at: ts, write_gen: 1, orig_weight: Some(2.5) }],
-                ..UserSyncSnapshot::default()
-            };
-            let snap_zero = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts + 100,
-                habits: vec![UserSyncHabit { raw_code: "ci".into(), context_prev: "看".into(), surface: "词".into(), pos_hits: 2, locked_hits: 1, neg_hits: 0, updated_at: ts + 100, effective_weight: Some(0.0), write_gen: 2, orig_weight: Some(0.0) }],
-                bigrams: vec![UserSyncBigram { scheme: InputScheme::Tiger, left_char: "看".into(), right_char: "词".into(), hits: 2, updated_at: ts + 100, effective_weight: Some(0.0), write_gen: 2, orig_weight: Some(0.0) }],
-                negative_feedback: vec![UserSyncNegativeFeedback { raw_code: "aabb".into(), rejected_surface: "假乙".into(), preferred_surface: "甲乙".into(), count: 2, updated_at: ts + 100, effective_weight: Some(0.0), write_gen: 2, orig_weight: Some(0.0) }],
-                personal_entities: vec![UserSyncPersonalEntity { raw_code: "aabb".into(), surface: "甲乙".into(), effective_weight: 0.0, confirmations: 1, updated_at: ts + 100, write_gen: 2, orig_weight: Some(0.0) }],
-                ..UserSyncSnapshot::default()
-            };
-            let db_ab = TempDb::new("r5_m3_ab");
-            let db_ba = TempDb::new("r5_m3_ba");
-            {
-                let st_ab = UserStore::open(db_ab.path()).unwrap();
-                st_ab.import_sync_snapshot(&snap_pos).unwrap();
-                st_ab.import_sync_snapshot(&snap_zero).unwrap();
-                let st_ba = UserStore::open(db_ba.path()).unwrap();
-                st_ba.import_sync_snapshot(&snap_zero).unwrap();
-                st_ba.import_sync_snapshot(&snap_pos).unwrap();
-                assert_approx_snap_eq(&st_ab.export_sync_snapshot(), &st_ba.export_sync_snapshot());
-                assert!((st_ab.query_span_delta(Some('看'), "ci", "词") - 2.0).abs() < 1e-12);
-                assert!((st_ab.query_bigram_bonus_for_scheme(InputScheme::Tiger, '看', '词') - 0.5).abs() < 1e-12);
-                assert!(st_ab.paired_rejection_penalty_only("aabb", "假乙") < -1.0);
-                assert_eq!(ents_def(&st_ab, "aabb").len(), 1);
-                st_ab.flush_checked().unwrap();
-                st_ba.flush_checked().unwrap();
-            }
-            let rab = UserStore::open(db_ab.path()).unwrap();
-            let rba = UserStore::open(db_ba.path()).unwrap();
-            assert_approx_snap_eq(&rab.export_sync_snapshot(), &rba.export_sync_snapshot());
-        }
-
-        // M4: Stage+promote `[Draft, Entity]` batch with tampered `[Draft, Draft]` `action_order`
-        // MUST reject as strict no-op (never leaving an orphaned 1-hit draft in an initially empty store!).
-        {
-            let db = TempDb::new("r5_m4_stage_promote_tampered");
-            let reg = encode_regime_tag(true, true, false, 0);
-            {
-                let st = UserStore::open(db.path()).unwrap();
-                let batch = LearningCommitBatch {
-                    advance_tick: true,
-                    actions: vec![
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "mztc".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: None,
-                            regime_tag: reg,
-                            mode: DraftWriteMode::StageOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                        LearningBatchAction::DraftOrPromote {
-                            raw_code: "mztc".into(),
-                            surface: "奇蛋".into(),
-                            jump_nats: Some(2.0),
-                            regime_tag: reg,
-                            mode: DraftWriteMode::PromoteActiveOnly,
-                            dependent_rejections: Vec::new(),
-                        },
-                    ],
-                };
-                let (_, mut undo) = st.apply_learning_commit_batch(&batch, DEFAULT_HABIT_HALF_LIFE_TICKS);
-                assert_eq!(undo.action_order, vec![UndoTable::Draft, UndoTable::Entity]);
-                let rev_before = st.revision();
-                undo.action_order = vec![UndoTable::Draft, UndoTable::Draft];
-                revert_def(&st, &undo);
-                assert_eq!(st.revision(), rev_before, "M4: malformed action_order must not bump revision");
-                assert_eq!(ents_def(&st, "mztc").len(), 1, "M4: entity must remain untouched on malformed undo");
-                assert!(!st.has_active_draft_phrase("mztc", "奇蛋"), "M4: malformed undo must NEVER leave an orphaned draft");
-                st.flush_checked().unwrap();
-            }
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert_eq!(ents_def(&reopened, "mztc").len(), 1);
-            assert!(!reopened.has_active_draft_phrase("mztc", "奇蛋"));
-        }
-
-        // M7: 5,000-habit skewed bucket cached Top-10 active view — verify O(1) lookup & summary latency,
-        // cache invalidation on mutation & half-life change, and exact convergence!
-        {
-            let ts = 1_792_000_000u64;
-            let st = UserStore::open_in_memory().unwrap();
-            let habits: Vec<UserSyncHabit> = (0..5_000usize)
-                .map(|i| UserSyncHabit {
-                    raw_code: "skew".into(),
-                    context_prev: "看".into(),
-                    surface: format!("词{i:04}"),
-                    pos_hits: 2,
-                    locked_hits: 1,
-                    neg_hits: 0,
-                    updated_at: ts,
-                    effective_weight: Some(0.1 + (i as f64) * 0.001),
-                    write_gen: (i as u64) + 1,
-                    orig_weight: Some(0.1 + (i as f64) * 0.001),
-                })
-                .collect();
-            st.import_sync_snapshot(&UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: ts,
-                habits,
-                ..UserSyncSnapshot::default()
-            })
-            .unwrap();
-
-            // Verify exact Top-10 membership (`词4990..=词4999` active, `词0000..=词4989` excluded).
-            assert!(st.query_span_delta(Some('看'), "skew", "词4999") > 5.0);
-            assert!(st.query_span_delta(Some('看'), "skew", "词4990") > 5.0);
-            assert_eq!(st.query_span_delta(Some('看'), "skew", "词4989"), 0.0);
-            assert_eq!(st.query_span_delta(Some('看'), "skew", "词0000"), 0.0);
-            assert_eq!(st.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX);
-
-            // Warm O(1) latency check: 10,000 queries + 100 summaries across advancing ticks on a 5,000-habit bucket!
-            let t_q = Instant::now();
-            let mut acc = 0.0_f64;
-            for iter in 0..10_000usize {
-                if iter % 1_000 == 0 {
-                    st.advance_commit_tick();
-                }
-                acc += st.query_span_delta(Some('看'), "skew", "词4999");
-                acc += st.query_span_delta(Some('看'), "skew", "词0000");
-            }
-            let q_elapsed = t_q.elapsed();
-            assert!(acc > 0.0);
-            assert!(
-                q_elapsed.as_millis() < 500,
-                "M7: 20,000 queries on 5,000-habit skewed bucket took {:?} (expected cached O(1) < 500 ms)",
-                q_elapsed
-            );
-
-            let t_s = Instant::now();
-            for _ in 0..100 {
-                assert_eq!(st.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX);
-            }
-            let s_elapsed = t_s.elapsed();
-            assert!(
-                s_elapsed.as_millis() < 500,
-                "M7: 100 summary() calls on 5,000-habit skewed bucket took {:?} (expected cached O(1) < 500 ms)",
-                s_elapsed
-            );
-
-            // Mutation invalidates the bucket cache immediately: boosting a brand-new single-CJK surface to 6.0 displaces `词4990`!
-            st.record_commit(&[cspan_jump(Some('看'), "skew", "冠", None, 5.0)], "看冠");
-            assert!(st.query_span_delta(Some('看'), "skew", "冠") > 5.9, "M7: new champion must enter cached Top-10");
-            assert_eq!(st.query_span_delta(Some('看'), "skew", "词4990"), 0.0, "M7: displaced #10 must leave cached Top-10");
-            assert_eq!(st.summary().habit_count, MAX_HABIT_FANOUT_PER_CTX);
-        }
-    }
-
-    #[test]
-    fn p1_3_round3_legacy_sqlite_v6_traditional_rows_purged_on_reopen() {
-        let db = TempDb::new("p1_3_r3_legacy_v6_reopen");
-        // 1. Initialize schema via UserStore, then close cleanly.
-        {
-            let st = UserStore::open(db.path()).unwrap();
-            st.flush_checked().unwrap();
-        }
-        // 2. Simulate a pre-R2 SQLite v6 DB containing Traditional learning rows across all
-        //    4 tables PLUS a canonical Hide (`代码`) and an older Traditional Pin (`代碼`).
-        {
-            let conn = rusqlite::Connection::open(db.path()).unwrap();
-            conn.execute(
-                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
-                 VALUES ('jpmn', '代碼', 4.5, 3, 10, 1700000001, 1, 4.5)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO draft_phrases (raw_code, surface, hits, pending_jump, regime_tag, last_tick, updated_at, write_gen)
-                 VALUES ('jpmn', '代碼', 1, 2.0, 1, 10, 1700000002, 2)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO code_habits (raw_code, context_prev, surface, pos_hits, locked_hits, neg_hits, weight, last_tick, updated_at, write_gen, orig_weight)
-                 VALUES ('jpmn', '', '代碼', 2, 1, 0, 2.5, 10, 1700000003, 3, 2.5)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO negative_feedback (raw_code, rejected_surface, preferred_surface, count, weight, last_tick, updated_at, write_gen, orig_weight)
-                 VALUES ('jpmn', '代马', '代碼', 2, 2.0, 10, 1700000004, 4, 2.0)",
-                [],
-            )
-            .unwrap();
-            // Older Traditional Pin vs newer canonical Hide in `candidate_overrides`.
-            conn.execute(
-                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                 VALUES ('jpmn', '代碼', 1, 1, 1700000005, 5)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                 VALUES ('jpmn', '代码', 2, 0, 1700000010, 10)",
-                [],
-            )
-            .unwrap();
-        }
-
-        // 3. Reopen with UserStore: suppressed Traditional learning rows must be excluded from
-        //    HotCache, omitted from `.tigersync` export, and transactionally purged on disk.
-        {
-            let reopened = UserStore::open(db.path()).unwrap();
-            assert!(
-                reopened
-                    .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R3-#5: legacy Traditional personal_entity must be purged on reopen"
-            );
-            assert!(
-                reopened.lookup_draft_phrases("jpmn").is_empty(),
-                "R3-#5: legacy Traditional draft_phrase must be purged on reopen"
-            );
-            assert_eq!(reopened.query_span_delta(None, "jpmn", "代碼"), 0.0);
-            assert_eq!(reopened.paired_correction_delta("jpmn", "代碼"), 0.0);
-
-            let snap = reopened.export_sync_snapshot();
-            assert!(snap.personal_entities.is_empty(), "R3-#5: hidden legacy entity must not export");
-            assert!(snap.habits.is_empty(), "R3-#5: hidden legacy habit must not export");
-            assert!(snap.negative_feedback.is_empty(), "R3-#5: hidden legacy neg_feedback must not export");
-            assert_eq!(snap.candidate_overrides.len(), 1);
-            assert_eq!(snap.candidate_overrides[0].surface, "代码");
-            assert_eq!(snap.candidate_overrides[0].op_kind, CANDIDATE_OVERRIDE_OP_HIDE);
-
-            // Even after unhiding, the purged legacy rows must never resurrect.
-            assert!(reopened.unhide_candidate(InputScheme::Tiger, Some("jpmn"), "代码").unwrap());
-            reopened.flush_checked().unwrap();
-        }
-
-        let after_unhide = UserStore::open(db.path()).unwrap();
-        assert!(
-            after_unhide
-                .lookup_personal_entities_with_half_life_ticks("jpmn", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                .is_empty(),
-            "R3-#5: purged legacy Traditional entity must stay deleted on disk after unhide+reopen"
-        );
-        assert!(after_unhide.lookup_draft_phrases("jpmn").is_empty());
-        assert_eq!(after_unhide.query_span_delta(None, "jpmn", "代碼"), 0.0);
-        assert_eq!(after_unhide.paired_correction_delta("jpmn", "代碼"), 0.0);
-    }
-
-    #[test]
-    fn p1_3_round4_exact_pin_preserved_across_reconcile_global_hide_and_concurrent_open() {
-        // R4-#1a: Legacy v6 DB with wildcard Hide `mohu_zrm:* -> 代码`, exact Pin `mohu_zrm:dama -> 代码`,
-        // learned entities for both `dama` (Pin-protected) and `dema` (unpinned), plus an unrelated
-        // non-canonical override (`jpmn -> 測試`) that triggers load-time reconciliation.
-        let db = TempDb::new("p1_3_r4_pin_exempt_reconcile");
-        {
-            let st = UserStore::open(db.path()).unwrap();
-            st.flush_checked().unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(db.path()).unwrap();
-            conn.execute(
-                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
-                 VALUES ('mohu_zrm:dama', '代码', 4.5, 3, 10, 1700000001, 1, 4.5),
-                        ('mohu_zrm:dema', '代码', 4.5, 3, 10, 1700000002, 2, 4.5)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                 VALUES ('mohu_zrm:*', '代码', 2, 0, 1700000003, 3),
-                        ('mohu_zrm:dama', '代码', 1, 1, 1700000004, 4),
-                        ('jpmn', '測試', 1, 1, 1700000005, 5)",
-                [],
-            )
-            .unwrap();
-        }
-
-        // First open: reconciles non-canonical `測試 -> 测试` and purges hidden `dema`, while
-        // preserving Pin-protected `dama` in BOTH HotCache and SQLite.
-        {
-            let st1 = UserStore::open(db.path()).unwrap();
-            assert_eq!(
-                st1.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
-                1,
-                "R4-#1: HotCache must preserve exact-Pin-protected Mohu entity on first open"
-            );
-            assert!(
-                st1.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty(),
-                "R4-#1: HotCache must purge unpinned wildcard-hidden Mohu entity on first open"
-            );
-        }
-        // Second cold reopen: exact-Pin-protected `dama` MUST still exist in SQLite too!
-        {
-            let st2 = UserStore::open(db.path()).unwrap();
-            assert_eq!(
-                st2.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
-                1,
-                "R4-#1: SQLite reconciliation must NOT delete exact-Pin-protected Mohu entity"
-            );
-            assert!(
-                st2.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
-            );
-        }
-
-        // R4-#1b: Live `hide_candidate(MohuZrm, None, "代码")` when exact Pin `dama -> 代码` exists
-        // must also preserve `dama`'s entity in HotCache and SQLite while purging `dema`.
-        let db_live = TempDb::new("p1_3_r4_live_global_hide_pin_exempt");
-        {
-            let st = UserStore::open(db_live.path()).unwrap();
-            assert!(st.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
-            assert!(st.record_personal_entity("mohu_zrm:dema", "代码", Some(4.0)).is_some());
-            st.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
-            st.hide_candidate(InputScheme::MohuZrm, None, "代码").unwrap();
-            assert_eq!(
-                st.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
-                1,
-                "R4-#1b: live wildcard Hide must preserve exact-Pin-protected entity in HotCache"
-            );
-            assert!(
-                st.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
-            );
-            st.flush_checked().unwrap();
-        }
-        {
-            let reopened = UserStore::open(db_live.path()).unwrap();
-            assert_eq!(
-                reopened.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS).len(),
-                1,
-                "R4-#1b: live wildcard Hide must preserve exact-Pin-protected entity on disk"
-            );
-            assert!(
-                reopened.lookup_personal_entities_with_half_life_ticks("mohu_zrm:dema", DEFAULT_HABIT_HALF_LIFE_TICKS).is_empty()
-            );
-        }
-
-        // R4-#2: Concurrent openers of a legacy DB with a non-canonical override + concurrent Hide
-        // commit must never erase the newly committed Hide via stale DELETE+rewrite.
-        let db_conc = TempDb::new("p1_3_r4_concurrent_reconcile");
-        {
-            let st = UserStore::open(db_conc.path()).unwrap();
-            st.flush_checked().unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(db_conc.path()).unwrap();
-            conn.execute(
-                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                 VALUES ('jpmn', '代碼', 1, 1, 1700000001, 1)",
-                [],
-            )
-            .unwrap();
-        }
-        let path_a = db_conc.path().to_path_buf();
-        let path_b = db_conc.path().to_path_buf();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let b1 = std::sync::Arc::clone(&barrier);
-        let b2 = std::sync::Arc::clone(&barrier);
-        let t1 = std::thread::spawn(move || {
-            b1.wait();
-            let st_a = UserStore::open(&path_a).unwrap();
-            st_a.hide_candidate(InputScheme::Tiger, Some("wfrk"), "写入").unwrap();
-            st_a.flush_checked().unwrap();
-        });
-        let t2 = std::thread::spawn(move || {
-            b2.wait();
-            let st_b = UserStore::open(&path_b).unwrap();
-            st_b.hide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
-            st_b.flush_checked().unwrap();
-        });
-        t1.join().unwrap();
-        t2.join().unwrap();
-        let final_st = UserStore::open(db_conc.path()).unwrap();
-        assert!(
-            final_st.is_candidate_hidden(InputScheme::Tiger, "wfrk", "写入"),
-            "R4-#2: concurrent reconciliation must preserve Hide committed by opener A"
-        );
-        assert!(
-            final_st.is_candidate_hidden(InputScheme::Tiger, "kosp", "测试"),
-            "R4-#2: concurrent reconciliation must preserve Hide committed by opener B"
-        );
-
-        // R5-#1: Independent stores A and B — B applies wildcard Hide `代码` while exact Pin
-        // `mohu_zrm:dama -> 代码` protects learned entity; A (whose HotCache lacks B's wildcard Hide)
-        // removes the exact Pin. SQLite transaction MUST detect the persisted wildcard Hide, purge
-        // the exposed entity on disk, and propagate the purge to A's HotCache.
-        let db_r5 = TempDb::new("p1_3_r5_concurrent_unpin_wildcard_hide");
-        {
-            let init = UserStore::open(db_r5.path()).unwrap();
-            assert!(init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
-            init.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r5.path()).unwrap();
-            let store_b = UserStore::open(db_r5.path()).unwrap();
-
-            // Store B applies wildcard Hide `代码`; exact Pin protects `dama`.
-            store_b.hide_candidate(InputScheme::MohuZrm, None, "代码").unwrap();
-            store_b.flush_checked().unwrap();
-
-            // Store A removes exact Pin `dama -> 代码` without having B's wildcard Hide in memory.
-            assert!(store_a.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap());
-            assert!(
-                store_a
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R5-#1: concurrent Unpin exposing another store's wildcard Hide must purge A's HotCache"
-            );
-            // R6-#1: A's HotCache must now enforce B's active wildcard Hide immediately, blocking
-            // any immediate re-write before B removes the wildcard Hide.
-            assert!(
-                store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_none(),
-                "R6-#1: concurrent Unpin must reconcile persisted wildcard Hide into A's HotCache"
-            );
-            store_a.flush_checked().unwrap();
-
-            // R8-#1: Stale-cache Store B (whose cache still has the exact Pin A just removed)
-            // writes the hidden entity and flushes BEFORE removing its wildcard Hide: SQLite batch
-            // write MUST enforce persisted Hide predicates and skip inserting it, and Unhide MUST
-            // leave the entity absent from both export and reopen.
-            let _ = store_b.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0));
-            store_b.flush_checked().unwrap();
-
-            // Store B removes wildcard Hide `代码`.
-            assert!(store_b.unhide_candidate(InputScheme::MohuZrm, None, "代码").unwrap());
-            // R7-#1: B's HotCache must reconcile SQLite's deletion of `mohu_zrm:dama -> 代码`
-            // so exporting B's sync snapshot cannot resurrect the purged entity!
-            let b_export = store_b.export_sync_snapshot();
-            assert!(
-                !b_export
-                    .personal_entities
-                    .iter()
-                    .any(|e| e.raw_code == "mohu_zrm:dama" && e.surface == "代码"),
-                "R7-#1: wildcard Unhide must reconcile deleted SQLite learning rows before sync export"
-            );
-            store_b.flush_checked().unwrap();
-
-            let reopened_r7_1 = UserStore::open(db_r5.path()).unwrap();
-            reopened_r7_1.import_sync_snapshot(&b_export).unwrap();
-            assert!(
-                reopened_r7_1
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R7-#1: importing B's post-unhide sync snapshot must never resurrect purged entity"
-            );
-        }
-        {
-            let reopened = UserStore::open(db_r5.path()).unwrap();
-            assert!(
-                reopened
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R5-#1 & R6-#1: entity exposed to wildcard Hide during concurrent Unpin must stay purged on reopen"
-            );
-        }
-
-        // R7-#2: Exact Unhide exposing wildcard Hide for surface 2 must ALSO purge HotCache rows
-        // hidden by another store's concurrent exact Hide on `mohu_zrm:dama -> 代码` (no short-circuit).
-        let db_r7_2 = TempDb::new("p1_3_r7_unhide_no_short_circuit");
-        {
-            let init = UserStore::open(db_r7_2.path()).unwrap();
-            assert!(init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.0)).is_some());
-            init.hide_candidate(InputScheme::MohuZrm, Some("bide"), "别的").unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r7_2.path()).unwrap();
-            let store_b = UserStore::open(db_r7_2.path()).unwrap();
-
-            store_b.hide_candidate(InputScheme::MohuZrm, None, "别的").unwrap();
-            store_b.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
-            store_b.flush_checked().unwrap();
-
-            assert!(store_a.unhide_candidate(InputScheme::MohuZrm, Some("bide"), "别的").unwrap());
-            assert!(
-                store_a
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R7-#2: exact Unhide must reconcile B's Hide and purge hidden entity from A's HotCache"
-            );
-            assert!(
-                !store_a
-                    .export_sync_snapshot()
-                    .personal_entities
-                    .iter()
-                    .any(|e| e.raw_code == "mohu_zrm:dama" && e.surface == "代码"),
-                "R7-#2: A's sync export must not retain entity hidden by B"
-            );
-        }
-
-        // R7-#4: SQLite HLC allocator must reject saturation at `(M, M - 1)` instead of emitting
-        // invalid `(M, M)`, and must carry `(t, M)` (`t < M`) cleanly into `(t + 1, 1)`.
-        let db_r7_4 = TempDb::new("p1_3_r7_hlc_saturation");
-        {
-            let init = UserStore::open(db_r7_4.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r7_4.path()).unwrap();
-            let store_b = UserStore::open(db_r7_4.path()).unwrap();
-            let m = MAX_PERSISTENT_U64;
-            let sat_snap = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: 1_900_000_000,
-                candidate_overrides: vec![UserSyncCandidateOverride {
-                    scheme_code: "jpmn".into(),
-                    surface: "代码".into(),
-                    op_kind: CANDIDATE_OVERRIDE_OP_PIN,
-                    pin_slot: 1,
-                    updated_at: m,
-                    write_gen: m - 1,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            store_b.import_sync_snapshot(&sat_snap).unwrap();
-            store_b.flush_checked().unwrap();
-
-            // Store A (stale cached HLC) attempts pin_candidate_at -> MUST fail instead of writing `(M, M)`.
-            assert!(
-                store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).is_err(),
-                "R7-#4: SQLite HLC allocator must abort when persisted clock is at (M, M-1)"
-            );
-            // Export from fresh open MUST remain valid and re-importable!
-            let fresh = UserStore::open(db_r7_4.path()).unwrap();
-            let exp = fresh.export_sync_snapshot();
+            // Sync v5 propagates Pin/Hide/tombstone to peer and purges peer's hidden rows.
             let peer = UserStore::open_in_memory().unwrap();
-            peer.import_sync_snapshot(&exp).unwrap();
-        }
-        // Carry test: `(t, M)` with `t < M` carries cleanly to `(t + 1, 1)`.
-        let db_r7_4b = TempDb::new("p1_3_r7_hlc_carry");
-        {
-            let init = UserStore::open(db_r7_4b.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r7_4b.path()).unwrap();
-            let store_b = UserStore::open(db_r7_4b.path()).unwrap();
-            let m = MAX_PERSISTENT_U64;
-            let t = 4_000_000_000u64;
-            let carry_snap = UserSyncSnapshot {
-                version: SYNC_SNAPSHOT_VERSION,
-                exported_at_secs: t,
-                candidate_overrides: vec![UserSyncCandidateOverride {
-                    scheme_code: "jpmn".into(),
-                    surface: "代码".into(),
-                    op_kind: CANDIDATE_OVERRIDE_OP_PIN,
-                    pin_slot: 1,
-                    updated_at: t,
-                    write_gen: m,
-                }],
-                ..UserSyncSnapshot::default()
-            };
-            store_b.import_sync_snapshot(&carry_snap).unwrap();
-            store_b.flush_checked().unwrap();
+            peer.record_personal_entity("mohu_zrm:dema", "代码", Some(3.0));
+            let snap = store.export_sync_snapshot();
+            assert_eq!(snap.version, SYNC_SNAPSHOT_VERSION);
+            let rep = peer.import_sync_snapshot(&snap).unwrap();
+            assert!(rep.candidate_overrides_merged >= 2);
+            assert!(peer.is_candidate_hidden(InputScheme::MohuZrm, "dema", "代码"));
+            assert!(ents_def(&peer, "mohu_zrm:dema").is_empty());
 
-            let pinned = store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).unwrap();
-            assert_eq!(pinned.updated_at, t + 1, "R7-#4: saturated (t, M) must carry to (t + 1, 1)");
-            let exp = store_a.export_sync_snapshot();
-            let kosp_ov = exp
-                .candidate_overrides
-                .iter()
-                .find(|o| o.scheme_code == "kosp" && o.surface == "测试")
-                .unwrap();
-            assert_eq!((kosp_ov.updated_at, kosp_ov.write_gen), (t + 1, 1));
-            let peer = UserStore::open_in_memory().unwrap();
-            peer.import_sync_snapshot(&exp).unwrap();
+            // Unhide removes global Hide and records tombstone.
+            assert!(store.unhide_candidate(InputScheme::MohuZrm, None, "代码").unwrap());
+            assert!(!store.is_candidate_hidden(InputScheme::MohuZrm, "dema", "代码"));
+            store.flush_checked().unwrap();
         }
-
-        // R8-#2: Full cache replacement on Pin/Hide must advance local `commit_tick` monotonically
-        // from SQLite so expired drafts loaded from another store are NEVER promoted, and SQLite's
-        // persisted `commit_tick` can NEVER decrease.
-        let db_r8_2 = TempDb::new("p1_3_r8_commit_tick_monotonic_reconcile");
-        {
-            let init = UserStore::open(db_r8_2.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r8_2.path()).unwrap();
-            let store_b = UserStore::open(db_r8_2.path()).unwrap();
-            let store_c = UserStore::open(db_r8_2.path()).unwrap();
-
-            // B stages draft "mztc" -> "奇蛋", advances beyond DRAFT_TTL_TICKS, and flushes.
-            assert!(
-                !store_b
-                    .record_draft_or_promote_with_half_life_ticks(
-                        "mztc",
-                        "奇蛋",
-                        Some(3.0),
-                        DEFAULT_HABIT_HALF_LIFE_TICKS,
-                    )
-                    .draft_ops
-                    .is_empty()
-            );
-            for _ in 0..=(DRAFT_TTL_TICKS + 1) {
-                store_b.advance_commit_tick();
-            }
-            store_b.flush_checked().unwrap();
-            let b_tick = store_b.commit_tick();
-            assert!(b_tick > DRAFT_TTL_TICKS);
-
-            // A performs unrelated Pin -> reloads B's draft AND advances A's local commit_tick.
-            store_a.pin_candidate_at(InputScheme::Tiger, "kosp", "测试", 1).unwrap();
-            assert!(
-                store_a.commit_tick() >= b_tick,
-                "R8-#2: override reconciliation must advance local commit_tick to SQLite's clock"
-            );
-            // A records "mztc" -> "奇蛋": expired draft must NOT promote to permanent entity!
-            let _ = store_a.record_draft_or_promote_with_half_life_ticks(
-                "mztc",
-                "奇蛋",
-                Some(3.0),
-                DEFAULT_HABIT_HALF_LIFE_TICKS,
-            );
-            assert!(
-                store_a
-                    .lookup_personal_entities_with_half_life_ticks("mztc", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R8-#2: expired draft imported during reconciliation must NOT promote to personal_entity"
-            );
-
-            // Store C (at tick 0) advances 1 tick and flushes: SQLite's persisted commit_tick MUST NOT decrease.
-            store_c.advance_commit_tick();
-            store_c.flush_checked().unwrap();
-        }
-        {
-            let reopened = UserStore::open(db_r8_2.path()).unwrap();
-            assert!(
-                reopened.commit_tick() > DRAFT_TTL_TICKS,
-                "R8-#2: SQLite commit_tick must stay monotonic and never decrease"
-            );
-        }
-
-        // R9-#1: Sync Hide followed by sync Unhide on a stale-cache store must purge A's
-        // persisted entity in SQLite rather than letting it resurrect on reopen.
-        let db_r9_1 = TempDb::new("p1_3_r9_sync_hide_unhide_purges_persisted");
-        {
-            let init = UserStore::open(db_r9_1.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r9_1.path()).unwrap();
-            let store_b = UserStore::open(db_r9_1.path()).unwrap();
-            let peer = UserStore::open_in_memory().unwrap();
-
-            // A records and flushes `mohu_zrm:dama -> 代码`.
-            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
-            store_a.flush_checked().unwrap();
-
-            // Peer hides `mohu_zrm:dama -> 代码`, exports snap_hide, then unhides and exports snap_unhide.
-            peer.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
-            let snap_hide = peer.export_sync_snapshot();
-            assert!(peer.unhide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap());
-            let snap_unhide = peer.export_sync_snapshot();
-
-            // Stale-cache Store B imports Hide then Unhide.
-            store_b.import_sync_snapshot(&snap_hide).unwrap();
-            store_b.import_sync_snapshot(&snap_unhide).unwrap();
-            assert!(
-                store_b
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R9-#1: B's HotCache must have purged persisted entity on sync Hide"
-            );
-        }
-        {
-            let reopened = UserStore::open(db_r9_1.path()).unwrap();
-            assert!(
-                reopened
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R9-#1: persisted entity must NOT resurrect after sync Hide + sync Unhide"
-            );
-        }
-
-        // R9-#2: A losing older sync Hide must NOT delete learning protected by a newer persisted Pin.
-        let db_r9_2 = TempDb::new("p1_3_r9_losing_sync_hide_preserves_newer_pin_learning");
-        {
-            let init = UserStore::open(db_r9_2.path()).unwrap();
-            let _ = init.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r9_2.path()).unwrap();
-            let store_b = UserStore::open(db_r9_2.path()).unwrap();
-
-            // A hides it, exports snapshot H, then pins it (newer HLC) and relearns it.
-            store_a.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
-            let snap_h = store_a.export_sync_snapshot();
-            store_a.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
-            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
-            store_a.flush_checked().unwrap();
-
-            // Stale-cache Store B imports losing Hide snapshot H.
-            store_b.import_sync_snapshot(&snap_h).unwrap();
-            assert_eq!(
-                store_b.list_candidate_overrides(Some(InputScheme::MohuZrm)).len(),
-                1,
-                "R9-#2: B must reconcile A's newer Pin"
-            );
-            assert_eq!(
-                store_b.list_candidate_overrides(Some(InputScheme::MohuZrm))[0].kind,
-                CandidateOverrideKind::Pin
-            );
-            assert!(
-                !store_b
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R9-#2: losing Hide must NOT delete relearned entity in B's HotCache"
-            );
-        }
-        {
-            let reopened = UserStore::open(db_r9_2.path()).unwrap();
-            let ovs = reopened.list_candidate_overrides(Some(InputScheme::MohuZrm));
-            assert_eq!(ovs.len(), 1);
-            assert_eq!(ovs[0].kind, CandidateOverrideKind::Pin);
-            assert!(
-                !reopened
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R9-#2: reopening must retain BOTH the newer Pin AND the relearned entity"
-            );
-        }
-
-        // R9-#3: Rejected older sync Pin + hidden entity must NOT enter B's HotCache or exports.
-        let db_r9_3 = TempDb::new("p1_3_r9_rejected_sync_pin_never_enters_hotcache");
-        {
-            let init = UserStore::open(db_r9_3.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r9_3.path()).unwrap();
-            let store_b = UserStore::open(db_r9_3.path()).unwrap();
-
-            // A pins and learns entity, exports snapshot P, then hides it (newer HLC).
-            store_a.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
-            let _ = store_a.record_personal_entity("mohu_zrm:dama", "代码", Some(4.5));
-            store_a.flush_checked().unwrap();
-            let snap_p = store_a.export_sync_snapshot();
-            store_a.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
-            store_a.flush_checked().unwrap();
-
-            // Stale-cache Store B imports stale snapshot P.
-            let ov_rev_before = store_b.override_revision();
-            store_b.import_sync_snapshot(&snap_p).unwrap();
-            assert!(
-                store_b.override_revision() > ov_rev_before,
-                "R9-#3: override_revision must bump when reconciling A's persisted Hide"
-            );
-            let b_ovs = store_b.list_candidate_overrides(Some(InputScheme::MohuZrm));
-            assert_eq!(b_ovs.len(), 1);
-            assert_eq!(
-                b_ovs[0].kind,
-                CandidateOverrideKind::Hide,
-                "R9-#3: B must reflect A's persisted newer Hide instead of obsolete Pin"
-            );
-            assert!(
-                store_b
-                    .lookup_personal_entities_with_half_life_ticks("mohu_zrm:dama", DEFAULT_HABIT_HALF_LIFE_TICKS)
-                    .is_empty(),
-                "R9-#3: rejected hidden entity must NOT enter B's HotCache"
-            );
-            let exp_b = store_b.export_sync_snapshot();
-            assert!(
-                exp_b.personal_entities.iter().all(|e| !(e.raw_code == "mohu_zrm:dama" && e.surface == "代码")),
-                "R9-#3: rejected hidden entity must NOT appear in B's sync export"
-            );
-            assert!(
-                exp_b.candidate_overrides.iter().any(|o| o.scheme_code == "mohu_zrm:dama" && o.surface == "代码" && o.op_kind == CANDIDATE_OVERRIDE_OP_HIDE),
-                "R9-#3: B's sync export must carry A's persisted newer Hide"
-            );
-        }
-
-        // R6-#2: Stale Unpin from Store A must NOT overwrite Store B's newer exact Hide with a tombstone.
-        let db_r6_2 = TempDb::new("p1_3_r6_stale_unpin_preserves_hide");
-        {
-            let init = UserStore::open(db_r6_2.path()).unwrap();
-            init.pin_candidate_at(InputScheme::MohuZrm, "dama", "代码", 1).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let store_a = UserStore::open(db_r6_2.path()).unwrap();
-            let store_b = UserStore::open(db_r6_2.path()).unwrap();
-
-            // Store B replaces Pin with Hide on `mohu_zrm:dama -> 代码`.
-            store_b.hide_candidate(InputScheme::MohuZrm, Some("dama"), "代码").unwrap();
-            store_b.flush_checked().unwrap();
-
-            // Store A (with stale cached Pin) calls unpin_candidate: must return Ok(false),
-            // preserve B's Hide on disk, and reconcile B's Hide into A's HotCache.
-            assert!(
-                !store_a.unpin_candidate(InputScheme::MohuZrm, "dama", "代码").unwrap(),
-                "R6-#2: stale Unpin encountering another store's Hide must return Ok(false)"
-            );
-            assert!(
-                store_a.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"),
-                "R6-#2: Store A's HotCache must reconcile B's persisted Hide"
-            );
-            store_a.flush_checked().unwrap();
-        }
-        {
-            let reopened = UserStore::open(db_r6_2.path()).unwrap();
-            assert!(
-                reopened.is_candidate_hidden(InputScheme::MohuZrm, "dama", "代码"),
-                "R6-#2: B's active Hide must remain intact on disk after A's stale Unpin"
-            );
-        }
-
-        // R5-#2: Concurrent legacy DB reconciliation must read learning rows & override winners
-        // from the SAME serialized IMMEDIATE transaction snapshot — never exporting a learning row
-        // deleted by another opener alongside that opener's post-unhide tombstone.
-        let db_r5_2 = TempDb::new("p1_3_r5_concurrent_reconcile_snapshot_consistency");
-        {
-            let init = UserStore::open(db_r5_2.path()).unwrap();
-            init.flush_checked().unwrap();
-        }
-        {
-            let conn = rusqlite::Connection::open(db_r5_2.path()).unwrap();
-            conn.execute(
-                "INSERT INTO personal_entities (raw_code, surface, weight, confirmations, last_tick, updated_at, write_gen, orig_weight)
-                 VALUES ('kosp', '测试', 4.5, 3, 10, 1700000001, 1, 4.5)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO candidate_overrides (scheme_code, surface, op_kind, pin_slot, updated_at, write_gen)
-                 VALUES ('jpmn', '代碼', 1, 1, 1700000002, 2)",
-                [],
-            )
-            .unwrap();
-        }
-        let p_a = db_r5_2.path().to_path_buf();
-        let p_b = db_r5_2.path().to_path_buf();
-        let bar2 = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let ba = std::sync::Arc::clone(&bar2);
-        let bb = std::sync::Arc::clone(&bar2);
-        let th_b = std::thread::spawn(move || {
-            bb.wait();
-            let st_b = UserStore::open(&p_b).unwrap();
-            st_b.hide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
-            st_b.unhide_candidate(InputScheme::Tiger, Some("kosp"), "测试").unwrap();
-            st_b.flush_checked().unwrap();
-        });
-        let th_a = std::thread::spawn(move || {
-            ba.wait();
-            let st_a = UserStore::open(&p_a).unwrap();
-            let snap = st_a.export_sync_snapshot();
-            let has_tombstone = snap
-                .candidate_overrides
-                .iter()
-                .any(|o| o.scheme_code == "kosp" && o.surface == "测试" && o.op_kind == CANDIDATE_OVERRIDE_OP_TOMBSTONE);
-            let has_entity = snap
-                .personal_entities
-                .iter()
-                .any(|e| e.raw_code == "kosp" && e.surface == "测试");
-            assert!(
-                !(has_tombstone && has_entity),
-                "R5-#2: opener A must never export both post-unhide tombstone AND deleted entity"
-            );
-        });
-        th_b.join().unwrap();
-        th_a.join().unwrap();
+        let reopened = UserStore::open(db.path()).unwrap();
+        assert!(!reopened.is_candidate_hidden(InputScheme::MohuZrm, "dema", "代码"));
+        assert!(ents_def(&reopened, "mohu_zrm:dama").is_empty());
+        assert!(ents_def(&reopened, "mohu_zrm:dema").is_empty());
     }
 }

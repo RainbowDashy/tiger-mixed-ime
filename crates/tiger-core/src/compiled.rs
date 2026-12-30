@@ -2102,7 +2102,7 @@ mod tests {
         assert!(comp.pinyin_entry_count() > 90_000);
         assert!(comp.quick_symbol_count() >= 700);
         assert_eq!(comp.format_tiger_annotation("我"), "wǒ · tu/tupg · 丿[t] 扌[u] 戈[pg]");
-        assert!(!comp.lookup_pinyin("nihao", 8).is_empty());
+        assert!(!comp.lookup_pinyin_all_exact("nihao", 8).is_empty());
         assert!(!comp.lookup_symbols(";a", &[], 4).is_empty());
     }
 

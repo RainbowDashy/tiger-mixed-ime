@@ -756,11 +756,7 @@ fn gate_b5_sync_tombstones_and_hotcache_cas_undo() {
     let _ops2 = store.record_personal_entity_with_half_life_ticks("aabb", "晴跟打", Some(4.5), 10_000);
     let w_before = store.lookup_personal_and_draft_entities_with_half_life_ticks("aabb", 10_000)[0].weight;
     assert!(w_before >= 4.4);
-    let undo1 = CommitUndoOps {
-        entity_ops: ops1.into_iter().collect(),
-        ..CommitUndoOps::default()
-    };
-    store.revert_commit_with_half_life_ticks(&undo1, 10_000);
+    store.revert_commit_with_half_life_ticks(&ops1, 10_000);
     let w_after = store.lookup_personal_and_draft_entities_with_half_life_ticks("aabb", 10_000)[0].weight;
     assert!(
         (w_after - w_before).abs() < 1e-6,

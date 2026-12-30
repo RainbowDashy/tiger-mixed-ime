@@ -1020,7 +1020,7 @@ mod tests {
         if let Some(idx) = snap_retype.candidates.iter().position(|c| c.text == "林徽因") {
             session.handle_key(&engine, KeyAction::SelectCandidate { index: idx + 1 });
         } else {
-            assert_eq!(engine.store.record_personal_entity("aabbcc", "林徽因", Some(4.5)).unwrap().surface, "林徽因");
+            assert!(!engine.store.record_personal_entity("aabbcc", "林徽因", Some(4.5)).is_empty());
         }
         assert!(engine.user_store_summary().personal_entity_count >= 1);
         let snap2 = type_str(&mut Session::new(cfg.clone()), &engine, "aabbcc");
