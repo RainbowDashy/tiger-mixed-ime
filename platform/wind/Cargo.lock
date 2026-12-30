@@ -1344,7 +1344,6 @@ name = "wind-scene"
 version = "0.1.0"
 dependencies = [
  "tiny-skia",
- "tracing",
  "wind-theme",
  "wind-ui-types",
 ]

@@ -1,11 +1,7 @@
-//! 语言栏图标离屏渲染（Windows TSF 输入指示器那个 16×16 图标）
-//!
-//! 服务端把当前状态渲染成多档位图写进共享内存，`wind_tsf.dll` 的 `GetIcon` 直接取用。
-//! 输出非预乘 BGRA，即 `CreateIconIndirect` 的 32bpp `hbmColor` 约定。
+//! 语言栏图标离屏渲染（Windows TSF 任务栏输入指示器，输出非预乘 BGRA）。
 
-use crate::text::dwrite::TextRenderer;
+use crate::text::dwrite::{TextRenderer, TextStyle};
 
-/// 标点状态（保留在 `IconSpec` 中用于状态变更去重与单测，当前图标只绘制主字）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PunctBadge {
     None,
@@ -13,34 +9,22 @@ pub enum PunctBadge {
     English,
 }
 
-/// 一次图标渲染的输入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconSpec {
-    /// 主字，如「虎」「繁」「英」「A」。
     pub label: String,
     pub punct: PunctBadge,
     pub full_width: bool,
-    /// 整体变淡：只给线程级 KEYBOARD_DISABLED（输入法整个被禁用）。
     pub dimmed: bool,
     pub frame: u32,
-    /// 主字显示的是否为英文态标签（非中文态 / 不可输入态 / CapsLock 都算）。
     pub english: bool,
 }
 
 impl Default for IconSpec {
     fn default() -> Self {
-        Self {
-            label: "中".to_string(),
-            punct: PunctBadge::None,
-            full_width: false,
-            dimmed: false,
-            frame: 0,
-            english: false,
-        }
+        Self { label: "中".to_string(), punct: PunctBadge::None, full_width: false, dimmed: false, frame: 0, english: false }
     }
 }
 
-/// 主字色，按「中/英 × 任务栏浅/深」四格，每格 RGBA（非预乘）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextColors {
     pub cn_light: [u8; 4],
@@ -65,218 +49,101 @@ impl TextColors {
 
 impl Default for TextColors {
     fn default() -> Self {
-        Self {
-            cn_light: Self::BUILTIN_LIGHT,
-            cn_dark: Self::BUILTIN_DARK,
-            en_light: Self::BUILTIN_LIGHT,
-            en_dark: Self::BUILTIN_DARK,
-        }
+        Self { cn_light: Self::BUILTIN_LIGHT, cn_dark: Self::BUILTIN_DARK, en_light: Self::BUILTIN_LIGHT, en_dark: Self::BUILTIN_DARK }
     }
 }
 
-#[derive(Clone)]
-struct Mask {
-    n: usize,
-    v: Vec<f32>,
-}
-
-impl Mask {
-    fn new(n: usize) -> Self {
-        Self {
-            n,
-            v: vec![0.0; n * n],
-        }
-    }
-
-    fn get(&self, i: usize) -> f32 {
-        self.v[i].min(1.0)
-    }
-}
-
-/// 图标渲染器。持有 [`TextRenderer`]（内含 DirectWrite 工厂与测量缓存），长期复用。
 pub struct IconRenderer {
     text: TextRenderer,
     pub text_colors: TextColors,
 }
 
 impl IconRenderer {
-    const FONT_FAMILY: &'static str = "Microsoft YaHei UI";
     const FONT_WEIGHT: i32 = 300;
     const FONT_WEIGHT_LATIN: i32 = 400;
-    const LATIN_EDGE_INSET: f32 = 1.0;
-    const FONT_SIZE_INSET: f32 = 2.0;
-    const MIN_FONT_SCALE: f32 = 0.4;
-    const WIDE_LABEL_SAFETY: f32 = 0.94;
-    const CENTER_TOL: f32 = 0.5;
-    const CENTER_MAX_PASSES: usize = 3;
-    const INK_THRESHOLD: f32 = 0.10;
 
     pub fn new() -> Result<Self, String> {
-        let text = TextRenderer::new(Self::FONT_FAMILY, 16.0)?;
-        Ok(Self {
-            text,
-            text_colors: TextColors::default(),
-        })
+        Ok(Self { text: TextRenderer::new("Microsoft YaHei UI", 16.0)?, text_colors: TextColors::default() })
     }
 
-    /// 渲染一个变体，返回 `size_px × size_px` 的**非预乘** BGRA。
     pub fn render(&self, size_px: u16, dark_theme: bool, spec: &IconSpec) -> Vec<u8> {
         let n = size_px as usize;
         let [fr, fg, fb, fa] = self.text_colors.pick(spec.english, dark_theme);
-        let fg3 = [fb, fg, fr];
         let text_alpha = fa as f32 / 255.0;
-        let glyph = self.render_glyph_mask(size_px, spec);
-
+        let mask = self.render_glyph_mask(size_px, spec);
         let mut out = vec![0u8; n * n * 4];
-        for i in 0..n * n {
-            let a = glyph.get(i) * text_alpha;
+        for (i, &mv) in mask.iter().enumerate() {
+            let a = mv.min(1.0) * text_alpha;
             let mut alpha = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-            if spec.dimmed {
-                alpha = ((alpha as u32 * 90) / 255) as u8;
-            }
-            if a > 0.0 {
-                out[i * 4] = fg3[0];
-                out[i * 4 + 1] = fg3[1];
-                out[i * 4 + 2] = fg3[2];
-            }
+            if spec.dimmed { alpha = ((alpha as u32 * 90) / 255) as u8; }
+            if a > 0.0 { (out[i * 4], out[i * 4 + 1], out[i * 4 + 2]) = (fb, fg, fr); }
             out[i * 4 + 3] = alpha;
         }
         out
     }
 
-    fn render_glyph_mask(&self, size_px: u16, spec: &IconSpec) -> Mask {
+    fn render_glyph_mask(&self, size_px: u16, spec: &IconSpec) -> Vec<f32> {
         let s = size_px as f32;
-        let font_size = s - Self::FONT_SIZE_INSET;
+        let font_size = s - 2.0;
         let mut fs = font_size;
-        let mut style =
-            crate::text::dwrite::TextStyle::new(font_size).with_weight(Self::FONT_WEIGHT);
+        let mut style = TextStyle::new(fs).with_weight(Self::FONT_WEIGHT);
         let mut m = self.text.measure(&spec.label, &style);
-
-        let avail = if Self::has_cjk(&spec.label) {
-            s - Self::FONT_SIZE_INSET
-        } else {
-            s - Self::LATIN_EDGE_INSET
-        };
-        let target = avail * Self::WIDE_LABEL_SAFETY;
-        let min_size = font_size * Self::MIN_FONT_SCALE;
-
+        let target = (s - if Self::has_cjk(&spec.label) { 2.0 } else { 1.0 }) * 0.94;
         let weight = Self::label_weight(&spec.label, m.width, target);
         if weight != Self::FONT_WEIGHT {
-            style = crate::text::dwrite::TextStyle::new(font_size).with_weight(weight);
+            style = TextStyle::new(fs).with_weight(weight);
             m = self.text.measure(&spec.label, &style);
         }
-
+        let min_size = font_size * 0.4;
         while m.width > target && m.width > 0.0 && fs > min_size {
             fs = (fs * target / m.width).min(fs - 1.0).max(min_size);
-            style = crate::text::dwrite::TextStyle::new(fs).with_weight(weight);
+            style = TextStyle::new(fs).with_weight(weight);
             m = self.text.measure(&spec.label, &style);
         }
-        let x0 = ((s - m.width) * 0.5).max(0.0);
-        let y0 = ((s - m.height) * 0.5).max(0.0);
+        let (x0, y0) = (((s - m.width) * 0.5).max(0.0), ((s - m.height) * 0.5).max(0.0));
         let mut mask = self.draw_glyph_at(size_px, &style, &spec.label, x0, y0);
-
         let (mut ox, mut oy) = (0.0f32, 0.0f32);
-        let mut err = Self::center_err(&mask, s);
-        for _ in 0..Self::CENTER_MAX_PASSES {
-            let Some((dx, dy)) = Self::ink_center_delta(&mask, s) else {
-                break;
-            };
-            if dx.abs() <= Self::CENTER_TOL && dy.abs() <= Self::CENTER_TOL {
-                break;
-            }
-            let (nx, ny) = (ox + dx, oy + dy);
-            let next = self.draw_glyph_at(size_px, &style, &spec.label, x0 + nx, y0 + ny);
-            let next_err = Self::center_err(&next, s);
-            if next_err >= err {
-                break;
-            }
-            mask = next;
-            err = next_err;
-            (ox, oy) = (nx, ny);
+        let mut err = Self::ink_center_delta(&mask, size_px as usize, s).map_or(f32::INFINITY, |(dx, dy)| dx.abs().max(dy.abs()));
+        for _ in 0..3 {
+            let Some((dx, dy)) = Self::ink_center_delta(&mask, size_px as usize, s) else { break };
+            if dx.abs() <= 0.5 && dy.abs() <= 0.5 { break; }
+            let next = self.draw_glyph_at(size_px, &style, &spec.label, x0 + ox + dx, y0 + oy + dy);
+            let next_err = Self::ink_center_delta(&next, size_px as usize, s).map_or(f32::INFINITY, |(ax, ay)| ax.abs().max(ay.abs()));
+            if next_err >= err { break; }
+            (mask, err, ox, oy) = (next, next_err, ox + dx, oy + dy);
         }
         mask
     }
 
     fn label_weight(label: &str, base_width: f32, target: f32) -> i32 {
-        if base_width > target && !Self::has_cjk(label) {
-            Self::FONT_WEIGHT_LATIN
-        } else {
-            Self::FONT_WEIGHT
-        }
+        if base_width > target && !Self::has_cjk(label) { Self::FONT_WEIGHT_LATIN } else { Self::FONT_WEIGHT }
     }
 
     fn has_cjk(label: &str) -> bool {
-        label.chars().any(|c| {
-            matches!(c as u32,
-                0x4E00..=0x9FFF
-                | 0x3400..=0x4DBF
-                | 0xF900..=0xFAFF
-            )
-        })
+        label.chars().any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF))
     }
 
-    fn draw_glyph_at(
-        &self,
-        size_px: u16,
-        style: &crate::text::dwrite::TextStyle,
-        label: &str,
-        x: f32,
-        y: f32,
-    ) -> Mask {
+    fn draw_glyph_at(&self, size_px: u16, style: &TextStyle, label: &str, x: f32, y: f32) -> Vec<f32> {
         let n = size_px as usize;
         let mut buf = vec![0u8; n * n * 4];
-        for px in buf.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-        let _ = self.text.draw(
-            &mut buf,
-            size_px as u32,
-            size_px as u32,
-            x,
-            y,
-            label,
-            style,
-            [255, 255, 255, 255],
-        );
-
-        let mut mask = Mask::new(n);
-        for i in 0..n * n {
-            let b = buf[i * 4];
-            let g = buf[i * 4 + 1];
-            let r = buf[i * 4 + 2];
-            mask.v[i] = r.max(g).max(b) as f32 / 255.0;
-        }
-        mask
+        for px in buf.as_chunks_mut::<4>().0 { px[3] = 255; }
+        let _ = self.text.draw(&mut buf, size_px as u32, size_px as u32, x, y, label, style, [255; 4]);
+        buf.as_chunks::<4>().0.iter().map(|p| p[0].max(p[1]).max(p[2]) as f32 / 255.0).collect()
     }
 
-    fn center_err(m: &Mask, s: f32) -> f32 {
-        Self::ink_center_delta(m, s).map_or(f32::INFINITY, |(dx, dy)| dx.abs().max(dy.abs()))
-    }
-
-    fn ink_center_delta(m: &Mask, s: f32) -> Option<(f32, f32)> {
-        let n = m.n;
+    fn ink_center_delta(mask: &[f32], n: usize, s: f32) -> Option<(f32, f32)> {
         let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
         for y in 0..n {
             for x in 0..n {
-                if m.v[y * n + x] < Self::INK_THRESHOLD {
-                    continue;
+                if mask[y * n + x] >= 0.10 {
+                    (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
                 }
-                x0 = x0.min(x);
-                x1 = x1.max(x);
-                y0 = y0.min(y);
-                y1 = y1.max(y);
             }
         }
-        if x0 == usize::MAX {
-            return None;
-        }
-        let cx = (x0 + x1 + 1) as f32 * 0.5;
-        let cy = (y0 + y1 + 1) as f32 * 0.5;
-        Some((s * 0.5 - cx, s * 0.5 - cy))
+        (x0 != usize::MAX).then(|| (s * 0.5 - (x0 + x1 + 1) as f32 * 0.5, s * 0.5 - (y0 + y1 + 1) as f32 * 0.5))
     }
 }
 
-/// 把当前状态渲染成全部变体并投送到共享内存。
 #[cfg(windows)]
 pub struct LangBarIconPublisher {
     renderer: IconRenderer,
@@ -287,41 +154,61 @@ pub struct LangBarIconPublisher {
 #[cfg(windows)]
 impl LangBarIconPublisher {
     pub fn new(suffix: &str) -> Result<Self, String> {
-        let renderer = IconRenderer::new()?;
-        let shm = wind_bridge::icon_shm_windows::IconShm::create(suffix)
-            .map_err(|e| format!("创建图标共享内存失败: {e}"))?;
         Ok(Self {
-            renderer,
-            shm,
+            renderer: IconRenderer::new()?,
+            shm: wind_bridge::icon_shm_windows::IconShm::create(suffix).map_err(|e| format!("创建图标共享内存失败: {e}"))?,
             last: None,
         })
     }
 
     pub fn publish(&mut self, spec: &IconSpec) -> Result<Option<u32>, String> {
-        if self.last.as_ref() == Some(spec) {
-            return Ok(None);
-        }
-
-        let table = wind_ipc::protocol::icon_variant_table();
-        let mut bitmaps = Vec::with_capacity(table.len());
-        for v in &table {
-            let dark = v.theme == wind_ipc::protocol::ICON_THEME_DARK;
-            bitmaps.push(self.renderer.render(v.size_px, dark, spec));
-        }
-
-        let seq = self
-            .shm
-            .publish(&bitmaps)
-            .map_err(|e| format!("发布图标共享内存失败: {e}"))?;
+        if self.last.as_ref() == Some(spec) { return Ok(None); }
+        let bitmaps: Vec<Vec<u8>> = wind_ipc::protocol::icon_variant_table()
+            .iter()
+            .map(|v| self.renderer.render(v.size_px, v.theme == wind_ipc::protocol::ICON_THEME_DARK, spec))
+            .collect();
+        let seq = self.shm.publish(&bitmaps).map_err(|e| format!("发布图标共享内存失败: {e}"))?;
         self.last = Some(spec.clone());
         Ok(Some(seq))
     }
 
-    pub fn shm_name(&self) -> &str {
-        self.shm.name()
-    }
+    pub fn shm_name(&self) -> &str { self.shm.name() }
 }
 
 #[cfg(test)]
-#[path = "langbar_icon_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_colors_cjk_and_weight_compensation() {
+        let r = IconRenderer::new().unwrap();
+        for &size in &wind_ipc::protocol::ICON_SIZES {
+            assert_eq!(r.render(size, false, &IconSpec::default()).len(), wind_ipc::protocol::icon_variant_bytes(size));
+        }
+        let c = TextColors { cn_light: [1, 2, 3, 255], cn_dark: [4, 5, 6, 255], en_light: [7, 8, 9, 255], en_dark: [10, 11, 12, 255] };
+        assert_eq!((c.pick(false, false), c.pick(false, true), c.pick(true, false), c.pick(true, true)), (c.cn_light, c.cn_dark, c.en_light, c.en_dark));
+        assert!(IconRenderer::has_cjk("虎") && !IconRenderer::has_cjk("En") && !IconRenderer::has_cjk("Ｅｎ"));
+        assert_eq!(IconRenderer::label_weight("En", 15.65, 14.1), IconRenderer::FONT_WEIGHT_LATIN);
+        assert_eq!(IconRenderer::label_weight("中文", 28.0, 13.0), IconRenderer::FONT_WEIGHT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn theme_flip_and_glyph_centering() {
+        let r = IconRenderer::new().unwrap();
+        let (light, dark) = (r.render(24, false, &IconSpec::default()), r.render(24, true, &IconSpec::default()));
+        let mut inked = 0;
+        for (l, d) in light.as_chunks::<4>().0.iter().zip(dark.as_chunks::<4>().0) {
+            assert_eq!(l[3], d[3]);
+            if l[3] > 0 { inked += 1; assert_eq!((l[0], d[0]), (0, 255)); }
+        }
+        assert!(inked > 0);
+        for label in ["虎", "繁", "英", "A"] {
+            for &size in &wind_ipc::protocol::ICON_SIZES {
+                let mask = r.render_glyph_mask(size, &IconSpec { label: label.into(), ..Default::default() });
+                let (dx, dy) = IconRenderer::ink_center_delta(&mask, size as usize, size as f32).unwrap();
+                assert!(dx.abs() <= 0.75 && dy.abs() <= 0.75);
+            }
+        }
+    }
+}

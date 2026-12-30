@@ -1,59 +1,33 @@
-// Modified 2026-12-14 for tiger-mixed-ime: add IsSecureEventInputEnabled()
-// transition sync & push guard, surrounding-left context sync on focus,
-// mouse/duration-guarded Shift-tap detection (no Ctrl/Option forwarding),
-// reconnect focus resync, zero idle-key IPC storm, and valid caret probing.
 import Cocoa
 import InputMethodKit
 import WindInputKit
-import Carbon.HIToolbox // IsSecureEventInputEnabled (密码框/安全输入检测)
+import Carbon.HIToolbox
 import os
 
-// InputController — IMKit 为每个文本框/会话实例化一个本类对象。
-//
-// handle(_:client:) 把 NSEvent 译成 KeyEvent 帧同步发给服务、读响应，交 BridgeResponseRouter 路由成
-// IMKTextInput 调用（insertText / setMarkedText 等）。IMKit 的 handle 是同步的，没有 TSF 那种提交键
-// 竞态，所以 Space / Enter / 数字选词也直接走 KeyEvent，不需要 Windows 的 CmdCommitRequest barrier。
-//
-// 线程模型：IMKit 在主线程调用 handle，BridgeClient 阻塞 socket I/O（UDS 往返 <1ms）。
 @objc(WindInputController)
 public class InputController: IMKInputController {
 
-    // 超时后 catch → reconnect, 下一键用新连接自愈。
     private static let requestIOTimeoutMs = BridgeEndpoints.requestIOTimeoutMs
+    private static let maxShiftTapDuration: TimeInterval = 0.35
+    private static let inputScopePasswordBit: UInt64 = UInt64(1) << 31
 
     private var bridge: BridgeClient?
     private var keySeq: UInt16 = 0
     private let router = BridgeResponseRouter()
-    // 系统输入菜单 (点击菜单栏输入源图标弹出) 的统一菜单构建器。须持有 (虽 IMK 模式
-    // target=nil, 但每次 menu() 重建依赖此实例存活)。
     private let imkMenuBuilder = UnifiedMenuBuilder()
     private var composition: CompositionState { router.composition }
-    // 当前焦点 IMKit client, 供鼠标选词 push commit 路由 (见 applyPushResponse)。
     private weak var currentClient: (IMKTextInput & NSObjectProtocol)?
 
-    // Shift 单击 (tap) 检测: 按下 Shift → 350ms 内抬起且其间无其它键、无鼠标点击 = tap,
-    // 发 VK_LSHIFT/VK_RSHIFT keyUp 给服务端切换中英模式。macOS 修饰键走 .flagsChanged。
-    private var pendingModVK: UInt32?      // 当前按住、待判定的 Shift Win VK (nil=无)
-    private var pendingModSawOther = false // Shift 按住期间是否出现过其它键 (→ 非 tap)
+    private var pendingModVK: UInt32?
+    private var pendingModSawOther = false
     private var pendingModMouseCount: UInt32 = 0
     private var pendingModDownAt: TimeInterval = 0
-    private static let maxShiftTapDuration: TimeInterval = 0.35
-
-    // 上次随 focusGained 上报给服务端的系统安全输入(密码框)状态。handle 每键与系统实时值
-    // 比对, 翻转即补发 focusGained —— 补偿同一 IMKit client 内字段切换不触发 activateServer
-    // 的盲区(见 syncSecureInputIfChanged)。
     private var lastReportedSecureInput = false
-
-    // 新连接建立或断线重连后置 true, 下一笔请求前先补发 FocusGained 恢复服务端的
-    // client_token 与 IS_PASSWORD 状态。
     private var needsFocusResync = true
+    private var eatenFnKeyCode: UInt16?
 
-    /// 最近一次被 activateServer 的控制器。跨宿主切换时系统先激活新 client、后失活旧 client,
-    /// 而 FocusLost 帧不带宿主标识: 旧控制器晚到的失活若照发, 会清掉新宿主刚上报的状态
-    /// (如授权框的密码位)。失活时据此判断是否已被取代。
     private static weak var lastActivated: InputController?
 
-    /// 登录以来左 / 右 / 其他鼠标键按下的总次数（触控板轻点计入左键）。
     private static func mouseDownCount() -> UInt32 {
         let src = CGEventSourceStateID.combinedSessionState
         return CGEventSource.counterForEventType(src, eventType: .leftMouseDown)
@@ -63,7 +37,6 @@ public class InputController: IMKInputController {
 
     public override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-
         let path = BridgeEndpoints.requestSocket
         do {
             bridge = try BridgeClient(socketPath: path, ioTimeoutMs: Self.requestIOTimeoutMs)
@@ -74,65 +47,42 @@ public class InputController: IMKInputController {
         }
     }
 
-    deinit {
-        bridge?.close()
-    }
+    deinit { bridge?.close() }
 
-    // MARK: - IMKit 生命周期 (激活/失活)
+    // MARK: - IMKit lifecycle
 
-    /// IME 获得某 client 焦点时由系统调用: 补发旧控制器欠的 FocusLost, 再报 FocusGained
-    /// 与前台上下文。
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         currentClient = sender as? (IMKTextInput & NSObjectProtocol)
         CandidatePanelHost.shared.activeResponder = self
-        // 数字后智能标点的记账只对「这一个文本框里我们自己打出去的东西」有效，换了焦点
-        // 就全部作废 —— 不清的话，在 A 框敲完 "3" 切到 B 框打标点会错出半角。
         router.digitTracker.reset()
-        // 激活即确保连上 (装完首次激活 / 重启后并发竞态时 init 那次可能没连上)。
         ensureConnected()
-        // 旧控制器还没失活 (跨宿主切换系统先激活新 client): 它欠的 FocusLost 在这里先补上,
-        // 保住「Lost 先于 Gained」—— 服务端只在失焦时清输入缓冲/候选/菜单态, 不补的话组字中
-        // 切应用, 旧宿主里的编码会带进新宿主。它晚到的那次失活随后按过期丢弃, 见 performDeactivation。
         if let prev = Self.lastActivated, prev !== self { sendEmpty(UpstreamCmd.focusLost) }
         Self.lastActivated = self
         sendFocusGained()
-        // 只在「刚切入本输入法」时补发 IME_ACTIVATED（Windows 同口径）。activateServer 切应用 /
-        // 切文本框也会触发，那些情形补发会把用户手切的中英等状态拉回 input.default。
         let switchedIn = InputSourceMonitor.shared.consumeSwitchIn()
         switchInLog.info("activateServer switchedIn=\(switchedIn, privacy: .public)")
         if switchedIn { sendImeActivated() }
-        if !IsSecureEventInputEnabled() {
-            syncSurroundingContext(client: currentClient)
-        }
+        if !IsSecureEventInputEnabled() { syncSurroundingContext(client: currentClient) }
     }
 
-    /// 输入源切换通知晚于 `activateServer` 到达时的补救：已有活动控制器就当场补发。
-    /// 没有活动控制器（通知先到）则什么都不做，标记留给随后的 `activateServer` 消费。
     static func inputSourceSwitchedIn() {
         guard let active = lastActivated, InputSourceMonitor.shared.consumeSwitchIn() else { return }
         switchInLog.info("notification after activateServer, send IME_ACTIVATED now")
         active.sendImeActivated()
     }
 
-    /// 将当前未上屏的组合提交给宿主（优先向服务请求 Space 同步整句提交，含 Stage-2 重排；
-    /// 断连或失败时回退清掉 marked text，避免宿主残留未提交编码）。
     private func commitPendingComposition(client sender: Any?) {
         guard !composition.isEmpty else { return }
-        let imkClient = (sender as? IMKTextInput) ?? currentClient
-        let adapter = imkClient.map { IMKClientAdapter(imkClient: $0, controller: self) }
+        let adapter = ((sender as? IMKTextInput) ?? currentClient).map { IMKClientAdapter(imkClient: $0, controller: self) }
         if ensureConnected(), let bridge = bridge {
             resyncFocusIfNeeded()
             keySeq &+= 1
-            let frame = BinaryCodec.encodeKeyEventFrame(
-                KeyEventPayload(keyCode: 0x20, eventType: .down, eventSeq: keySeq))
+            let frame = BinaryCodec.encodeKeyEventFrame(KeyEventPayload(keyCode: 0x20, eventType: .down, eventSeq: keySeq))
             do {
                 try bridge.send(frame)
-                let resp = try bridge.readFrame()
-                _ = router.apply(resp, to: adapter)
-                if !composition.isEmpty {
-                    router.applyClearComposition(client: adapter)
-                }
+                _ = router.apply(try bridge.readFrame(), to: adapter)
+                if !composition.isEmpty { router.applyClearComposition(client: adapter) }
                 return
             } catch {
                 NSLog("TigerMixedIME[commitPendingComposition] io error: \(error)")
@@ -142,12 +92,10 @@ public class InputController: IMKInputController {
         router.applyClearComposition(client: adapter)
     }
 
-    /// 宿主显式要求结束当前组字（例如在同一文本框内点击其他位置或按发送按钮）。
     public override func commitComposition(_ sender: Any!) {
         commitPendingComposition(client: sender)
     }
 
-    /// IME 失去焦点 (切到别的输入法/应用) 时由系统调用, 提交未上屏内容并发 FocusLost。
     public override func deactivateServer(_ sender: Any!) {
         performDeactivation(sender)
         super.deactivateServer(sender)
@@ -155,24 +103,16 @@ public class InputController: IMKInputController {
 
     private func performDeactivation(_ sender: Any?) {
         commitPendingComposition(client: sender)
-        // 已有别的控制器在本控制器之后激活: 它激活时已替本控制器补过 FocusLost, 服务端此刻的
-        // 焦点属于它, 这条失活已过期, 不报。
         if let newer = Self.lastActivated, newer !== self { return }
         Self.lastActivated = nil
         sendEmpty(UpstreamCmd.focusLost)
     }
 
-    /// 发 FocusGained 帧, 携带 InputScope bitmask。读掉 ack, 失败仅 log。
-    ///
-    /// 密码框: 焦点进入密码框 / NSSecureTextField (浏览器密码框同样) 时系统启用「安全输入」
-    /// (IsSecureEventInputEnabled 为真), 命中即置 IS_PASSWORD 位 (TSF 枚举 31), 服务端据此
-    /// 强制英文直通, 与 Windows 同一套判定。
     private func sendFocusGained() {
         guard let bridge = bridge, bridge.isConnected else {
             needsFocusResync = true
             return
         }
-        // 读系统安全输入状态并记录, 供 handle 每键比对 (见 syncSecureInputIfChanged)。
         let secure = IsSecureEventInputEnabled()
         lastReportedSecureInput = secure
         let mask: UInt64 = secure ? Self.inputScopePasswordBit : 0
@@ -180,9 +120,7 @@ public class InputController: IMKInputController {
         needsFocusResync = false
         do {
             try bridge.send(BinaryCodec.encodeFocusGainedFrame(
-                clientToken: currentClientToken(),
-                inputScopeMask: mask,
-                bundleID: bundleID))
+                clientToken: currentClientToken(), inputScopeMask: mask, bundleID: bundleID))
             _ = try bridge.readFrame()
         } catch {
             NSLog("TigerMixedIME[sendFocusGained] io error: \(error)")
@@ -191,55 +129,34 @@ public class InputController: IMKInputController {
     }
 
     private func resyncFocusIfNeeded() {
-        if needsFocusResync {
-            sendFocusGained()
-        }
+        if needsFocusResync { sendFocusGained() }
     }
 
-    /// 当前焦点 client 的 token；FocusGained 与 IME_ACTIVATED 必须使用同一个。
     private func currentClientToken() -> UInt64 {
         let bundleID = currentClient?.bundleIdentifier() ?? ""
         return Self.clientToken(pid: hostPid(for: bundleID), client: currentClient)
     }
 
-    /// 发 IME_ACTIVATED。服务端把它当异步命令（不写 ack），故这里只 send、不 readFrame，
-    /// 否则会把后续按键的响应读错位。
     private func sendImeActivated() {
         guard let bridge = bridge, bridge.isConnected else { return }
         do {
             try bridge.send(BinaryCodec.encodeTokenFrame(
-                cmd: UpstreamCmd.imeActivated,
-                clientToken: currentClientToken(),
-                async: true))
+                cmd: UpstreamCmd.imeActivated, clientToken: currentClientToken(), async: true))
         } catch {
             NSLog("TigerMixedIME[sendImeActivated] io error: \(error)")
             reconnect()
         }
     }
 
-    /// 宿主 app 的标识, 供服务端做「焦点是否跨应用切入」判定 (clientToken 高 32 位)。
-    ///
-    /// 一律取 bundleID 的稳定散列, 不取真实 pid: `frontmostApplication` 未必是持有文本框的
-    /// app (Spotlight、非前台面板), 混用 pid 与散列会让同一 app 得到两个键, 按应用记忆时不时
-    /// 重置。服务端在 macOS 上只拿它当键 (进程名由 bundleID 另送), 散列跨宿主重启也不变。
-    private func hostPid(for bundleID: String) -> UInt32 {
-        return Self.stableHash(bundleID)
-    }
+    private func hostPid(for bundleID: String) -> UInt32 { Self.stableHash(bundleID) }
 
-    /// FNV-1a 32 位散列; 非空串结果恒非 0, 空串返回 0 (服务端以 pid==0 表示「未知宿主」并跳过
-    /// 按应用逻辑)。
     private static func stableHash(_ s: String) -> UInt32 {
         if s.isEmpty { return 0 }
         var h: UInt32 = 2_166_136_261
-        for b in s.utf8 {
-            h = (h ^ UInt32(b)) &* 16_777_619
-        }
+        for b in s.utf8 { h = (h ^ UInt32(b)) &* 16_777_619 }
         return h == 0 ? 1 : h
     }
 
-    /// clientToken = pid(高 32) | client 实例标识(低 32)。
-    /// 低位取 IMKit client 的对象身份: 同一文本框重复聚焦得同一 token, 换文本框则不同 ——
-    /// 对齐 Windows 端「pid | docMgrId」的语义 (服务端据此区分同应用内的焦点跳转)。
     private static func clientToken(pid: UInt32, client: (IMKTextInput & NSObjectProtocol)?) -> UInt64 {
         let low: UInt32 = client.map {
             UInt32(truncatingIfNeeded: UInt(bitPattern: ObjectIdentifier($0).hashValue))
@@ -247,29 +164,22 @@ public class InputController: IMKInputController {
         return (UInt64(pid) << 32) | UInt64(low)
     }
 
-    /// 聚焦时读取光标前最多 48 个 UTF-16 单元的左侧文本, 经 `host.surrounding_left` 扩展帧同步给
-    /// `tiger-wind-service`, 供 `tiger-core` 跨输入框恢复 LM 上下文与引号配对状态。
-    /// 安全输入 (密码框) 开启时绝不调用。
+    /// Syncs up to 48 UTF-16 units before the caret via `host.surrounding_left` (never when secure input is active).
     private func syncSurroundingContext(client: (IMKTextInput & NSObjectProtocol)?) {
         guard !IsSecureEventInputEnabled(),
-              let client = client,
-              let bridge = bridge,
-              bridge.isConnected else { return }
+              let client = client, let bridge = bridge, bridge.isConnected else { return }
         let sel = client.selectedRange()
         guard sel.location != NSNotFound, sel.location > 0 else { return }
         let len = min(sel.location, 48)
         let start = sel.location - len
         guard var leftText = client.attributedSubstring(from: NSRange(location: start, length: len))?.string,
               !leftText.isEmpty else { return }
-        // 若左边界恰好切在非 BMP 字符的低代理项上，剥除首单元残片。
         if start > 0, let firstUnit = leftText.utf16.first, (0xDC00...0xDFFF).contains(firstUnit) {
             leftText = String(decoding: leftText.utf16.dropFirst(), as: UTF16.self)
         }
         guard !leftText.isEmpty else { return }
         do {
-            try bridge.send(BinaryCodec.encodeExtFrame(
-                kind: ExtKind.hostSurroundingLeft,
-                body: Data(leftText.utf8)))
+            try bridge.send(BinaryCodec.encodeExtFrame(kind: ExtKind.hostSurroundingLeft, body: Data(leftText.utf8)))
             _ = try bridge.readFrame()
         } catch {
             NSLog("TigerMixedIME[syncSurroundingContext] io error: \(error)")
@@ -277,12 +187,6 @@ public class InputController: IMKInputController {
         }
     }
 
-    /// IS_PASSWORD 位 (TSF InputScope 枚举 31) 的 bitmask, 与服务端协调器的判定对齐。
-    private static let inputScopePasswordBit: UInt64 = UInt64(1) << 31
-
-    /// 每键检测系统安全输入(密码框)状态是否相对上次上报翻转, 变了就补发一帧 focusGained。
-    /// activateServer 是 client 级的, 浏览器整个网页是一个 client, 网页内切到密码框不触发它;
-    /// IsSecureEventInputEnabled 是全局实时状态, 每键比对一次 (轻量系统调用)。
     private func syncSecureInputIfChanged() {
         let nowSecure = IsSecureEventInputEnabled()
         if nowSecure != lastReportedSecureInput {
@@ -295,7 +199,6 @@ public class InputController: IMKInputController {
         }
     }
 
-    /// 发一个无 payload 的上行帧 (focusLost/toggleMode 等), 读掉 ack。失败仅 log。
     private func sendEmpty(_ cmd: UInt16) {
         guard let bridge = bridge, bridge.isConnected else { return }
         do {
@@ -307,54 +210,27 @@ public class InputController: IMKInputController {
         }
     }
 
-    // MARK: - Shift 单击切换中英模式
+    // MARK: - Solitary Shift tap detection
 
-    /// 处理 .flagsChanged: 仅检测左/右 Shift 的干净短按 (无其它键、无鼠标点击、时长 <= 350ms) 触发中英切换。
-    /// 不向服务端转发 Ctrl 单击或 Option 按住 (Tiger Mixed IME 不用它们, 且组字中转发裸 Option 会误清 preedit);
-    /// 按下 Ctrl / Option / Cmd / CapsLock 等任何非 Shift 修饰键都会取消在途的 Shift 单击判定。
     private func handleFlagsChanged(_ event: NSEvent, client sender: Any!) -> Bool {
-        if event.keyCode == 57 {
-            // CapsLock: 取消在途 Shift tap; CapsLock 状态随下一键的 toggles 位同步给服务端。
-            pendingModVK = nil
-            pendingModSawOther = true
-            return false
-        }
         let vk: UInt32
         let deviceShiftMask: UInt
         switch event.keyCode {
-        case 56: // 左 Shift → VK_LSHIFT
-            vk = 0xA0
-            deviceShiftMask = 0x0002 // NX_DEVICELSHIFTKEYMASK
-        case 60: // 右 Shift → VK_RSHIFT
-            vk = 0xA1
-            deviceShiftMask = 0x0004 // NX_DEVICERSHIFTKEYMASK
+        case 56: vk = 0xA0; deviceShiftMask = 0x0002 // Left Shift
+        case 60: vk = 0xA1; deviceShiftMask = 0x0004 // Right Shift
         default:
-            // Ctrl / Option / Command / Fn 等: 作废在途 Shift 单击判定, 不转发。
-            pendingModVK = nil
-            pendingModSawOther = true
+            pendingModVK = nil; pendingModSawOther = true
             return false
         }
-
-        let otherMods: NSEvent.ModifierFlags = [.command, .control, .option]
-        if !event.modifierFlags.intersection(otherMods).isEmpty {
-            pendingModVK = nil
-            pendingModSawOther = true
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            pendingModVK = nil; pendingModSawOther = true
             return false
         }
-
         let raw = event.modifierFlags.rawValue
-        let pressed: Bool
-        if (raw & 0x0006) != 0 {
-            pressed = (raw & deviceShiftMask) != 0
-        } else {
-            pressed = event.modifierFlags.contains(.shift)
-        }
-
+        let pressed = (raw & 0x0006) != 0 ? (raw & deviceShiftMask) != 0 : event.modifierFlags.contains(.shift)
         if pressed {
             if pendingModVK != nil {
-                // 左右 Shift 同时按下不算单击。
-                pendingModVK = nil
-                pendingModSawOther = true
+                pendingModVK = nil; pendingModSawOther = true
             } else {
                 pendingModVK = vk
                 pendingModSawOther = false
@@ -363,59 +239,44 @@ public class InputController: IMKInputController {
             }
         } else {
             let elapsed = ProcessInfo.processInfo.systemUptime - pendingModDownAt
-            if pendingModVK == vk,
-               !pendingModSawOther,
+            if pendingModVK == vk, !pendingModSawOther,
                Self.mouseDownCount() == pendingModMouseCount,
                elapsed <= Self.maxShiftTapDuration {
                 sendModifierTap(vk, sender: sender)
             }
-            pendingModVK = nil
-            pendingModSawOther = false
+            pendingModVK = nil; pendingModSawOther = false
         }
         return false
     }
 
-    /// 发一个 Shift VK 的 KeyEvent (eventType=up) 给服务, 触发模式切换; 应用其响应。
-    /// 用 key-up: 协调器的 toggle 键仅在 EVENT_KEY_UP 分支处理。
     private func sendModifierTap(_ vk: UInt32, sender: Any!) {
         guard ensureConnected(), let bridge = bridge else { return }
         resyncFocusIfNeeded()
-        if !composition.isEmpty {
-            sendCaretUpdateIfAvailable(client: sender as? IMKTextInput)
-        }
+        if !composition.isEmpty { sendCaretUpdateIfAvailable(client: sender as? IMKTextInput) }
         keySeq &+= 1
         let frame = BinaryCodec.encodeKeyEventFrame(KeyEventPayload(
             keyCode: vk, scanCode: 0, modifiers: 0, eventType: .up, eventSeq: keySeq,
             prevChar: router.digitTracker.prevChar))
         do {
             try bridge.send(frame)
-            let resp = try bridge.readFrame()
-            _ = applyResponse(resp, sender: sender)
+            _ = applyResponse(try bridge.readFrame(), sender: sender)
         } catch {
             NSLog("TigerMixedIME[modTap] vk=\(vk) io error: \(error)")
             reconnect()
         }
     }
 
-    // MARK: - IMKit hook
+    // MARK: - IMKit event & menu hooks
 
-    /// 告诉 IMKit 本输入法要接收哪些事件。默认只有 keyDown; 必须显式加 flagsChanged
-    /// 才能收到修饰键 (Shift/Ctrl) 变化, 做单击切换检测; keyUp 只认服务端吃掉过按下的功能键
-    /// (见 eatenFnKeyCode), 其余一律交还宿主。
     public override func recognizedEvents(_ sender: Any!) -> Int {
-        return Int(NSEvent.EventTypeMask.keyDown.rawValue | NSEvent.EventTypeMask.flagsChanged.rawValue
+        Int(NSEvent.EventTypeMask.keyDown.rawValue
+            | NSEvent.EventTypeMask.flagsChanged.rawValue
             | NSEvent.EventTypeMask.keyUp.rawValue)
     }
 
-    /// 服务端吃掉过按下的功能键 (macOS 只映射了 F1): 它的松开也报给服务端 —— 注释切换键选
-    /// 功能键 + 按住档时, 服务端靠松开收起详细态。按下吃了, 松开同样吃掉。
-    private var eatenFnKeyCode: UInt16?
-
     private func noteEatenFnKey(_ event: NSEvent, consumed: Bool, hostShortcut: Bool) {
         let vk = KeyHandler.toWindowsVK(event.keyCode)
-        if consumed && !hostShortcut && (0x70...0x7B).contains(vk) {
-            eatenFnKeyCode = event.keyCode
-        }
+        if consumed && !hostShortcut && (0x70...0x7B).contains(vk) { eatenFnKeyCode = event.keyCode }
     }
 
     private func handleKeyUp(_ event: NSEvent, client sender: Any!) -> Bool {
@@ -429,35 +290,22 @@ public class InputController: IMKInputController {
         return true
     }
 
-    // MARK: - 系统输入菜单 (点击菜单栏输入源图标弹出)
-
-    /// IMKit 在「文本输入菜单」需要绘制时调用 (每次打开都会问一次, 故可动态反映当前状态)。
-    /// 返回的菜单项会被系统追加到输入源列表下方 —— 这是标准 Mac 输入法的菜单接入方式
-    /// (Rime/Squirrel、搜狗等同此), 复用与候选框右键、菜单栏指示器完全一致的统一菜单树。
-    ///
-    /// 派发: 系统输入菜单由 IMK 在另一上下文绘制, 选中项经 doCommandBySelector 回到本进程,
-    /// 故菜单项 target=nil + action=imkMenuCommand:, 菜单 id 经 NSMenuItem.tag 回传。
     public override func menu() -> NSMenu! {
         guard let items = CandidatePanelHost.shared.unifiedMenuItems(), !items.isEmpty else {
             return imkFallbackMenu()
         }
-        // IMK 对嵌套子菜单的叶子回传的是子菜单首项的 tag, 故拍平为顶层带「父·」前缀的项, 各项 tag
-        // 即真实菜单 id。候选框右键 / 菜单栏指示器走进程内投递, 仍用原始嵌套树。
         return imkMenuBuilder.build(flattenForIMK(items), dispatch: .imkCommand(action: #selector(imkMenuCommand(_:))))
     }
 
-    /// 把统一菜单树拍平供 IMK 输入源菜单用：子菜单父项的子项提升到顶层，标签加「父·」前缀；
-    /// 分隔线原样保留。递归处理多级子菜单。
     private func flattenForIMK(_ items: [MenuItemData], prefix: String = "") -> [MenuItemData] {
         var out: [MenuItemData] = []
         for it in items {
+            let label = prefix.isEmpty ? it.label : "\(prefix)·\(it.label)"
             if !it.children.isEmpty {
-                let childPrefix = prefix.isEmpty ? it.label : "\(prefix)·\(it.label)"
-                out.append(contentsOf: flattenForIMK(it.children, prefix: childPrefix))
+                out.append(contentsOf: flattenForIMK(it.children, prefix: label))
             } else if it.separator {
                 out.append(it)
             } else {
-                let label = prefix.isEmpty ? it.label : "\(prefix)·\(it.label)"
                 out.append(MenuItemData(id: it.id, label: label, separator: false,
                                         checked: it.checked, disabled: it.disabled, children: []))
             }
@@ -465,16 +313,12 @@ public class InputController: IMKInputController {
         return out
     }
 
-    /// 统一菜单项被选中: IMK 经 doCommandBySelector 调用本方法, sender 是 infoDictionary
-    /// (含 kIMKCommandMenuItemName = 被点的 NSMenuItem)。读其 tag (统一菜单 id) 回发
-    /// CmdMenuAction 由服务端派发, 与其它两处菜单同一路径。
     @objc public func imkMenuCommand(_ sender: Any!) {
         guard let info = sender as? NSDictionary,
               let item = info[kIMKCommandMenuItemName as Any] as? NSMenuItem else { return }
         CandidatePanelHost.shared.sendMenuAction(item.tag)
     }
 
-    /// 服务不可达时的兜底菜单: 仅「设置…」(直接拉起设置应用, 不依赖服务)。避免空菜单。
     private func imkFallbackMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -490,145 +334,87 @@ public class InputController: IMKInputController {
 
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event else { return false }
-
-        // 记录当前焦点 client + 把自己登记为 active responder, 让鼠标选词的
-        // push 通道 commit (CandidatePanelHost 收到) 能路由回这个文本框。
-        if let imkClient = sender as? (IMKTextInput & NSObjectProtocol) {
-            currentClient = imkClient
-        }
+        if let imkClient = sender as? (IMKTextInput & NSObjectProtocol) { currentClient = imkClient }
         CandidatePanelHost.shared.activeResponder = self
 
-        // 先检测系统安全输入状态翻转 (false <-> true): 同一浏览器/Electron webview 内切入
-        // 密码框不触发 activateServer, 必须在早退前补发带 IS_PASSWORD 位的 FocusGained 通知服务端。
         syncSecureInputIfChanged()
-
-        // 密码框 / Secure Event Input 立即本地放行，绝不经 UDS 发送明文按键。
         if IsSecureEventInputEnabled() {
             pendingModVK = nil
             if !composition.isEmpty {
-                let imkClient = (sender as? IMKTextInput) ?? currentClient
-                let adapter = imkClient.map { IMKClientAdapter(imkClient: $0, controller: self) }
+                let adapter = ((sender as? IMKTextInput) ?? currentClient).map { IMKClientAdapter(imkClient: $0, controller: self) }
                 router.applyClearComposition(client: adapter)
             }
             return false
         }
 
-        // 修饰键变化 (Shift tap 检测), 不消费事件本身。
-        if event.type == .flagsChanged {
-            return handleFlagsChanged(event, client: sender)
-        }
-        if event.type == .keyUp {
-            return handleKeyUp(event, client: sender)
-        }
+        if event.type == .flagsChanged { return handleFlagsChanged(event, client: sender) }
+        if event.type == .keyUp { return handleKeyUp(event, client: sender) }
         guard event.type == .keyDown else { return false }
-        // 任意真实按键出现 → 取消当前 Shift tap 判定 (Shift+X 不算 tap)。
-        pendingModVK = nil
-        pendingModSawOther = true
+        pendingModVK = nil; pendingModSawOther = true
 
-        // 无组字时的宿主快捷键 (⌘/⌃/⌥ + 键): 直接进程内放行, 零 UDS 往返。
         let hostShortcut = KeyHandler.isHostShortcut(event.modifierFlags)
-        if composition.isEmpty && hostShortcut {
-            return passThroughToHost(event)
-        }
+        if composition.isEmpty && hostShortcut { return passThroughToHost(event) }
 
         guard ensureConnected(), let bridge = bridge else {
-            NSLog("TigerMixedIME[handle] bridge not connected (重连失败), pass through")
+            NSLog("TigerMixedIME[handle] bridge not connected, pass through")
             return passThroughToHost(event)
         }
 
         keySeq &+= 1
-        // prevChar 取自本端记账 (macOS 无现读文档通路), 供服务端判「数字后智能标点」。
-        // 必须在处理本键之前取: 本键的响应回来后 tracker 就被更新成新的光标前字符了。
-        guard let frame = KeyHandler.encodeKeyEvent(event, seq: keySeq,
-                                                    prevChar: router.digitTracker.prevChar) else {
-            // VK 未映射 → 这一键 IMKit 自行透传给宿主, 同样要记账。
+        guard let frame = KeyHandler.encodeKeyEvent(event, seq: keySeq, prevChar: router.digitTracker.prevChar) else {
             return passThroughToHost(event)
         }
-
-        // 注: 不在 sendAndApply 前提前查 caret!
-        // Chrome / Electron / Terminal 在无 marked text 时查 attributes(forCharacterIndex:) 返回零矩形,
-        // 提前查询既在每次空闲按键上制造 3 次跨进程 IMK IPC + 1 次 UDS 往返风暴, 又会让首帧候选闪在鼠标处;
-        // sendAndApply 在 setMarkedText 落定后立即查询真实组字光标。
 
         do {
             let consumed = try sendAndApply(frame, on: bridge, sender: sender, hostShortcut: hostShortcut)
             noteEatenFnKey(event, consumed: consumed, hostShortcut: hostShortcut)
             return consumed ? true : passThroughToHost(event)
         } catch {
-            // 服务重启后这条连接已死 (EPIPE / EOF): 重连并用新连接重试当前键一次, 第一个键
-            // 就自愈、不丢字。重连或重试仍失败才透传, 下一键再试。
-            NSLog("TigerMixedIME[handle] bridge io error: \(error), 重连后重试本键")
+            NSLog("TigerMixedIME[handle] bridge io error: \(error), reconnecting")
             reconnect()
-            // 超时 = 服务卡住而非连接陈旧, 重试只会再等一轮。
             if error as? IPCError == .timeout { return passThroughToHost(event) }
-            // 注意: 上方 guard 把属性 bridge 遮蔽为非可选局部量, 这里须取重连后的 self.bridge。
             guard let fresh = self.bridge else { return passThroughToHost(event) }
             do {
                 let consumed = try sendAndApply(frame, on: fresh, sender: sender, hostShortcut: hostShortcut)
                 noteEatenFnKey(event, consumed: consumed, hostShortcut: hostShortcut)
                 return consumed ? true : passThroughToHost(event)
             } catch {
-                NSLog("TigerMixedIME[handle] 重连后重试仍失败: \(error)")
+                NSLog("TigerMixedIME[handle] retry failed: \(error)")
                 return passThroughToHost(event)
             }
         }
     }
 
-    /// 本键最终交回宿主: 记账后返回 false (handle 的「未消费」)。
-    ///
-    /// 宿主拿这一键改文档, 我们看不见结果, 只能按「这一键产出什么」推断光标前字符
-    /// (见 [`SmartPunctDigitTracker`])。每一条透传出口都要走这里, 漏一条就是某种情形下
-    /// 数字后的标点仍出中文。
-    ///
-    /// 上屏侧 (经引擎写进文档的文本) 由 `BridgeResponseRouter.insertCommitted` 记, 两侧成对。
     @discardableResult
     private func passThroughToHost(_ event: NSEvent) -> Bool {
         let (vk, mods) = KeyHandler.resolveLayoutVK(
-            keyCode: event.keyCode,
-            modifierFlags: event.modifierFlags,
-            characters: KeyHandler.layoutCharacters(for: event),
-            charactersIgnoringModifiers: nil)
+            keyCode: event.keyCode, modifierFlags: event.modifierFlags,
+            characters: KeyHandler.layoutCharacters(for: event), charactersIgnoringModifiers: nil)
         router.digitTracker.noteKeyPassthrough(vk: vk, modifiers: mods)
         return false
     }
 
-    /// 在指定连接上发一帧、读响应并应用; composition 非空时上报 caret。
-    /// 抽出供 handle 的「首发 + 重连重试」两条路径共用。
     private func sendAndApply(_ frame: Data, on bridge: BridgeClient, sender: Any?,
                               hostShortcut: Bool = false) throws -> Bool {
         resyncFocusIfNeeded()
         try bridge.send(frame)
-        let resp = try bridge.readFrame()
-        let consumed = applyResponse(resp, sender: sender, hostShortcut: hostShortcut)
-        // composition 启动/更新后上报当前 caret 屏幕位置, 让候选框/Toast/光标跟随有正确锚点。
-        // 仅在 marked text 非空时发。
-        if !composition.isEmpty {
-            sendCaretUpdateIfAvailable(client: sender as? IMKTextInput)
-        }
+        let consumed = applyResponse(try bridge.readFrame(), sender: sender, hostShortcut: hostShortcut)
+        if !composition.isEmpty { sendCaretUpdateIfAvailable(client: sender as? IMKTextInput) }
         return consumed
     }
 
     // MARK: - Caret update
 
     private static func isValidCaretRect(_ rect: NSRect) -> Bool {
-        guard rect.origin.x.isFinite,
-              rect.origin.y.isFinite,
-              rect.size.width.isFinite,
-              rect.size.height.isFinite else {
-            return false
-        }
-        if rect.size.height <= 0 { return false }
-        if rect.origin.x == 0 && rect.origin.y == 0 && rect.size.width == 0 { return false }
-        return true
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              rect.size.height > 0 else { return false }
+        return !(rect.origin.x == 0 && rect.origin.y == 0 && rect.size.width == 0)
     }
 
-    /// 从 IMKTextInput 拿 caret 屏幕坐标, 转换为 wire top-left 坐标后发 CmdCaretUpdate.
-    /// 不抛错, 失败仅 log.
     internal func sendCaretUpdateIfAvailable(client: IMKTextInput?) {
         guard let client = client, let bridge = bridge, bridge.isConnected else { return }
 
-        // 优先取真实组字末尾 (markedRange.location + markedRange.length), 其次回退 markedRange.location、0,
-        // 最终兜底鼠标位置。把 height <= 0 或 (0, 0, 0, h) 占位矩形一律视作无效。
         var rect = NSRect.zero
         let markedRange = client.markedRange()
         let primaryLoc: Int
@@ -639,52 +425,37 @@ public class InputController: IMKInputController {
             primaryLoc = sel.location != NSNotFound ? sel.location : 0
         }
         _ = client.attributes(forCharacterIndex: primaryLoc, lineHeightRectangle: &rect)
-
-        // 备用 1: 部分宿主不接受 markedRange 右边界 (location + length), 改试 markedRange.location。
-        if !Self.isValidCaretRect(rect),
-           markedRange.location != NSNotFound,
-           markedRange.location != primaryLoc {
+        if !Self.isValidCaretRect(rect), markedRange.location != NSNotFound, markedRange.location != primaryLoc {
             rect = .zero
             _ = client.attributes(forCharacterIndex: markedRange.location, lineHeightRectangle: &rect)
         }
-        // 备用 2: 部分 app 仅支持 index=0 查询（如某些 NSTextField 实现）。
         if !Self.isValidCaretRect(rect), primaryLoc != 0, markedRange.location != 0 {
             rect = .zero
             _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
         }
-        // 备用 3: attributes API 完全不可用时，用鼠标光标位置近似 caret 位置。
         if !Self.isValidCaretRect(rect) {
-            let mouse = NSEvent.mouseLocation  // Cocoa bottom-left 屏幕坐标
+            let mouse = NSEvent.mouseLocation
             rect = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 16)
         }
 
-        // 参照屏必须与浮窗落位那边同源（`PanelGeometry.referenceScreen`，带菜单栏的主屏），
-        // 否则两屏高度不同时会变成候选窗相对光标的垂直偏移。
         let screenHeight = PanelGeometry.referenceHeight
         guard screenHeight > 0 else { return }
-
         let (x, y, h) = CaretCoords.caretRectToWire(rect, screenHeight: screenHeight)
-        let frame = BinaryCodec.encodeCaretUpdateFrame(x: x, y: y, height: h)
         do {
-            try bridge.send(frame)
-            _ = try bridge.readFrame()   // 服务端一律返 ack，必须读掉避免堆积
+            try bridge.send(BinaryCodec.encodeCaretUpdateFrame(x: x, y: y, height: h))
+            _ = try bridge.readFrame()
         } catch {
             NSLog("TigerMixedIME[caretUpdate] send/read error: \(error)")
         }
     }
 
-    // MARK: - Response routing
+    // MARK: - Response routing & IMKit adapter
 
-    /// 把服务端返回的 bridge 帧路由到 IMKTextInput 协议方法. 委托给 BridgeResponseRouter
-    /// (在 WindInputKit 里, 不依赖 IMKit, 便于 swift test 用 mock 驱动).
     internal func applyResponse(_ frame: Frame, sender: Any?, hostShortcut: Bool = false) -> Bool {
-        let imkClient = sender as? IMKTextInput
-        let adapter = imkClient.map { IMKClientAdapter(imkClient: $0, controller: self) }
+        let adapter = (sender as? IMKTextInput).map { IMKClientAdapter(imkClient: $0, controller: self) }
         return router.apply(frame, to: adapter, hostShortcut: hostShortcut)
     }
 
-    /// 应用 push 通道帧 (鼠标选词的 commit/composition 异步到达, 非 KeyEvent 同步响应)。
-    /// 路由到当前焦点 client。在主线程调用 (CandidatePanelHost 已 dispatch)。
     public func applyPushResponse(_ frame: Frame) {
         guard !IsSecureEventInputEnabled() else { return }
         guard let client = currentClient else {
@@ -692,19 +463,11 @@ public class InputController: IMKInputController {
             return
         }
         _ = router.apply(frame, to: IMKClientAdapter(imkClient: client, controller: self))
-        if !composition.isEmpty {
-            sendCaretUpdateIfAvailable(client: client)
-        }
+        if !composition.isEmpty { sendCaretUpdateIfAvailable(client: client) }
     }
 
-    // MARK: - IMKit Adapter (把 IMKTextInput 桥接到 TextInputClient)
-
-    /// IMKTextInput → TextInputClient 的适配器, 让 BridgeResponseRouter (在
-    /// WindInputKit 不依赖 IMKit 的子库里) 也能调到 IMKit 真客户端.
     private final class IMKClientAdapter: TextInputClient {
         let imkClient: IMKTextInput
-        /// 弱持: adapter 是每次响应现造的短命对象, 强持会与 controller 成环。
-        /// 仅用于取 `markForStyle:atRange:`; 取不到时 `MarkedTextAttributes` 自行兜底。
         private weak var controller: IMKInputController?
 
         init(imkClient: IMKTextInput, controller: IMKInputController?) {
@@ -716,30 +479,14 @@ public class InputController: IMKInputController {
             imkClient.insertText(text, replacementRange: replacementRange)
         }
 
-        /// # 必须传 NSAttributedString, 不能传裸 String
-        ///
-        /// 传裸 String 时 IMKit 会替我们合成默认分句 (整串) 并把转发给宿主的
-        /// `selectedRange` 覆写成 `{0, 全长}`, 宿主把组合内光标画在最前面。现象、真机判据
-        /// (改完须复验) 与影响面见 `MarkedTextAttributes` 的文件头注释。
         func setMarkedText(_ text: String, selectionRange: NSRange, replacementRange: NSRange) {
             imkClient.setMarkedText(Self.markedText(text, controller: controller),
-                                    selectionRange: selectionRange,
-                                    replacementRange: replacementRange)
+                                    selectionRange: selectionRange, replacementRange: replacementRange)
         }
 
-        /// 组合串 → 带分句属性的 NSAttributedString。
-        ///
-        /// 样式取 `kTSMHiliteRawText`(未转换文本: 细下划线、不反白) 而非
-        /// `kTSMHiliteSelectedRawText`(整段反白) —— 后者是鼠须管那种「整串高亮」的观感,
-        /// 我们要的是系统拼音那种「下划线 + 光标跟随」。
-        private static func markedText(_ text: String,
-                                       controller: IMKInputController?) -> NSAttributedString {
+        private static func markedText(_ text: String, controller: IMKInputController?) -> NSAttributedString {
             let full = NSRange(location: 0, length: (text as NSString).length)
-            // 空串 = 清除组合。此时无分句可言, 属性反而可能让宿主多走一遍无谓的重排。
             guard full.length > 0 else { return NSAttributedString(string: text) }
-            // `markForStyle:` 返回 [AnyHashable: Any], 逐项转 key 而不是整体 `as?`:
-            // 整体转换失败时会静默得到 nil, 于是丢掉系统按主题算好的样式、只剩兜底,
-            // 而这种退化在界面上看不出来。逐项转则至少保住能转的那些。
             var base: [NSAttributedString.Key: Any] = [:]
             if let raw = controller?.mark(forStyle: Int(kTSMHiliteRawText), at: full) {
                 for (key, value) in raw {
@@ -747,45 +494,32 @@ public class InputController: IMKInputController {
                     base[NSAttributedString.Key(name)] = value
                 }
             }
-            return NSAttributedString(string: text,
-                                      attributes: MarkedTextAttributes.ensureClauseSegment(base))
+            return NSAttributedString(string: text, attributes: MarkedTextAttributes.ensureClauseSegment(base))
         }
     }
 
     // MARK: - Reconnect
 
-    /// 确保 bridge 已连接; 未连/断开则尝试 (重)连, 返回是否已连。
-    ///
-    /// 控制器可能在服务 socket 就绪前创建 (装完首次激活、登录时与服务 LaunchAgent 并发),
-    /// init() 那次连接失败后该实例就一直直通英文; 在 activate/handle 入口懒重连让同一实例
-    /// 自愈。已连时是廉价 no-op。
     @discardableResult
     private func ensureConnected() -> Bool {
         if let b = bridge, b.isConnected { return true }
-        bridge?.close()
-        needsFocusResync = true
-        do {
-            bridge = try BridgeClient(socketPath: BridgeEndpoints.requestSocket, ioTimeoutMs: Self.requestIOTimeoutMs)
-            NSLog("TigerMixedIME[ensureConnected] bridge (重)连成功")
-            return true
-        } catch {
-            bridge = nil
-            return false
-        }
+        return reconnect()
     }
 
-    private func reconnect() {
+    @discardableResult
+    private func reconnect() -> Bool {
         bridge?.close()
         bridge = nil
         needsFocusResync = true
         do {
             bridge = try BridgeClient(socketPath: BridgeEndpoints.requestSocket, ioTimeoutMs: Self.requestIOTimeoutMs)
-            NSLog("TigerMixedIME[reconnect] bridge reconnected")
+            NSLog("TigerMixedIME[reconnect] bridge connected")
+            return true
         } catch {
             NSLog("TigerMixedIME[reconnect] still down: \(error)")
+            return false
         }
     }
 }
 
-// PushResponder: 让 CandidatePanelHost 能把 push 通道 commit 路由到此 controller。
 extension InputController: PushResponder {}

@@ -1,64 +1,48 @@
 import XCTest
 @testable import WindInputKit
 
-/// 数字后智能标点的备用 prevChar 通路单测。
-///
-/// 语义对齐 Windows `_DigitCharFromVk` / `_TrackCommittedTextForSmartPunct`
-/// （见 wind_tsf/include/KeyEventSink.h）：记「已落进文档、光标紧邻的那个字符」，
-/// 是 ASCII 数字则记、否则清零。
 final class SmartPunctDigitTrackerTests: XCTestCase {
-
-    // MARK: - 按键侧记录点
 
     func testPassthroughMainDigit_Recorded() {
         let t = SmartPunctDigitTracker()
-        t.noteKeyPassthrough(vk: 0x33, modifiers: 0)   // '3'
+        t.noteKeyPassthrough(vk: 0x33, modifiers: 0)
         XCTAssertEqual(t.prevChar, 0x33)
     }
 
     func testPassthroughNumpadDigit_Recorded() {
         let t = SmartPunctDigitTracker()
-        t.noteKeyPassthrough(vk: 0x63, modifiers: 0)   // VK_NUMPAD3
-        XCTAssertEqual(t.prevChar, 0x33, "小键盘数字须折算成 ASCII '3'")
+        t.noteKeyPassthrough(vk: 0x63, modifiers: 0)
+        XCTAssertEqual(t.prevChar, 0x33)
     }
 
     func testPassthroughShiftDigit_NotRecorded() {
         let t = SmartPunctDigitTracker()
-        t.noteKeyPassthrough(vk: 0x33, modifiers: 0x0001)  // Shift+3 = '#'
+        t.noteKeyPassthrough(vk: 0x33, modifiers: 0x0001)
         XCTAssertEqual(t.prevChar, 0)
     }
 
     func testPassthroughNonDigit_Clears() {
         let t = SmartPunctDigitTracker()
         t.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        t.noteKeyPassthrough(vk: 0x41, modifiers: 0)   // 'A'
+        t.noteKeyPassthrough(vk: 0x41, modifiers: 0)
         XCTAssertEqual(t.prevChar, 0)
     }
 
-    /// 用户要的语义：删掉数字后再打标点，应回落中文标点。
-    /// 退格透传即「非数字键」，天然清零 —— 不为它写特判。
     func testPassthroughBackspace_Clears() {
         let t = SmartPunctDigitTracker()
         t.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        t.noteKeyPassthrough(vk: 0x08, modifiers: 0)   // VK_BACK
+        t.noteKeyPassthrough(vk: 0x08, modifiers: 0)
         XCTAssertEqual(t.prevChar, 0)
     }
 
-    /// ⌘/⌃/⌥ + 数字**不进文档**（⌘2 切标签页、⌃3 切桌面…）。IMKit 把这类键也交给
-    /// `handle`，服务端未命中热键时照样回 PassThrough，于是它会走到记录点——记了就是
-    /// 一个幻影数字，随后打标点错出半角。Windows 侧没这条守卫是因为 TSF 的
-    /// `OnTestKeyDown` 在记录点之前就滤掉了这类键，IMKit 不滤。
     func testPassthroughCommandDigit_NotRecorded() {
         let t = SmartPunctDigitTracker()
-        t.noteKeyPassthrough(vk: 0x32, modifiers: 0x0008)   // ⌘2
-        XCTAssertEqual(t.prevChar, 0)
-        t.noteKeyPassthrough(vk: 0x33, modifiers: 0x0002)   // ⌃3
-        XCTAssertEqual(t.prevChar, 0)
-        t.noteKeyPassthrough(vk: 0x62, modifiers: 0x0004)   // ⌥ + 小键盘2
-        XCTAssertEqual(t.prevChar, 0)
+        let cases: [(UInt32, UInt32)] = [(0x32, 0x0008), (0x33, 0x0002), (0x62, 0x0004)]
+        for (vk, mod) in cases {
+            t.noteKeyPassthrough(vk: vk, modifiers: mod)
+            XCTAssertEqual(t.prevChar, 0)
+        }
     }
-
-    // MARK: - 上屏侧记录点
 
     func testCommittedTextEndingInDigit_Recorded() {
         let t = SmartPunctDigitTracker()
@@ -73,7 +57,6 @@ final class SmartPunctDigitTrackerTests: XCTestCase {
         XCTAssertEqual(t.prevChar, 0)
     }
 
-    /// 全角数字刻意不记：服务端只认 ASCII 0x30-0x39，记了也不命中，徒增误判面。
     func testCommittedFullWidthDigit_Clears() {
         let t = SmartPunctDigitTracker()
         t.noteKeyPassthrough(vk: 0x33, modifiers: 0)
@@ -81,7 +64,6 @@ final class SmartPunctDigitTrackerTests: XCTestCase {
         XCTAssertEqual(t.prevChar, 0)
     }
 
-    /// 空文本没有东西写进文档，光标前是什么并没有改变 → 不动状态。
     func testCommittedEmptyText_KeepsState() {
         let t = SmartPunctDigitTracker()
         t.noteKeyPassthrough(vk: 0x33, modifiers: 0)
@@ -96,44 +78,30 @@ final class SmartPunctDigitTrackerTests: XCTestCase {
         XCTAssertEqual(t.prevChar, 0)
     }
 
-    // MARK: - 与 router 的联动
-
     func testRouterCommitText_UpdatesTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
+        let r = BridgeResponseRouter(); let mock = BridgeResponseRouterTests.MockClient()
         r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        r.applyCommitText(BinaryCodec.CommitTextPayload(flags: 0, text: "好", newComposition: ""),
-                          client: mock)
-        XCTAssertEqual(r.digitTracker.prevChar, 0, "上屏汉字后不该再继承数字状态")
-    }
-
-    /// 组字中光标前是编码末位，不再是先前那个数字。
-    func testRouterUpdateComposition_ClearsTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        r.applyUpdateComposition(BinaryCodec.UpdateCompositionPayload(caretPos: 2, text: "wo"),
-                                 client: mock)
+        r.applyCommitText(.init(flags: 0, text: "好", newComposition: ""), client: mock)
         XCTAssertEqual(r.digitTracker.prevChar, 0)
     }
 
-    /// 组字中把光标移到编码串**中间**：串尾那个字符不再是光标前字符。码表方案可以把
-    /// `0-9` 配成码元（`a-z0-9` 打 `Win10`），所以这不是纯理论。拿不准就清零。
-    func testRouterMarkedTextCaretNotAtEnd_ClearsTracker() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
+    func testRouterUpdateComposition_ClearsTracker() {
+        let r = BridgeResponseRouter(); let mock = BridgeResponseRouterTests.MockClient()
         r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
-        // caretPos=1，串是 "10"：光标在 '1' 之后、'0' 之前，串尾的 '0' 不是光标前字符。
-        r.applyUpdateComposition(BinaryCodec.UpdateCompositionPayload(caretPos: 1, text: "10"),
-                                 client: mock)
+        r.applyUpdateComposition(.init(caretPos: 2, text: "wo"), client: mock)
+        XCTAssertEqual(r.digitTracker.prevChar, 0)
+    }
+
+    func testRouterMarkedTextCaretNotAtEnd_ClearsTracker() {
+        let r = BridgeResponseRouter(); let mock = BridgeResponseRouterTests.MockClient()
+        r.digitTracker.noteKeyPassthrough(vk: 0x33, modifiers: 0)
+        r.applyUpdateComposition(.init(caretPos: 1, text: "10"), client: mock)
         XCTAssertEqual(r.digitTracker.prevChar, 0)
     }
 
     func testRouterCommitText_DigitTail_Recorded() {
-        let r = BridgeResponseRouter()
-        let mock = BridgeResponseRouterTests.MockClient()
-        r.applyCommitText(BinaryCodec.CommitTextPayload(flags: 0, text: "第7", newComposition: ""),
-                          client: mock)
+        let r = BridgeResponseRouter(); let mock = BridgeResponseRouterTests.MockClient()
+        r.applyCommitText(.init(flags: 0, text: "第7", newComposition: ""), client: mock)
         XCTAssertEqual(r.digitTracker.prevChar, 0x37)
     }
 }

@@ -21,7 +21,7 @@ use wind_bridge::handler::{
 use wind_bridge::push::PushServer;
 #[cfg(any(windows, test))]
 use wind_ipc::codec::encode_custom_en_punct_value;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use wind_ipc::codec::{NativePanelCandidate, NativePanelData, encode_native_panel};
 use wind_ipc::codec::{
     MenuNode, encode_clear_composition, encode_commit_text, encode_menu_show, encode_state_push,
@@ -1076,7 +1076,7 @@ impl TigerCoordinator {
             .collect()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     fn build_native_panel_data(
         preedit: &str,

@@ -1,62 +1,32 @@
-//! wind-ui: UI 渲染层（tiny-skia 渲染、Layered Window、多种窗口类型）
-//!
-//! Modified 2026-12-14 for tiger-mixed-ime: add safe Windows registry helpers
-//! (`detect_windows_dark_mode` and `read_windows_install_dir`) and shutdown signal hook.
-//!
-//! 与 Go 版本 `wind_input/internal/ui/` 对齐。
-//!
-//! # 跨平台与测试边界
-//!
-//! 本 crate 在非 Windows 平台（Linux/macOS）以 mock 编译，便于在 Linux 上跑测试。
-//! 但并非所有逻辑在 Linux 都是“真实”验证——按可测性分三类：
-//!
-//! - **跨平台真实**（Linux 测试 == Windows 行为）：[`view`] 的盒模型布局
-//!   （measure/arrange/collect_hits）与形状绘制（fill_rounded/circle/ring/shadow，
-//!   基于纯 Rust 的 tiny-skia 光栅化）、[`debounce`]、[`image_cache`]。
-//! - **mock 近似**（Linux 可测但数值是占位）：[`text::dwrite`] 的文本测量在非 Windows
-//!   返回 `字符数 × 字号 × 0.6` 的等宽近似；真实字形宽度需 Windows + DirectWrite。
-//!   含文本的布局测试因此 gate 到 `not(windows)`，以 mock 的确定尺寸做精确断言。
-//! - **仅占位、Linux 测不到真实行为**（必须 Windows 回归）：[`window`] 的 Layered Window
-//!   （UpdateLayeredWindow/消息分发）、[`text::dwrite`] 的实际字形渲染、popup_menu 剪贴板、
-//!   manager 的 Win32 消息泵。这些在非 Windows 是空实现，其测试仅验证 mock 的 API 契约。
+//! wind-ui: 桌面 UI 渲染层（tiny-skia 渲染、Layered Window、宿主浮层与平台系统钩子）。
 
 pub mod candidate_window;
 pub mod dpi;
-/// HostRender（Windows）的带内自绘菜单：像素写进宿主 band 里的菜单窗口 SHM，指针由本进程轮询。
 mod host_menu;
-/// 语言栏图标（Windows TSF 输入指示器）的离屏渲染。
-///
-/// 渲染逻辑本身平台无关（几何绘制 + 蒙版合成），故不整模块 cfg——非 Windows 上
-/// 文本后端是 mock，字形部分为空，但核心布局与合成逻辑仍可被 CI 的 Linux test job 覆盖。
 pub mod langbar_icon;
 pub mod manager;
-/// macOS 外部宿主 forwarder：把 UiCommand 光栅化进 POSIX SHM + push 推帧给 `.app`。
 #[cfg(ext_presenter)]
 pub mod manager_macos;
-/// macOS 外部宿主的自绘菜单（复用 `popup_menu`，像素 → `CMD_OVERLAY_FRAME`，指针事件由宿主报来）。
 #[cfg(ext_presenter)]
 mod menu_host;
-/// macOS 外部宿主的光栅浮层（Toast → `CMD_OVERLAY_FRAME`）。
 #[cfg(ext_presenter)]
 mod overlay_host;
 pub mod popup_menu;
 pub mod sys;
-/// macOS 系统明暗变更监听与主线程 CFRunLoop。对位 Windows 消息泵里的 `WM_SETTINGCHANGE`。
 #[cfg(target_os = "macos")]
 pub mod system_theme_macos;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 pub mod text;
 pub mod toast;
 pub mod view;
-/// UI 线程唤醒原语：消息循环据此「睡到有事发生」，取代原先的固定周期轮询。
 pub mod wake;
 pub mod window;
 
 pub use manager::UiManager;
 
-/// Install an OS termination handler (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; `WM_ENDSESSION`,
-/// `WM_CLOSE`, `SetConsoleCtrlHandler`, and a hidden `TigerWindServiceCtrl[_dev]` control window
-/// on Windows) that runs `on_flush` synchronously before signaling `shutdown_tx` so safe-only
-/// callers (such as `tiger-wind-service`) flush SQLite WAL before Windows terminates the process.
+/// Install OS termination handler (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; `WM_ENDSESSION`, `WM_CLOSE`,
+/// `SetConsoleCtrlHandler`, and hidden `TigerWindServiceCtrl[_dev]` control window on Windows).
 pub fn install_shutdown_signal_handler_with_flush(
     shutdown_tx: std::sync::mpsc::Sender<()>,
     on_flush: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -67,7 +37,6 @@ pub fn install_shutdown_signal_handler_with_flush(
         let _ = dev;
         use std::sync::Once;
         use std::sync::atomic::{AtomicI32, Ordering};
-
         static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
         static ONCE: Once = Once::new();
 
@@ -75,24 +44,18 @@ pub fn install_shutdown_signal_handler_with_flush(
             let fd = WRITE_FD.load(Ordering::Relaxed);
             if fd >= 0 {
                 let byte = [1u8; 1];
-                unsafe {
-                    let _ = libc::write(fd, byte.as_ptr().cast(), 1);
-                }
+                unsafe { let _ = libc::write(fd, byte.as_ptr().cast(), 1); }
             }
         }
 
         ONCE.call_once(move || unsafe {
             let mut fds = [-1i32; 2];
-            if libc::pipe(fds.as_mut_ptr()) != 0 {
-                return;
-            }
+            if libc::pipe(fds.as_mut_ptr()) != 0 { return; }
             let (rfd, wfd) = (fds[0], fds[1]);
             let _ = libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC);
             let _ = libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
             let flags = libc::fcntl(wfd, libc::F_GETFL);
-            if flags >= 0 {
-                let _ = libc::fcntl(wfd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
+            if flags >= 0 { let _ = libc::fcntl(wfd, libc::F_SETFL, flags | libc::O_NONBLOCK); }
             WRITE_FD.store(wfd, Ordering::Release);
 
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -103,28 +66,20 @@ pub fn install_shutdown_signal_handler_with_flush(
                 let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
             }
 
-            let _ = std::thread::Builder::new()
-                .name("tiger-signal-waiter".into())
-                .spawn(move || {
-                    let mut buf = [0u8; 1];
-                    loop {
-                        let n = libc::read(rfd, buf.as_mut_ptr().cast(), 1);
-                        if n > 0 {
-                            if let Some(ref flush) = on_flush {
-                                flush();
-                            }
-                            let _ = shutdown_tx.send(());
-                            break;
-                        }
-                        if n == 0 {
-                            break;
-                        }
-                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                        {
-                            break;
-                        }
+            let _ = std::thread::Builder::new().name("tiger-signal-waiter".into()).spawn(move || {
+                let mut buf = [0u8; 1];
+                loop {
+                    let n = libc::read(rfd, buf.as_mut_ptr().cast(), 1);
+                    if n > 0 {
+                        if let Some(ref flush) = on_flush { flush(); }
+                        let _ = shutdown_tx.send(());
+                        break;
                     }
-                });
+                    if n == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+            });
         });
     }
     #[cfg(windows)]
@@ -140,154 +95,91 @@ pub fn install_shutdown_signal_handler_with_flush(
             WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
         };
         use windows::core::PCWSTR;
-
         static WIN_CTRL_ONCE: Once = Once::new();
 
         window::set_session_end_hook(Box::new(move || {
-            if let Some(ref flush) = on_flush {
-                flush();
-            }
+            if let Some(ref flush) = on_flush { flush(); }
             let _ = shutdown_tx.send(());
         }));
-
-        unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> BOOL {
+        unsafe extern "system" fn on_console_ctrl(_: u32) -> BOOL {
             window::run_session_end_hook();
             BOOL(1)
         }
-
-        unsafe extern "system" fn ctrl_wnd_proc(
-            hwnd: HWND,
-            msg: u32,
-            wparam: WPARAM,
-            lparam: LPARAM,
-        ) -> LRESULT {
-            if msg == crate::sys::WM_QUERYENDSESSION {
-                return LRESULT(1);
-            }
+        unsafe extern "system" fn ctrl_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if msg == crate::sys::WM_QUERYENDSESSION { return LRESULT(1); }
             if msg == crate::sys::WM_ENDSESSION && wparam.0 != 0 {
                 window::run_session_end_hook();
                 return LRESULT(0);
             }
             if msg == crate::sys::WM_CLOSE {
                 window::run_session_end_hook();
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                    PostQuitMessage(0);
-                }
+                unsafe { let _ = DestroyWindow(hwnd); PostQuitMessage(0); }
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WIN_CTRL_ONCE.call_once(move || {
-            unsafe {
-                let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true);
-            }
-            let class_name = if dev {
-                "TigerWindServiceCtrl_dev"
-            } else {
-                "TigerWindServiceCtrl"
-            };
-            let _ = std::thread::Builder::new()
-                .name("tiger-ctrl-window".into())
-                .spawn(move || unsafe {
-                    let Ok(instance) = GetModuleHandleW(None) else {
-                        return;
-                    };
-                    let class_wide: Vec<u16> = class_name
-                        .encode_utf16()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    let wc = WNDCLASSEXW {
-                        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                        lpfnWndProc: Some(ctrl_wnd_proc),
-                        hInstance: instance.into(),
-                        hbrBackground: HBRUSH::default(),
-                        lpszMenuName: PCWSTR::null(),
-                        lpszClassName: PCWSTR(class_wide.as_ptr()),
-                        hIcon: HICON::default(),
-                        hIconSm: HICON::default(),
-                        hCursor: HCURSOR::default(),
-                        ..Default::default()
-                    };
-                    RegisterClassExW(&wc);
-                    // Hidden top-level window (NOT HWND_MESSAGE) so FindWindowByClassName,
-                    // taskkill /IM (without /F), and WM_ENDSESSION all reach it directly.
-                    let Ok(_hwnd) = CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        PCWSTR(class_wide.as_ptr()),
-                        PCWSTR(class_wide.as_ptr()),
-                        WS_POPUP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        None,
-                        None,
-                        instance,
-                        None,
-                    ) else {
-                        return;
-                    };
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                });
+            unsafe { let _ = SetConsoleCtrlHandler(Some(on_console_ctrl), true); }
+            let class_name = if dev { "TigerWindServiceCtrl_dev" } else { "TigerWindServiceCtrl" };
+            let _ = std::thread::Builder::new().name("tiger-ctrl-window".into()).spawn(move || unsafe {
+                let Ok(instance) = GetModuleHandleW(None) else { return };
+                let class_wide: Vec<u16> = class_name.encode_utf16().chain(std::iter::once(0)).collect();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(ctrl_wnd_proc),
+                    hInstance: instance.into(),
+                    hbrBackground: HBRUSH::default(),
+                    lpszMenuName: PCWSTR::null(),
+                    lpszClassName: PCWSTR(class_wide.as_ptr()),
+                    hIcon: HICON::default(),
+                    hIconSm: HICON::default(),
+                    hCursor: HCURSOR::default(),
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+                if CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    PCWSTR(class_wide.as_ptr()), PCWSTR(class_wide.as_ptr()),
+                    WS_POPUP, 0, 0, 0, 0, None, None, instance, None,
+                ).is_err() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
         });
     }
 }
 
-/// Install an OS termination handler without a synchronous pre-exit flush callback.
 pub fn install_shutdown_signal_handler(shutdown_tx: std::sync::mpsc::Sender<()>) {
     install_shutdown_signal_handler_with_flush(shutdown_tx, None, false);
 }
 
-/// Read Windows app dark-mode preference from
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
-/// Returns `true` when dark mode is active (`AppsUseLightTheme == 0`), `false` otherwise.
 pub fn detect_windows_dark_mode() -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::ERROR_SUCCESS;
-        use windows::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-        };
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
         use windows::core::PCWSTR;
-
-        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let value_name: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let mut value: u32 = 1;
-        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
+        let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let (mut value, mut size) = (1u32, std::mem::size_of::<u32>() as u32);
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                PCWSTR(value_name.as_ptr()),
-                RRF_RT_REG_DWORD,
-                None,
-                Some((&mut value as *mut u32).cast()),
-                Some(&mut size),
+                HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), PCWSTR(val.as_ptr()),
+                RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size),
             )
         };
-        status == ERROR_SUCCESS && value == 0
+        return status == ERROR_SUCCESS && value == 0;
     }
     #[cfg(not(windows))]
-    {
-        false
-    }
+    false
 }
 
-/// Read `HKLM\Software\TigerMixedIME[Dev]\InstallDir` from the 64-bit registry view on Windows.
-/// Returns `None` on non-Windows platforms or when the key/value is absent or empty.
 pub fn read_windows_install_dir(dev: bool) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
@@ -297,91 +189,31 @@ pub fn read_windows_install_dir(dev: bool) -> Option<std::path::PathBuf> {
             REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
         };
         use windows::core::PCWSTR;
-
-        let subkey_str = if dev {
-            "Software\\TigerMixedIMEDev"
-        } else {
-            "Software\\TigerMixedIME"
-        };
-        let subkey: Vec<u16> = subkey_str
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let value_name: Vec<u16> = "InstallDir"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
+        let subkey: Vec<u16> = (if dev { "Software\\TigerMixedIMEDev\0" } else { "Software\\TigerMixedIME\0" }).encode_utf16().collect();
+        let val: Vec<u16> = "InstallDir\0".encode_utf16().collect();
         let mut hkey = HKEY::default();
-        let open_status = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                KEY_READ | KEY_WOW64_64KEY,
-                &mut hkey,
-            )
-        };
-        if open_status != ERROR_SUCCESS {
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr()), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey) } != ERROR_SUCCESS {
             return None;
         }
-
-        let mut value_type = REG_VALUE_TYPE::default();
-        let mut byte_len: u32 = 0;
-        let probe_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                None,
-                Some(&mut value_type),
-                None,
-                Some(&mut byte_len),
-            )
-        };
-        if probe_status != ERROR_SUCCESS
-            || byte_len < 2
-            || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
-        {
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
+        let (mut vtype, mut blen) = (REG_VALUE_TYPE::default(), 0u32);
+        let ok = unsafe { RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, Some(&mut vtype), None, Some(&mut blen)) } == ERROR_SUCCESS
+            && blen >= 2 && (vtype == REG_SZ || vtype == REG_EXPAND_SZ);
+        if !ok {
+            unsafe { let _ = RegCloseKey(hkey); }
             return None;
         }
-
-        let wide_len = (byte_len as usize).div_ceil(2);
-        let mut buf = vec![0u16; wide_len];
-        let mut actual_bytes = (buf.len() * 2) as u32;
-        let query_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                None,
-                Some(&mut value_type),
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut actual_bytes),
-            )
-        };
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
-        if query_status != ERROR_SUCCESS
-            || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
-        {
+        let mut buf = vec![0u16; (blen as usize).div_ceil(2)];
+        let mut actual = (buf.len() * 2) as u32;
+        let status = unsafe { RegQueryValueExW(hkey, PCWSTR(val.as_ptr()), None, Some(&mut vtype), Some(buf.as_mut_ptr().cast()), Some(&mut actual)) };
+        unsafe { let _ = RegCloseKey(hkey); }
+        if status != ERROR_SUCCESS || (vtype != REG_SZ && vtype != REG_EXPAND_SZ) {
             return None;
         }
-
-        let used_units = (actual_bytes as usize / 2).min(buf.len());
-        let trimmed_units = match buf[..used_units].iter().position(|&c| c == 0) {
-            Some(nul) => &buf[..nul],
-            None => &buf[..used_units],
-        };
-        let path_str = String::from_utf16_lossy(trimmed_units);
-        let cleaned = path_str.trim_end_matches(['\\', '/']);
-        if cleaned.is_empty() {
-            None
-        } else {
-            Some(std::path::PathBuf::from(cleaned))
-        }
+        let used = (actual as usize / 2).min(buf.len());
+        let nul = buf[..used].iter().position(|&c| c == 0).unwrap_or(used);
+        let s = String::from_utf16_lossy(&buf[..nul]);
+        let cleaned = s.trim_end_matches(['\\', '/']);
+        (!cleaned.is_empty()).then(|| std::path::PathBuf::from(cleaned))
     }
     #[cfg(not(windows))]
     {

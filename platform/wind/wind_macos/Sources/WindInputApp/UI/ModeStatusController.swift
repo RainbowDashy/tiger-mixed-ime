@@ -1,31 +1,19 @@
-// Modified 2026-12-14 for tiger-mixed-ime: open user data directory (honoring
-// TIGER_USER_DIR before BridgeEndpoints.runtimeDir/user) instead of WindInput settings app.
 import Cocoa
 import WindInputKit
 
-// ModeStatusController — 菜单栏输入模式指示器 (NSStatusItem)。
-//
-// 接收服务端经 push 通道发来的 CmdModeStatus, 在菜单栏显示紧凑状态标题。
-//
-// 下拉菜单与候选框空白处右键菜单一致: 打开时经 unifiedMenuProvider 同步拉取统一菜单树, 用共享的
-// UnifiedMenuBuilder 构建原生菜单, 点击经 onUnifiedAction 回发 CmdMenuAction; 拉取失败时回退到
-// 只读状态展示 + 设置入口。可见性由服务端 toolbar reducer 驱动, 整个进程一个指示器 (单例)。
+/// Menu-bar mode status item (`NSStatusItem`) sharing the server's unified menu tree.
 public final class ModeStatusController: NSObject, NSMenuDelegate {
     public static let shared = ModeStatusController()
 
-    /// 统一菜单树提供者 (同步向服务端请求, 失败返回 nil)。由 CandidatePanelHost 注入,
-    /// 与候选框空白处右键菜单复用同一 IPC 请求路径。
     public var unifiedMenuProvider: (() -> [MenuItemData]?)?
-    /// 统一菜单项点击回调 (menu item id → CmdMenuAction)。由 CandidatePanelHost 注入。
     public var onUnifiedAction: ((Int) -> Void)?
 
     private var statusItem: NSStatusItem?
     private var latest: ModeStatusPayload?
-    private let menuBuilder = UnifiedMenuBuilder() // 须持有: 作为统一菜单叶子项 target
+    private let menuBuilder = UnifiedMenuBuilder()
 
     private override init() { super.init() }
 
-    /// 应用一帧模式状态 (线程安全, 内部切回主线程操作 AppKit)。
     public func apply(_ p: ModeStatusPayload) {
         if Thread.isMainThread {
             applyMain(p)
@@ -43,7 +31,6 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         let item = ensureItem()
         item.isVisible = true
         item.button?.title = title(for: p)
-        // 菜单内容在打开时经 menuNeedsUpdate 动态构建 (拉取最新统一菜单树), 此处无需重建。
     }
 
     private func ensureItem() -> NSStatusItem {
@@ -51,30 +38,20 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         it.button?.font = NSFont.systemFont(ofSize: 14)
         let menu = NSMenu()
-        menu.delegate = self // 打开时经 menuNeedsUpdate 动态填充
+        menu.delegate = self
         it.menu = menu
         statusItem = it
         return it
     }
 
-    /// 菜单栏紧凑标题: 模式字 + 标点字（大写锁定直接显示 "A"）。
     private func title(for p: ModeStatusPayload) -> String {
-        if p.modeLabel == "A" {
-            return "A"
-        }
+        if p.modeLabel == "A" { return "A" }
         let mode = p.chineseMode ? (p.modeLabel.isEmpty ? "中" : p.modeLabel) : "英"
-        let punct = p.chinesePunct ? "。" : "."
-        return mode + punct
+        return mode + (p.chinesePunct ? "。" : ".")
     }
 
-    // MARK: - NSMenuDelegate
-
-    /// 菜单将要打开: 清空并重建。优先用服务端下发的统一菜单树 (与候选框右键菜单一致);
-    /// 拉取失败 (服务未就绪) 时回退到只读状态展示。
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        // 菜单头显示本变体名 (release: 清风输入法; debug: 清风输入法开发版)。取自 Info.plist
-        // CFBundleDisplayName (app.sh 按变体注入), 让两套指示器一眼可辨。
         let appName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String)
             ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String) ?? "虎码整句输入法"
         let header = NSMenuItem(title: appName, action: nil, keyEquivalent: "")
@@ -89,7 +66,6 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// 兜底只读菜单 (服务不可达时): 当前状态展示 (带勾选) + 数据目录入口。
     private func appendFallbackState(_ menu: NSMenu) {
         let p = latest ?? ModeStatusPayload(
             chineseMode: true, fullWidth: false, chinesePunct: true,
@@ -109,17 +85,8 @@ public final class ModeStatusController: NSObject, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    /// 打开设置应用 (wind_setting.app, Rust + windui)。经 LaunchServices 按 bundleID 查找并启动,
-    /// 已在运行则激活已有窗口 (无参数时; 带深链参数的路径见 openSettings 注释)。
     @objc private func openSettingsMenuAction() { openSettings(arguments: []) }
 
-    /// 打开设置应用, arguments 为原样直通的命令行参数 (深链见
-    /// `BinaryCodec.decodeOpenSettingsArguments`)。空数组 = 默认页。
-    /// 经 LaunchServices 按 bundleID 启动/激活已有实例。线程安全 (切主线程)。
-    ///
-    /// 已在运行时 LaunchServices 不重传 arguments, 只激活窗口; 深链要靠 windui 的单实例转发
-    /// (二次实例把 argv 发给首实例), 故带参数时显式要求新实例 (它把 argv 转给首实例后自行退出)。
-    /// 无参数 (托盘「设置…」) 仍走普通激活, 否则每点一次就多开一个窗口。
     public func openSettings(arguments: [String]) {
         if !Thread.isMainThread {
             DispatchQueue.main.async { [weak self] in self?.openSettings(arguments: arguments) }
