@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tiger_core::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
 use tiger_core::neural::TinyTransformerLm;
 use tiger_core::{AsyncEngineHost, Engine, ModelSelection, Session};
 use tiger_types::{
@@ -83,51 +84,8 @@ fn type_keys(engine: &Engine, sess: &mut Session, keys: &str) -> SessionSnapshot
     snap
 }
 
-fn build_test_tgrnn01_bytes(extra_chars: &[char], lm_bias_overrides: &[(usize, f32)]) -> Vec<u8> {
-    const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
-    let (d_model, kv_dim, d_ff, vocab_size) = (16usize, 8usize, 24usize, SPECIALS.len() + extra_chars.len());
-    let align4 = |b: &mut Vec<u8>| while !b.len().is_multiple_of(4) { b.push(0); };
-    let push_f32 = |b: &mut Vec<u8>, vs: &[f32]| { align4(b); for &v in vs { b.extend_from_slice(&v.to_le_bytes()); } };
-    let push_q = |b: &mut Vec<u8>, r: usize, c: usize| { push_f32(b, &vec![0.0; r]); b.extend(std::iter::repeat_n(0u8, r * c)); };
-
-    let mut buf = vec![0u8; 256];
-    let vocab_offset = buf.len() as u64;
-    for &tok in &SPECIALS { buf.extend_from_slice(&(tok.len() as u16).to_le_bytes()); buf.extend_from_slice(tok.as_bytes()); }
-    for &ch in extra_chars {
-        let mut tmp = [0u8; 4];
-        let s = ch.encode_utf8(&mut tmp).as_bytes();
-        buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
-        buf.extend_from_slice(s);
-    }
-    let vocab_bytes = (buf.len() as u64) - vocab_offset;
-    align4(&mut buf);
-    let weights_offset = buf.len() as u64;
-    push_q(&mut buf, vocab_size, d_model);
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    for &(r, c) in &[(d_model, d_model), (kv_dim, d_model), (kv_dim, d_model), (d_model, d_model)] { push_q(&mut buf, r, c); }
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    for &(r, c) in &[(d_ff, d_model), (d_ff, d_model), (d_model, d_ff)] { push_q(&mut buf, r, c); }
-    push_f32(&mut buf, &vec![1.0; d_model]);
-    push_q(&mut buf, vocab_size, d_model);
-    let mut lm_bias = vec![-2.0f32; vocab_size];
-    for &(id, val) in lm_bias_overrides { if id < vocab_size { lm_bias[id] = val; } }
-    push_f32(&mut buf, &lm_bias);
-    push_f32(&mut buf, &vec![0.0; d_model]);
-    push_f32(&mut buf, &[0.25]);
-
-    let (weights_bytes, total) = ((buf.len() as u64) - weights_offset, buf.len() as u64);
-    buf[0..8].copy_from_slice(b"TGRNN01\0");
-    for (o, v) in [(8, 1u32), (12, 256), (24, vocab_size as u32), (28, 16), (32, 1), (36, 4), (40, 2), (44, 24), (48, 32), (60, 8)] {
-        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    buf[16..24].copy_from_slice(&total.to_le_bytes());
-    for (o, v) in [(52, 10_000.0f32), (56, 1e-5), (64, 1.0), (68, 0.0), (72, 20.0), (76, 0.25), (80, 0.10), (84, 2.0)] {
-        buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    for (o, v) in [(88, vocab_offset), (96, vocab_bytes), (104, weights_offset), (112, weights_bytes)] {
-        buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    }
-    buf
+fn build_test_tgrnn03_bytes(extra_chars: &[char], char_logits: &[(char, f32)]) -> Vec<u8> {
+    build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], extra_chars, char_logits)
 }
 
 #[test]
@@ -495,9 +453,9 @@ fn test_amend_async_host_preemption_pending_aux2_join_and_cache_isolation() {
     // Neural model strongly favors '社' (index 6+3=9) over '设' (index 6+2=8),
     // creating a real multi-collision aux2 (`fa + s` -> `设` vs `社`, wait: `fas` matches both!).
     // Give `社` strong neural bias so Stage-2 flips `开设账号` -> `开社账号` if reranked!
-    let nn_bytes = build_test_tgrnn01_bytes(
+    let nn_bytes = build_test_tgrnn03_bytes(
         &['开', '发', '设', '社', '账', '号'],
-        &[(6, 0.0), (7, 0.0), (8, 0.0), (9, 8.0), (10, 0.0), (11, 0.0)],
+        &[('社', 8.0)],
     );
     engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
 
@@ -933,9 +891,9 @@ fn test_review_round1_p0_and_p1_regressions() {
     // - On `+s`: 丙乙 (span 0) beats 甲丁 (span 1) on LM (tied neural) and 戊乙 on neural.
     // - On `+sw`: 丙 is eliminated; Stage-1 picks 戊乙 (span 0, same span), then Stage-2 flips
     //   to cross-span low-LM 甲丁 (span 1, delta_lm < -3.5) -> Layer 2 MUST catch it and enter CapsuleAux2Hold!
-    let nn_bytes = build_test_tgrnn01_bytes(
+    let nn_bytes = build_test_tgrnn03_bytes(
         &['甲', '丙', '戊', '乙', '丁'],
-        &[(6, 15.0), (7, 15.0), (8, -5.0), (9, 15.0), (10, 15.0)],
+        &[('甲', 15.0), ('丙', 15.0), ('戊', -5.0), ('乙', 15.0), ('丁', 15.0)],
     );
     mohu_eng.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
     let mohu_cfg = DecodeConfig {
@@ -996,9 +954,9 @@ fn test_review_round1_p0_and_p1_regressions() {
 
     // 7. P1-2: Unpolled CapsuleAux1 Stage-2 refinement must NOT alter WYSIWYG digit selection.
     let mut nn_eng = synth_engine();
-    let nn_bytes2 = build_test_tgrnn01_bytes(
+    let nn_bytes2 = build_test_tgrnn03_bytes(
         &['开', '发', '设', '社', '账', '号'],
-        &[(6, 0.0), (7, 8.0), (8, 0.0), (9, 8.0), (10, 0.0), (11, 0.0)],
+        &[('发', 8.0), ('社', 8.0)],
     );
     nn_eng.set_neural(TinyTransformerLm::from_bytes(nn_bytes2).unwrap());
     let host = AsyncEngineHost::new(Arc::new(nn_eng));
@@ -1051,9 +1009,9 @@ fn test_review_round2_p0_and_p1_regressions() {
     );
     let mut mohu_eng =
         Engine::from_parts_for_scheme(mohu_yaml, SYNTH_EN_TSV, mohu_lm, InputScheme::MohuZrm).unwrap();
-    let nn_bytes = build_test_tgrnn01_bytes(
+    let nn_bytes = build_test_tgrnn03_bytes(
         &['甲', '丙', '戊', '乙', '丁', '己'],
-        &[(6, 15.0), (7, 15.0), (8, -5.0), (9, 15.0), (10, 15.0), (11, 15.0)],
+        &[('甲', 15.0), ('丙', 15.0), ('戊', -5.0), ('乙', 15.0), ('丁', 15.0), ('己', 15.0)],
     );
     mohu_eng.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
     let mohu_cfg = DecodeConfig {
@@ -1193,9 +1151,9 @@ fn test_review_round2_p0_and_p1_regressions() {
     );
     let mut p1_eng = Engine::from_parts(p1_yaml, SYNTH_EN_TSV, p1_lm).unwrap();
     // Neural promotes `社` (span 1) over `看` (span 0) during background PendingAux2Resolve!
-    let p1_nn = build_test_tgrnn01_bytes(
+    let p1_nn = build_test_tgrnn03_bytes(
         &['开', '看', '发', '社'],
-        &[(6, 12.0), (7, 0.0), (8, 12.0), (9, 12.0)],
+        &[('开', 12.0), ('看', 0.0), ('发', 12.0), ('社', 12.0)],
     );
     p1_eng.set_neural(TinyTransformerLm::from_bytes(p1_nn).unwrap());
     let p1_host = AsyncEngineHost::new(Arc::new(p1_eng));

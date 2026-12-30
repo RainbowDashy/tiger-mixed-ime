@@ -64,7 +64,6 @@ pub struct AcceptedAmendSummary {
 pub fn engine_regime_tag(engine: &Engine, is_two_code: bool) -> u8 {
     let neural_tier = match engine.lm.neural.as_ref() {
         None => 0,
-        Some(nn) if !nn.is_bpe() => 1,
         Some(nn) if nn.d_model <= 512 => 2,
         Some(nn) if nn.d_model <= 768 => 3,
         Some(_) => 4,

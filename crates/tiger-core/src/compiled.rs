@@ -118,14 +118,6 @@ impl FixedKey for u32 {
     }
 }
 
-impl FixedKey for Cp24 {
-    #[inline] fn first_u32(&self) -> Option<u32> { Some(self.0 as u32) }
-    #[inline]
-    fn cmp_row(row: &[u8], key: &Self) -> Option<Ordering> {
-        (row.len() >= 3).then(|| read_le_u24(row).cmp(&(key.0 as u32)))
-    }
-}
-
 impl<A: Fixed, B: Fixed> Fixed for (A, B) {
     const SIZE: usize = A::SIZE + B::SIZE;
     #[inline]
@@ -345,7 +337,6 @@ pub(crate) struct Table {
     pub offset: usize,
     pub count: usize,
     pub stride: usize,
-    key_bytes: u8,
     coarse: Option<Arc<OnceLock<CoarseIndex>>>,
 }
 
@@ -373,10 +364,6 @@ impl Table {
         let r = self.row(i)?;
         (r.len() >= 4).then(|| read_le_u32(r))
     }
-    #[inline]
-    fn read_key(&self, row: &[u8]) -> u32 {
-        if self.key_bytes == 3 { read_le_u24(row) } else { read_le_u32(row) }
-    }
     fn build_coarse(&self) -> CoarseIndex {
         let target_buckets = if self.count >= 65_536 { 1024 }
             else if self.count >= 8_192 { 512 }
@@ -387,7 +374,7 @@ impl Table {
         let mut samples = Vec::with_capacity(m);
         for b in 0..m {
             let pos = b * step * self.stride;
-            samples.push(self.read_key(&data[pos..]));
+            samples.push(read_le_u32(&data[pos..]));
         }
         CoarseIndex { step, samples: samples.into_boxed_slice() }
     }
@@ -424,7 +411,7 @@ impl Table {
             let idx = coarse_lock.get_or_init(|| self.build_coarse());
             let samples = &idx.samples;
             let b_lo = samples.partition_point(|&v| v < k0);
-            if K::SIZE == usize::from(self.key_bytes) && b_lo < samples.len() && samples[b_lo] == k0 {
+            if K::SIZE == 4 && b_lo < samples.len() && samples[b_lo] == k0 {
                 return Some(b_lo * idx.step);
             }
             let b_hi = if b_lo < samples.len() && samples[b_lo] == k0 {
@@ -1746,15 +1733,10 @@ fn load_backing(
         if stride != expected_stride || offset != end || next > bytes.len() {
             return Err("TGRDCT01 table exceeds remaining payload".into());
         }
-        let key_bytes: u8 = match i {
-            0 | 1 | 4 | 7 => 3,
-            17 => 4,
-            _ => 0,
-        };
-        // Only table 17 (compound2.dir) uses Table::find; dict.meta uses O(1) BMP index,
+        // Only table 17 (compound2.dir, 4-byte key) uses Table::find; dict.meta uses O(1) BMP index,
         // and dict.codes / dict.prefixes use 677-entry 2-letter prefix tables.
         let coarse = (count >= 1024 && i == 17).then(|| Arc::new(OnceLock::new()));
-        tables.push(Table { bytes: Arc::clone(&bytes), offset, count, stride, key_bytes, coarse });
+        tables.push(Table { bytes: Arc::clone(&bytes), offset, count, stride, coarse });
         end = next;
     }
     if end != bytes.len() { return Err("Unexpected trailing bytes in TGRDCT01".into()); }

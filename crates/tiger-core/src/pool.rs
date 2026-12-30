@@ -1534,7 +1534,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+    use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
     use crate::neural::TinyTransformerLm;
 
     const ASYNC_TEST_YAML: &str = "...\n人\t2289348\tjr\n仅\t92355\tjr\n写\t109315\twf\n个\t1485568\tjg\n";
@@ -1543,8 +1543,8 @@ mod tests {
 
     fn neural_flip_engine() -> Arc<Engine> {
         let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         Arc::new(engine)
     }
 
@@ -1783,8 +1783,8 @@ mod tests {
         for ch in ['w', 'f', 'j', 'r'] { sess.handle_key(&engine, KeyAction::Char { ch }); }
         assert_eq!(sess.snapshot(&engine).candidates[0].text, "写人");
 
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         assert!(engine.engine_revision() > rev0 && sess.handle_key(&engine, KeyAction::PagePrev).candidates[0].text == "写仅");
     }
 
@@ -2075,8 +2075,9 @@ mod tests {
             .unwrap()
             .with_mohu_zrm_yaml(mohu_yaml)
             .unwrap();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap();
+        let nn = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]),
+        ).unwrap();
         engine.set_neural(nn);
 
         let root = std::env::temp_dir().join(format!("tiger-pool-mohu-{}", std::process::id()));
@@ -2140,8 +2141,9 @@ mod tests {
         use std::sync::Barrier;
 
         let mut engine = Engine::from_parts(ASYNC_TEST_YAML, ASYNC_TEST_EN, ASYNC_TEST_LM).unwrap();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap();
+        let nn = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]),
+        ).unwrap();
         engine.set_neural(nn);
         let engine = Arc::new(engine);
 
@@ -2224,12 +2226,10 @@ mod tests {
             "B\t开社\t-2.4\n",
         );
         let mut engine = Engine::from_parts(yaml, ASYNC_TEST_EN, lm).unwrap();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
-            &nn_cfg,
+        let nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 20.0); 4],
             &['开', '发', '设', '社'],
-            &[(6, 0.0), (7, 8.0), (8, 0.0), (9, 8.0)],
-            true,
+            &[('发', 8.0), ('社', 8.0)],
         ))
         .unwrap();
         engine.set_neural(nn);

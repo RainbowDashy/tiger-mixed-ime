@@ -62,17 +62,12 @@ pub const DEFAULT_FIVEGRAM_CANDIDATES: &[&str] = &[
     "tiger-fivegram-tgrlm06-max.bin",
     "tiger-fivegram-tgrlm06-25m.bin",
     "tiger-fivegram-tgrlm06-21m.bin",
-    "tiger-fivegram-trie98m.bin", "tiger-fivegram-trie135m.bin", "tiger-fivegram-trie48m.bin",
-    "tiger-fivegram-trie35m.bin", "tiger-fivegram-trie25m.bin", "sentence-fivegram-mobile.bin",
 ];
 
 pub const DEFAULT_NEURAL_CANDIDATES: &[&str] = &[
     "tiger-qwen3-tgrnn03-10l.tgrnn",
     "tiger-qwen3-tgrnn03-12l.tgrnn",
     "tiger-qwen3-tgrnn03-20l.tgrnn",
-    "tiger-qwen-bpe-8l-v3.tgrnn", "tiger-qwen-bpe-10l.tgrnn", "tiger-qwen-bpe-8l.tgrnn",
-    "tiger-qwen3-16l-768.tgrnn", "tiger-qwen3-0.6b-16l.tgrnn", "tiger-qwen3-0.6b-28l.tgrnn",
-    "tiger-micro-6l.tgrnn", "tiger-micro-4l.tgrnn",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,9 +75,7 @@ pub enum ModelSelection<'a> { Auto, Path(&'a Path), Disabled }
 
 fn describe_fivegram_model(fg: &FivegramLm, path: Option<&Path>) -> String {
     match path.and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or("") {
-        f @ ("tiger-fivegram-tgrlm06-max.bin" | "tiger-fivegram-trie98m.bin" | "tiger-fivegram-trie135m.bin") => {
-            format!("{}-Max ({f})", fg.format_tag())
-        }
+        "tiger-fivegram-tgrlm06-max.bin" => format!("{}-Max (tiger-fivegram-tgrlm06-max.bin)", fg.format_tag()),
         "" => fg.format_tag().to_string(),
         f => format!("{} ({f})", fg.format_tag()),
     }
@@ -94,19 +87,10 @@ fn describe_neural_model(nn: &TinyTransformerLm, path: Option<&Path>) -> String 
         "tiger-qwen3-tgrnn03-10l.tgrnn" => Some("Tiger-Qwen3-TGRNN03-10L"),
         "tiger-qwen3-tgrnn03-12l.tgrnn" => Some("Tiger-Qwen3-TGRNN03-12L"),
         "tiger-qwen3-tgrnn03-20l.tgrnn" => Some("Tiger-Qwen3-TGRNN03-20L"),
-        "tiger-qwen-bpe-8l-v3.tgrnn" => Some("Tiger-Qwen-BPE-8L-v3"),
-        "tiger-qwen-bpe-10l.tgrnn" => Some("Tiger-Qwen-BPE-10L"),
-        "tiger-qwen-bpe-8l.tgrnn" => Some("Tiger-Qwen-BPE-8L"),
-        "tiger-qwen3-16l-768.tgrnn" => Some("Tiger-Qwen3-16L-768"),
-        "tiger-qwen-bpe-12l.tgrnn" => Some("Tiger-Qwen-BPE-12L-768"),
-        "tiger-qwen3-0.6b-16l.tgrnn" => Some("Tiger-Qwen3-0.6B-16L"),
-        "tiger-qwen3-0.6b-28l.tgrnn" => Some("Tiger-Qwen3-0.6B-28L"),
-        "tiger-micro-6l.tgrnn" => Some("Tiger-Micro-6L"),
-        "tiger-micro-4l.tgrnn" => Some("Tiger-Micro-4L"),
         _ => None,
     };
     match friendly {
-        Some(name) => format!("{name} ({}{})", nn.format_tag(), if nn.exact_log_z() { ", Exact-Z" } else { "" }),
+        Some(name) => format!("{name} ({}, Exact-Z)", nn.format_tag()),
         None if !fname.is_empty() => format!("{} ({fname}, {}L d={})", nn.format_tag(), nn.n_layers, nn.d_model),
         None => format!("{} ({}L d={})", nn.format_tag(), nn.n_layers, nn.d_model),
     }
@@ -172,12 +156,6 @@ impl Engine {
     pub fn load_from_dir_with_user_dir(data_dir: &Path, user_dir: Option<&Path>) -> Result<Self, String> {
         Self::load_from_dir_with_options(data_dir, user_dir, ModelSelection::Auto, DEFAULT_FIVEGRAM_CANDIDATES, ModelSelection::Auto, DEFAULT_NEURAL_CANDIDATES)
     }
-    pub fn load_from_dir_with_preferences(
-        data_dir: &Path, fivegram_selection: ModelSelection<'_>, fivegram_candidates: &[&str],
-        neural_selection: ModelSelection<'_>, neural_candidates: &[&str],
-    ) -> Result<Self, String> {
-        Self::load_from_dir_with_options(data_dir, None, fivegram_selection, fivegram_candidates, neural_selection, neural_candidates)
-    }
 
     pub fn load_from_dir_with_options(
         data_dir: &Path, user_dir: Option<&Path>, fivegram_selection: ModelSelection<'_>, fivegram_candidates: &[&str],
@@ -236,7 +214,6 @@ impl Engine {
             nn.override_params(env_f32("TIGER_NEURAL_ALPHA"), env_f32("TIGER_NEURAL_EOS_W"), env_f32("TIGER_NEURAL_GATE"));
             nn.override_fusion_params(env_f32("TIGER_NEURAL_LAMBDA"), env_f32("TIGER_NEURAL_GAMMA"), env_f32("TIGER_NEURAL_BO_GATE"));
             if let Some(bos_scale) = env_f32("TIGER_NEURAL_BOS_SCALE") { nn.set_bos_first_tok_scale(bos_scale); }
-            if let Ok(ez) = std::env::var("TIGER_NEURAL_EXACT_Z") { nn.set_exact_log_z(matches!(ez.trim(), "1" | "true" | "TRUE" | "on" | "ON")); }
             neural_model = Some(describe_neural_model(&nn, Some(&nn_path)));
             lm.set_neural(nn);
         }
@@ -1421,8 +1398,8 @@ mod tests {
 
     #[test]
     fn test_waterfall_neural_gate_block_flip_regression_and_guard_block() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
-        use crate::neural::{TinyTransformerLm, EN_ID};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
+        use crate::neural::TinyTransformerLm;
 
         let mut engine = sample_engine();
         let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
@@ -1431,9 +1408,10 @@ mod tests {
         let gap = base_snap.candidates[0].score - base_snap.candidates[1].score;
         assert!(gap > 0.1);
 
-        let bytes = build_synthetic_tgrnn01(
-            &SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: (gap * 0.5) as f32, ..SyntheticConfig::default() },
-            &['人', '仅'], &[(6, -8.0), (7, 8.0)], true,
+        let bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, (gap * 0.5) as f32); 4],
+            &['人', '仅'],
+            &[('人', -8.0), ('仅', 8.0)],
         );
         engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
 
@@ -1451,15 +1429,23 @@ mod tests {
         let diag_flip = engine.diagnose_waterfall("jr", &["人".to_string()], &cfg, Some(&sess_flip));
         assert_eq!((diag_flip.stage, diag_flip.stage1_rank), (WaterfallStage::NeuralFlipRegression, Some(1)));
 
-        let mut g_engine = mk_engine("...\n甲\t2000000\tab\n乙\t2000000\tef\n", "abef\tabef\t-5.5\t1\n", "U\t甲\t-4.5\nU\t乙\t-4.5\nB\t甲乙\t-1.2\nW\t甲乙\t1.4\n");
-        let g_bytes = build_synthetic_tgrnn01(
-            &SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 50.0, ..SyntheticConfig::default() },
-            &['甲', '乙'], &[(EN_ID as usize, 25.0), (6, -10.0), (7, -10.0)], true,
+        let mut g_engine = mk_engine(
+            "...\n谢\t500000\tsz\n你\t1150732\tjx\n您\t70259\tjxy\n",
+            "",
+            "U\t谢\t-5.0\nU\t你\t-4.5\nU\t您\t-4.6\nB\t谢谢\t-0.8\nB\t谢你\t-2.4\nB\t谢您\t-1.2\nW\t谢谢\t1.8\n",
+        );
+        let g_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 50.0); 4],
+            &['谢', '你', '您'],
+            &[('你', -8.0), ('您', 20.0)],
         );
         g_engine.set_neural(TinyTransformerLm::from_bytes(g_bytes).unwrap());
         let mut sess_guard = Session::new(cfg.clone());
-        assert_eq!(type_str(&mut sess_guard, &g_engine, "abef").candidates[0].text, "甲乙");
-        assert_eq!(g_engine.diagnose_waterfall("abef", &["abef".to_string()], &cfg, Some(&sess_guard)).stage, WaterfallStage::NeuralGuardBlock);
+        assert_eq!(type_str(&mut sess_guard, &g_engine, "szszjx").candidates[0].text, "谢谢你");
+        assert_eq!(
+            g_engine.diagnose_waterfall("szszjx", &["谢谢您".to_string()], &cfg, Some(&sess_guard)).stage,
+            WaterfallStage::NeuralGuardBlock
+        );
     }
 
     #[test]
@@ -1637,12 +1623,6 @@ mod tests {
                 "tiger-fivegram-tgrlm06-max.bin",
                 "tiger-fivegram-tgrlm06-25m.bin",
                 "tiger-fivegram-tgrlm06-21m.bin",
-                "tiger-fivegram-trie98m.bin",
-                "tiger-fivegram-trie135m.bin",
-                "tiger-fivegram-trie48m.bin",
-                "tiger-fivegram-trie35m.bin",
-                "tiger-fivegram-trie25m.bin",
-                "sentence-fivegram-mobile.bin",
             ]
         );
         assert_eq!(
@@ -1651,29 +1631,19 @@ mod tests {
                 "tiger-qwen3-tgrnn03-10l.tgrnn",
                 "tiger-qwen3-tgrnn03-12l.tgrnn",
                 "tiger-qwen3-tgrnn03-20l.tgrnn",
-                "tiger-qwen-bpe-8l-v3.tgrnn",
-                "tiger-qwen-bpe-10l.tgrnn",
-                "tiger-qwen-bpe-8l.tgrnn",
-                "tiger-qwen3-16l-768.tgrnn",
-                "tiger-qwen3-0.6b-16l.tgrnn",
-                "tiger-qwen3-0.6b-28l.tgrnn",
-                "tiger-micro-6l.tgrnn",
-                "tiger-micro-4l.tgrnn",
             ]
         );
     }
 
     #[test]
     fn test_auto_mount_priority_prefers_tgrlm06_and_tgrnn03_with_clean_fallback() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
         use crate::neural::NeuralFusionParams;
 
-        let (_, _, tgr5_bytes, tgr6_bytes) = crate::fivegram::build_matched_fivegram_backends();
+        let tgr6_bytes = crate::fivegram::build_sample_tgrlm06();
         let r = NeuralFusionParams { alpha: 0.5, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 4.0, backoff_gate_boost: 0.5 };
         let tgrnn03_bytes = crate::neural::test_helpers::build_deterministic_tgrnn03([r; 4], 0.75, 1.0, &[], &[], &[]);
-        let tgrnn01_bytes = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我'], &[], true);
 
-        // Verify model descriptions directly for all new TGRLM06 / TGRNN03 filenames.
+        // Verify model descriptions directly for all TGRLM06 / TGRNN03 filenames.
         let fg6 = FivegramLm::from_bytes(tgr6_bytes.clone()).unwrap();
         assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-max.bin"))), "TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)");
         assert_eq!(describe_fivegram_model(&fg6, Some(Path::new("tiger-fivegram-tgrlm06-25m.bin"))), "TGRLM06 (tiger-fivegram-tgrlm06-25m.bin)");
@@ -1696,11 +1666,9 @@ mod tests {
         fs::write(tmp.0.join("tiger-fivegram-tgrlm06-max.bin"), &tgr6_bytes).unwrap();
         fs::write(tmp.0.join("tiger-fivegram-tgrlm06-25m.bin"), &tgr6_bytes).unwrap();
         fs::write(tmp.0.join("tiger-fivegram-tgrlm06-21m.bin"), &tgr6_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-fivegram-trie98m.bin"), &tgr5_bytes).unwrap();
         fs::write(tmp.0.join("tiger-qwen3-tgrnn03-10l.tgrnn"), &tgrnn03_bytes).unwrap();
         fs::write(tmp.0.join("tiger-qwen3-tgrnn03-12l.tgrnn"), &tgrnn03_bytes).unwrap();
         fs::write(tmp.0.join("tiger-qwen3-tgrnn03-20l.tgrnn"), &tgrnn03_bytes).unwrap();
-        fs::write(tmp.0.join("tiger-micro-6l.tgrnn"), &tgrnn01_bytes).unwrap();
 
         let e1 = Engine::load_from_dir(&tmp.0).unwrap();
         assert_eq!(e1.stats().fivegram_model.as_deref(), Some("TGRLM06-Max (tiger-fivegram-tgrlm06-max.bin)"));
@@ -1723,21 +1691,15 @@ mod tests {
         assert_eq!(e3.stats().neural_model.as_deref(), Some("Tiger-Qwen3-TGRNN03-20L (TGRNN03, Exact-Z)"));
         drop(e3);
 
-        // 4. Remove all TGRLM06 / TGRNN03 -> falls back cleanly to TGRLM05-Max and Tiger-Micro-6L.
+        // 4. Remove all TGRLM06 / TGRNN03 -> clean 3-gram-only fallback (retired filenames are ignored).
         fs::remove_file(tmp.0.join("tiger-fivegram-tgrlm06-21m.bin")).unwrap();
         fs::remove_file(tmp.0.join("tiger-qwen3-tgrnn03-20l.tgrnn")).unwrap();
+        fs::write(tmp.0.join("tiger-fivegram-trie98m.bin"), &tgr6_bytes).unwrap();
+        fs::write(tmp.0.join("tiger-micro-6l.tgrnn"), &tgrnn03_bytes).unwrap();
         let e4 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert_eq!(e4.stats().fivegram_model.as_deref(), Some("TGRLM05-Max (tiger-fivegram-trie98m.bin)"));
-        assert_eq!(e4.stats().neural_model.as_deref(), Some("Tiger-Micro-6L (TGRNN01)"));
-        drop(e4);
-
-        // 5. Remove fallback binaries -> clean 3-gram-only fallback.
-        fs::remove_file(tmp.0.join("tiger-fivegram-trie98m.bin")).unwrap();
-        fs::remove_file(tmp.0.join("tiger-micro-6l.tgrnn")).unwrap();
-        let e5 = Engine::load_from_dir(&tmp.0).unwrap();
-        assert!(!e5.has_fivegram() && !e5.has_neural());
-        assert_eq!(e5.stats().fivegram_model, None);
-        assert_eq!(e5.stats().neural_model, None);
+        assert!(!e4.has_fivegram() && !e4.has_neural());
+        assert_eq!(e4.stats().fivegram_model, None);
+        assert_eq!(e4.stats().neural_model, None);
     }
 
     #[test]

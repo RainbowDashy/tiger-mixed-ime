@@ -23,7 +23,7 @@ impl MmapBytes {
     pub fn open_mmap(path: &Path) -> Result<Self, String> {
         let file = File::open(path)
             .map_err(|e| format!("Failed opening {} for mmap: {e}", path.display()))?;
-        // SAFETY: `file` is opened read-only for an immutable binary asset (e.g. TCSKNM03 / .tigerdict).
+        // SAFETY: `file` is opened read-only for an immutable binary asset (e.g. TGRLM06 / TGRNN03 / .tigerdict).
         // Callers validate headers, magic bytes, and bounds before indexing.
         let mmap = unsafe { Mmap::map(&file) }
             .map_err(|e| format!("Failed mmap'ing {}: {e}", path.display()))?;

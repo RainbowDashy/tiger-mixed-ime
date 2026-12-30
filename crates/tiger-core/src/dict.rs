@@ -879,26 +879,6 @@ impl TigerDict {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn from_compiled_parts(
-        by_code: HashMap<String, Vec<DictEntry>>,
-        char_meta: HashMap<char, CharMeta>,
-        prefix_map: HashMap<String, PrefixCompletion>,
-        total_char_weight: f64,
-        char_count: usize,
-        code_entries: usize,
-    ) -> Self {
-        let mut by_char: HashMap<char, Vec<CharCodeItem>> = HashMap::with_capacity(char_meta.len());
-        for (code, entries) in &by_code {
-            for e in entries {
-                by_char.entry(e.ch).or_default().push(CharCodeItem {
-                    code: code.clone(), kind: e.kind, is_explicit_short: e.is_explicit_short, cruise_only_prefix: e.cruise_only_prefix, weight: e.weight,
-                });
-            }
-        }
-        Self { scheme: InputScheme::Tiger, mapped: None, by_code, by_char, char_meta, prefix_map, total_char_weight, char_count, code_entries }
-    }
-
     pub fn char_meta(&self, ch: char) -> Option<&CharMeta> {
         if let Some(m) = &self.mapped {
             let index = m.find_meta_idx(ch)?;

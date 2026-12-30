@@ -117,18 +117,6 @@ impl ResolvedZhTail {
         }
     }
 
-    /// Number of tracked Chinese tail characters (`0..=5`).
-    #[inline]
-    pub const fn len(&self) -> usize {
-        self.tlen as usize
-    }
-
-    /// Returns `true` when no Chinese tail characters are tracked.
-    #[inline]
-    pub const fn is_empty(&self) -> bool {
-        self.tlen == 0
-    }
-
     /// Most recent Chinese character in the resolved tail, if any.
     #[inline]
     pub const fn last_char(&self) -> Option<char> {
@@ -349,19 +337,7 @@ impl ZhLm {
         )
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn char_meta_map(&self) -> &HashMap<char, CharLmMeta> { &self.char_meta }
     pub(crate) fn has_kn_meta(&self) -> bool { self.has_kn_meta }
-    #[allow(dead_code)]
-    pub(crate) fn bigrams(&self) -> &HashMap<(char, char), f64> { &self.bigrams }
-    #[allow(dead_code)]
-    pub(crate) fn trigrams(&self) -> &HashMap<(char, char, char), f64> { &self.trigrams }
-    #[allow(dead_code)]
-    pub(crate) fn words_short(&self) -> &HashMap<[char; 5], f64> { &self.words_short }
-    #[allow(dead_code)]
-    pub(crate) fn x_left(&self) -> &HashMap<char, f64> { &self.x_left }
-    #[allow(dead_code)]
-    pub(crate) fn x_right(&self) -> &HashMap<char, f64> { &self.x_right }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_compiled_parts(
@@ -730,10 +706,6 @@ impl ZhLm {
 
     pub fn set_fivegram(&mut self, fg: FivegramLm) { self.fivegram = Some(fg); }
     pub fn has_fivegram(&self) -> bool { self.fivegram.is_some() }
-    #[inline]
-    pub fn has_full_g2_closure(&self) -> bool {
-        self.fivegram.as_ref().is_some_and(FivegramLm::has_full_g2_closure)
-    }
     pub fn set_neural(&mut self, nn: TinyTransformerLm) { self.neural = Some(nn); }
     pub fn has_neural(&self) -> bool { self.neural.is_some() }
 
@@ -1198,7 +1170,7 @@ impl ZhLm {
         let Some(fg) = &self.fivegram else {
             return false;
         };
-        if fg.has_full_g2_closure() && last_h_cp == Some(left_cp) {
+        if last_h_cp == Some(left_cp) {
             // Under TGRLM06's 100% G_2 bigram closure, when the 5-gram query's last history
             // codepoint matches `left_cp`, level-0 bigram presence equals `matched_order >= 2`
             // (guarded by known endpoint IDs to preserve exact `has_bigram` semantics).
@@ -1400,11 +1372,6 @@ impl ZhLm {
     }
 
     #[inline]
-    pub fn step_ln_prob_cached_with_order(&self, h_cps: &[u32], next_cp: u32, cache: &mut FivegramProbCache) -> (f64, u8) {
-        self.fivegram.as_ref().map_or((-8.0, 1), |fg| fg.step_ln_prob_cached_with_order(h_cps, next_cp, cache))
-    }
-
-    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_zh_5g_cached_detailed(
         &self,
@@ -1594,21 +1561,9 @@ impl ZhLm {
 
     #[inline]
     pub(crate) fn char_lm_meta(&self, ch: char, dict: &TigerDict) -> CharLmMeta {
-        if let Some(meta) = self.char_meta.lookup(&ch) {
-            return meta;
-        }
-        let fb = dict.fallback_unigram_ln_prob(ch);
-        if self.has_kn_meta {
-            CharLmMeta {
-                ln_true_u: fb,
-                ln_kn_u: (0.30 * fb - 6.40).clamp(-10.8, -8.8),
-                ln_bow1: 0.0,
-                ln_bos_bi: (0.45 * fb - 5.20).clamp(-14.5, -7.5),
-                ln_eos: -4.5,
-            }
-        } else {
-            CharLmMeta::from_legacy_unigram(fb)
-        }
+        self.char_meta
+            .lookup(&ch)
+            .unwrap_or_else(|| self.fallback_char_lm_meta(ch, dict))
     }
 
     pub fn unigram_ln_prob(&self, ch: char, dict: &TigerDict) -> f64 {
@@ -1960,20 +1915,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_resolve_fivegram_ctx_and_score_with_ctx_parity_across_all_backends() {
+    fn test_resolve_fivegram_ctx_and_score_with_ctx_parity() {
         let mut lm_none = ZhLm::from_tsv("W\t朋友\t2.10\nW\t我们\t1.95\n");
         assert!(lm_none.resolve_fivegram_ctx(&['我' as u32]).is_none());
         let no_fg_direct = lm_none.score_zh_5g_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None);
         let no_fg_cached = lm_none.score_zh_5g_cached_detailed('友', &['朋' as u32], &['朋', '\0', '\0', '\0', '\0'], 1, true, None, &mut FivegramProbCache::with_capacity(16));
         assert_eq!(no_fg_direct, no_fg_cached);
 
-        let (tcs, tgr4, tgr5, tgr6) = crate::fivegram::build_matched_fivegram_backends();
-        let backends = [
-            FivegramLm::from_bytes(tcs).unwrap(),
-            FivegramLm::from_bytes(tgr4).unwrap(),
-            FivegramLm::from_bytes(tgr5).unwrap(),
-            FivegramLm::from_bytes(tgr6).unwrap(),
-        ];
+        let fg = FivegramLm::from_bytes(crate::fivegram::build_sample_tgrlm06()).unwrap();
         let (bos, wo, men, de, peng, you, jia, guo, oov) = (
             crate::fivegram::BOS_CP, '我' as u32, '们' as u32, '的' as u32,
             '朋' as u32, '友' as u32, '家' as u32, '国' as u32, '龙' as u32,
@@ -1991,34 +1940,20 @@ mod tests {
         ];
         let targets = ['我', '们', '的', '朋', '友', '家', '国', '龙'];
 
-        let mut baseline_scores: Vec<Vec<ZhStepBreakdown>> = Vec::new();
-        for fg in backends {
-            let tag = fg.format_tag();
-            lm_none.set_fivegram(fg);
-            let mut cache = FivegramProbCache::with_capacity(64);
-            let mut per_backend = Vec::new();
-            for &(hist, tail, tlen) in cases {
-                let ctx = lm_none.resolve_fivegram_ctx(hist).expect("5g mounted");
-                for &ch in &targets {
-                    let direct = lm_none.score_zh_5g_detailed(ch, hist, &tail, tlen, true, None);
-                    let with_ctx = lm_none.score_zh_5g_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None);
-                    let cached_ctx = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
-                    let cached_hit = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
-                    assert_eq!((with_ctx.matched_order, with_ctx.hist_depth), (direct.matched_order, direct.hist_depth), "{tag}");
-                    assert!((with_ctx.total - direct.total).abs() < 1e-12, "{tag}: {} vs {}", with_ctx.total, direct.total);
-                    assert!((with_ctx.ngram_ln_prob - direct.ngram_ln_prob).abs() < 1e-12, "{tag}");
-                    assert_eq!(cached_ctx.total.to_bits(), with_ctx.total.to_bits(), "{tag}");
-                    assert_eq!(cached_hit.total.to_bits(), with_ctx.total.to_bits(), "{tag}");
-                    per_backend.push(with_ctx);
-                }
-            }
-            baseline_scores.push(per_backend);
-        }
-        // Cross-backend parity: TGRLM04/05/06/TCSKNM03 agree to < 1e-6 (f32 codebook in 05/06 vs f64 in 04/TCS).
-        for b in 1..baseline_scores.len() {
-            for (i, (got, ref_bd)) in baseline_scores[b].iter().zip(baseline_scores[0].iter()).enumerate() {
-                assert_eq!((got.matched_order, got.hist_depth), (ref_bd.matched_order, ref_bd.hist_depth), "case {i}");
-                assert!((got.total - ref_bd.total).abs() < 1e-5, "backend {b} case {i}: {} vs {}", got.total, ref_bd.total);
+        lm_none.set_fivegram(fg);
+        let mut cache = FivegramProbCache::with_capacity(64);
+        for &(hist, tail, tlen) in cases {
+            let ctx = lm_none.resolve_fivegram_ctx(hist).expect("5g mounted");
+            for &ch in &targets {
+                let direct = lm_none.score_zh_5g_detailed(ch, hist, &tail, tlen, true, None);
+                let with_ctx = lm_none.score_zh_5g_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None);
+                let cached_ctx = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
+                let cached_hit = lm_none.score_zh_5g_cached_with_ctx_detailed(ch, &ctx, &tail, tlen, true, None, &mut cache);
+                assert_eq!((with_ctx.matched_order, with_ctx.hist_depth), (direct.matched_order, direct.hist_depth));
+                assert!((with_ctx.total - direct.total).abs() < 1e-12);
+                assert!((with_ctx.ngram_ln_prob - direct.ngram_ln_prob).abs() < 1e-12);
+                assert_eq!(cached_ctx.total.to_bits(), with_ctx.total.to_bits());
+                assert_eq!(cached_hit.total.to_bits(), with_ctx.total.to_bits());
             }
         }
     }
@@ -2215,9 +2150,9 @@ mod tests {
 
     #[test]
     fn test_p0_4_matched_order_ge4_strict_w_cap_no_base_clamp_bypass() {
-        let buf = crate::fivegram::build_test_tcsknm03(
+        let buf = crate::fivegram::build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("内", 180), ("存", 180)],
-            [&[(&[3], 0, &[(4, 200)])], &[], &[], &[]],
+            [&[(&[3], 0, &[(4, 50)])], &[], &[], &[]],
         );
         let mut lm = ZhLm::from_tsv("W\t内存\t2.18\n");
         let fg = FivegramLm::from_bytes(buf).expect("synthetic 5g");
@@ -2335,45 +2270,41 @@ mod tests {
             }
         }
 
-        // 2. 5-gram bit-exact parity across all 4 backends (TCSKNM03, TGRLM04, TGRLM05, TGRLM06)
-        let (tcs, tgr4, tgr5, tgr6) = crate::fivegram::build_matched_fivegram_backends();
-        let all_backends = [tcs, tgr4, tgr5, tgr6];
-        for bytes in all_backends {
-            let fg_m = FivegramLm::from_bytes(bytes.clone()).unwrap();
-            let fg_u = FivegramLm::from_bytes(bytes).unwrap();
-            let tag = fg_m.format_tag();
-            lm_mapped.set_fivegram(fg_m);
-            lm_unmapped.set_fivegram(fg_u);
+        // 2. 5-gram bit-exact parity on TGRLM06
+        let bytes = crate::fivegram::build_sample_tgrlm06();
+        let fg_m = FivegramLm::from_bytes(bytes.clone()).unwrap();
+        let fg_u = FivegramLm::from_bytes(bytes).unwrap();
+        lm_mapped.set_fivegram(fg_m);
+        lm_unmapped.set_fivegram(fg_u);
 
-            for (label, lm_ref) in [("mapped", &lm_mapped), ("unmapped", &lm_unmapped)] {
-                let mut cache_a = FivegramProbCache::with_capacity(64);
-                let mut cache_b = FivegramProbCache::with_capacity(64);
-                for pack_opt in [None, Some(&ov)] {
-                    for &(t_slice, _, _) in tails {
-                        let hist: Vec<u32> = if t_slice.is_empty() {
-                            vec![crate::fivegram::BOS_CP]
-                        } else {
-                            std::iter::once(crate::fivegram::BOS_CP)
-                                .chain(t_slice.iter().map(|&c| c as u32))
-                                .collect()
-                        };
-                        let fg_ctx = lm_ref.resolve_fivegram_ctx(&hist).unwrap();
-                        let resolved = lm_ref.resolve_zh_tail(t_slice);
-                        for &ch in &targets {
-                            let d1 = lm_ref.score_zh_5g_detailed(ch, &hist, t_slice, t_slice.len() as u8, true, pack_opt);
-                            let r1 = lm_ref.score_zh_5g_detailed_with_resolved_tail(ch, &hist, &resolved, true, pack_opt);
-                            let d2 = lm_ref.score_zh_5g_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt);
-                            let r2 = lm_ref.score_zh_5g_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt);
-                            let c1 = lm_ref.score_zh_5g_cached_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt, &mut cache_a);
-                            let c2 = lm_ref.score_zh_5g_cached_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt, &mut cache_b);
-                            for (mode, got, exp) in [("direct", r1, d1), ("ctx", r2, d2), ("cached_ctx", c2, c1)] {
-                                assert_eq!(
-                                    (got.total.to_bits(), got.ngram_ln_prob.to_bits(), got.matched_word_w.to_bits(), got.matched_order, got.hist_depth),
-                                    (exp.total.to_bits(), exp.ngram_ln_prob.to_bits(), exp.matched_word_w.to_bits(), exp.matched_order, exp.hist_depth),
-                                    "5g {tag} {label} {mode} pack={} tail={t_slice:?} ch={ch}",
-                                    pack_opt.is_some()
-                                );
-                            }
+        for (label, lm_ref) in [("mapped", &lm_mapped), ("unmapped", &lm_unmapped)] {
+            let mut cache_a = FivegramProbCache::with_capacity(64);
+            let mut cache_b = FivegramProbCache::with_capacity(64);
+            for pack_opt in [None, Some(&ov)] {
+                for &(t_slice, _, _) in tails {
+                    let hist: Vec<u32> = if t_slice.is_empty() {
+                        vec![crate::fivegram::BOS_CP]
+                    } else {
+                        std::iter::once(crate::fivegram::BOS_CP)
+                            .chain(t_slice.iter().map(|&c| c as u32))
+                            .collect()
+                    };
+                    let fg_ctx = lm_ref.resolve_fivegram_ctx(&hist).unwrap();
+                    let resolved = lm_ref.resolve_zh_tail(t_slice);
+                    for &ch in &targets {
+                        let d1 = lm_ref.score_zh_5g_detailed(ch, &hist, t_slice, t_slice.len() as u8, true, pack_opt);
+                        let r1 = lm_ref.score_zh_5g_detailed_with_resolved_tail(ch, &hist, &resolved, true, pack_opt);
+                        let d2 = lm_ref.score_zh_5g_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt);
+                        let r2 = lm_ref.score_zh_5g_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt);
+                        let c1 = lm_ref.score_zh_5g_cached_with_ctx_detailed(ch, &fg_ctx, t_slice, t_slice.len() as u8, true, pack_opt, &mut cache_a);
+                        let c2 = lm_ref.score_zh_5g_cached_with_ctx_and_tail_detailed(ch, &fg_ctx, &resolved, true, pack_opt, &mut cache_b);
+                        for (mode, got, exp) in [("direct", r1, d1), ("ctx", r2, d2), ("cached_ctx", c2, c1)] {
+                            assert_eq!(
+                                (got.total.to_bits(), got.ngram_ln_prob.to_bits(), got.matched_word_w.to_bits(), got.matched_order, got.hist_depth),
+                                (exp.total.to_bits(), exp.ngram_ln_prob.to_bits(), exp.matched_word_w.to_bits(), exp.matched_order, exp.hist_depth),
+                                "5g TGRLM06 {label} {mode} pack={} tail={t_slice:?} ch={ch}",
+                                pack_opt.is_some()
+                            );
                         }
                     }
                 }
@@ -2399,7 +2330,7 @@ mod tests {
         }
         let (dict, _, mut lm) = crate::compiled::load_compiled(&core_path).expect("load core.tigerdict");
         let fg = FivegramLm::load(&fg_path).expect("load TGRLM06-Max");
-        assert!(fg.has_full_g2_closure());
+        assert_eq!(fg.format_tag(), "TGRLM06");
         lm.set_fivegram(fg);
 
         let raw = std::fs::read_to_string(&chime_path).expect("read chime_holdout.tsv");

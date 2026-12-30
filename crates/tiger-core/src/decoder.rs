@@ -388,16 +388,15 @@ pub enum WaterfallStage {
     NeuralFlipRegression,
     NeuralGateBlock,
     NeuralGuardBlock,
-    NeuralSnlmApproxMiss,
     HomocodeSymmetryTie,
     ModelRankMiss,
 }
 
 impl WaterfallStage {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::DictOrGateMiss, Self::SlotCapMiss, Self::BeamPruneMiss,
         Self::RerankPoolTruncMiss, Self::NeuralFlipRegression, Self::NeuralGateBlock,
-        Self::NeuralGuardBlock, Self::NeuralSnlmApproxMiss, Self::HomocodeSymmetryTie, Self::ModelRankMiss,
+        Self::NeuralGuardBlock, Self::HomocodeSymmetryTie, Self::ModelRankMiss,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -409,7 +408,6 @@ impl WaterfallStage {
             Self::NeuralFlipRegression => "NeuralFlipRegression",
             Self::NeuralGateBlock => "NeuralGateBlock",
             Self::NeuralGuardBlock => "NeuralGuardBlock",
-            Self::NeuralSnlmApproxMiss => "NeuralSnlmApproxMiss",
             Self::HomocodeSymmetryTie => "HomocodeSymmetryTie",
             Self::ModelRankMiss => "ModelRankMiss",
         }
@@ -1419,11 +1417,6 @@ fn max_returned_cands_for(
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static REGIME_PROBE: std::cell::RefCell<serde_json::Value> = const { std::cell::RefCell::new(serde_json::Value::Null) };
-}
-
 #[derive(Debug, Clone, Copy)]
 struct TwoCodeSig {
     eligible: bool,
@@ -1570,15 +1563,10 @@ fn mohu_regime_score(hyp: &BeamHyp, has_fivegram: bool) -> f64 {
     }
     hyp.score - p34_bonus + delta_rew * (cjk_chars as f64 + (en_keys as f64) * 0.5)
 }
-#[cfg(test)]
-fn regime_quality(hyp: &BeamHyp, char_reward: f64) -> f64 {
-    regime_quality_with_tail(hyp, char_reward, -1.8)
-}
 
 fn is_neural_2code_regime(
     scheme: InputScheme,
     two_code_pass: bool,
-    nn_is_bpe: bool,
     committed_history_empty: bool,
     top0: &BeamHyp,
 ) -> bool {
@@ -1601,7 +1589,7 @@ fn is_neural_2code_regime(
         }
         zh_total >= 2 && zh_len2 * 2 >= zh_total
     } else {
-        two_code_pass || (nn_is_bpe && top0.spans.len() >= 3
+        two_code_pass || (top0.spans.len() >= 3
             && top0.spans.iter().zip(top0.span_meta.iter()).all(|(sp, sm)| {
                 (is_zh_span_kind(sp.kind) && sm.raw_end - sm.raw_start == 2)
                     || matches!(sp.kind, SpanKind::EngAuto | SpanKind::EngCap | SpanKind::EngVerbatim)
@@ -1962,8 +1950,6 @@ fn decode_lattice_impl(
         );
     }
 
-    #[cfg(test)]
-    REGIME_PROBE.with(|p| *p.borrow_mut() = serde_json::Value::Null);
     let mut used_two_code_pass = false;
     let mut effective_reused_keys = reused_edge_keys;
     let mut mohu_pass1_fallbacks: Vec<BeamHyp> = Vec::new();
@@ -2092,13 +2078,6 @@ fn decode_lattice_impl(
                 None
             };
         }
-        #[cfg(test)]
-        if std::env::var_os("TIGER_DEV_PROBE").is_some() { REGIME_PROBE.with(|p| *p.borrow_mut() = serde_json::json!({
-            "std": unique_hyps.first().map(|h| h.rendered.clone()),
-            "two": two_hyps.first().map(|h| h.rendered.clone()),
-            "std_quality": unique_hyps.first().map(|h| regime_quality(h, env.char_rew())),
-            "two_quality": two_hyps.first().map(|h| regime_quality(h, env.char_rew())),
-        })); }
         let accept_two = if is_mohu_zrm {
             match (two_hyps.first(), unique_hyps.first()) {
                 (Some(two), Some(mix)) if is_valid_two_code_hyp(two) => {
@@ -7015,15 +6994,6 @@ fn render_spans_text(spans: &[SpanDebug], pangu_spacing: bool) -> String {
     out
 }
 
-fn en_auto_signature(hyp: &BeamHyp) -> Vec<(usize, usize)> {
-    hyp.spans
-        .iter()
-        .zip(hyp.span_meta.iter())
-        .filter(|(sp, _)| sp.kind == SpanKind::EngAuto)
-        .map(|(_, sm)| (sm.raw_start, sm.raw_end))
-        .collect()
-}
-
 fn jx_ni_spans(hyp: &BeamHyp) -> Vec<(usize, usize)> {
     hyp.spans
         .iter()
@@ -7045,7 +7015,6 @@ fn flips_ni_to_nin(hyp: &BeamHyp, ni_spans: &[(usize, usize)]) -> bool {
 struct NeuralRerankOptions {
     ignore_gate: bool,
     relax_guards: bool,
-    force_exact_log_z: bool,
 }
 
 #[inline]
@@ -7220,7 +7189,6 @@ fn build_protected_cont_ranges_for_hyp(
             out.push(ProtectedContRange {
                 cont_byte_start: e_cont_start,
                 byte_end: e_end,
-                cont_chars: total_chars - 1,
             });
         }
     }
@@ -7270,7 +7238,7 @@ fn maybe_rerank_with_neural_with_opts(
         return false;
     }
 
-    let is_2code = is_neural_2code_regime(scheme, two_code_pass, nn.is_bpe(), committed_history.is_empty(), &unique_hyps[0]);
+    let is_2code = is_neural_2code_regime(scheme, two_code_pass, committed_history.is_empty(), &unique_hyps[0]);
     let fp = nn.active_fusion_params(lm.has_fivegram(), is_2code);
     if fp.alpha == 0.0 {
         return false;
@@ -7290,7 +7258,6 @@ fn maybe_rerank_with_neural_with_opts(
         eff_gate += compute_stage2_bo_boost_mult(unique_hyps, true) * eff_bo_boost;
     }
     if !is_2code
-        && nn.is_bpe()
         && lm.has_fivegram()
         && committed_history.is_empty()
         && unique_hyps[0].spans.len() == 1
@@ -7308,8 +7275,6 @@ fn maybe_rerank_with_neural_with_opts(
         return false;
     }
 
-    // Core Invariant #1: lock `en_auto_signature` under `!nn.is_bpe()`, unlock under `nn.is_bpe()`.
-    let top0_en_sig = (!opts.relax_guards && !nn.is_bpe()).then(|| en_auto_signature(&unique_hyps[0]));
     let top0_ni_spans: Vec<(usize, usize)> = if !opts.relax_guards && scheme == InputScheme::Tiger {
         jx_ni_spans(&unique_hyps[0])
             .into_iter()
@@ -7342,7 +7307,7 @@ fn maybe_rerank_with_neural_with_opts(
     } else {
         5.5
     };
-    let prune_tail_gap = nn.is_bpe() && !opts.ignore_gate && !opts.relax_guards;
+    let prune_tail_gap = !opts.ignore_gate && !opts.relax_guards;
     let top0_isolated_2char_w = (!opts.relax_guards)
         .then(|| compute_top0_isolated_2char_w(unique_hyps, lm.has_fivegram(), committed_history))
         .flatten();
@@ -7364,7 +7329,6 @@ fn maybe_rerank_with_neural_with_opts(
             }
         }
         if hyp.spans.last().is_some_and(|s| s.kind == SpanKind::IncompleteTail)
-            || top0_en_sig.as_ref().is_some_and(|sig0| en_auto_signature(hyp) != *sig0)
             || flips_ni_to_nin(hyp, &top0_ni_spans)
         {
             continue;
@@ -7394,7 +7358,7 @@ fn maybe_rerank_with_neural_with_opts(
         eligible_indices.push(i);
     }
 
-    if eligible_indices.len() < 2 || (!opts.force_exact_log_z && cancel_token.is_some_and(|c| c.is_cancelled())) {
+    if eligible_indices.len() < 2 || cancel_token.is_some_and(|c| c.is_cancelled()) {
         return false;
     }
 
@@ -7402,11 +7366,10 @@ fn maybe_rerank_with_neural_with_opts(
         .iter()
         .map(|&idx| unique_hyps[idx].rendered.clone())
         .collect();
-    let check_pins = nn.is_bpe() && store.has_any_pins_for_scheme(scheme);
-    let any_confirmed_oov = nn.is_bpe()
-        && eligible_indices
-            .iter()
-            .any(|&idx| !unique_hyps[idx].confirmed_oov_span_ranges.is_empty());
+    let check_pins = store.has_any_pins_for_scheme(scheme);
+    let any_confirmed_oov = eligible_indices
+        .iter()
+        .any(|&idx| !unique_hyps[idx].confirmed_oov_span_ranges.is_empty());
     let protected_ranges: Option<Vec<Vec<ProtectedContRange>>> = if any_confirmed_oov || check_pins {
         let built: Vec<Vec<ProtectedContRange>> = eligible_indices
             .iter()
@@ -7417,10 +7380,8 @@ fn maybe_rerank_with_neural_with_opts(
         None
     };
     let scratch = neural_scratch.get_or_insert_with(NeuralScratch::new);
-    let use_exact_z = opts.force_exact_log_z || nn.exact_log_z();
-    let effective_cancel = if opts.force_exact_log_z { None } else { cancel_token };
     let Some(nn_scores) = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-        committed_history, &cand_texts, protected_ranges.as_deref(), true, use_exact_z, lm.has_fivegram(), scratch, effective_cancel,
+        committed_history, &cand_texts, protected_ranges.as_deref(), true, lm.has_fivegram(), scratch, cancel_token,
     ) else {
         return false;
     };
@@ -7437,12 +7398,8 @@ fn maybe_rerank_with_neural_with_opts(
         let h = &unique_hyps[idx];
         let len_units = if gamma_f64 == 0.0 {
             0.0
-        } else if nn.is_tgrnn03() {
-            count_cjk_chars_and_ascii_words(&cand_texts[pos]) as f64
-        } else if nn.is_bpe() {
-            nn.count_candidate_tokens(&cand_texts[pos]) as f64
         } else {
-            cand_texts[pos].chars().filter(|&c| is_cjk_char(c)).count() as f64
+            count_cjk_chars_and_ascii_words(&cand_texts[pos]) as f64
         };
         let s_chan_and_seg = (h.score - h.user_score) - h.pure_lm1_score;
         let f = s_chan_and_seg + one_minus_lambda * (h.pure_lm1_score + alpha_f64 * cand_ll)
@@ -7730,7 +7687,7 @@ pub(crate) fn diagnose_waterfall_segments(
 
     if let Some(nn) = &lm.neural {
         let is_2code = stage1_all.first().is_some_and(|h| {
-            is_neural_2code_regime(active_scheme, used_two_code_pass, nn.is_bpe(), committed_history.is_empty(), h)
+            is_neural_2code_regime(active_scheme, used_two_code_pass, committed_history.is_empty(), h)
         });
         let k_pool = neural_rerank_k_cap(nn.top_k_rerank(), max_returned_cands, lm.has_fivegram(), is_2code);
         if s1_rank > k_pool {
@@ -7748,17 +7705,14 @@ pub(crate) fn diagnose_waterfall_segments(
 
         let base_s1_pool: Vec<BeamHyp> = stage1_all.iter().take(max_returned_cands).cloned().collect();
 
-        for (enabled, opts, stage) in [
-            (true, NeuralRerankOptions { ignore_gate: true, relax_guards: false, force_exact_log_z: false }, WaterfallStage::NeuralGateBlock),
-            (true, NeuralRerankOptions { ignore_gate: true, relax_guards: true, force_exact_log_z: false }, WaterfallStage::NeuralGuardBlock),
-            (!nn.exact_log_z(), NeuralRerankOptions { ignore_gate: true, relax_guards: false, force_exact_log_z: true }, WaterfallStage::NeuralSnlmApproxMiss),
+        for (opts, stage) in [
+            (NeuralRerankOptions { ignore_gate: true, relax_guards: false }, WaterfallStage::NeuralGateBlock),
+            (NeuralRerankOptions { ignore_gate: true, relax_guards: true }, WaterfallStage::NeuralGuardBlock),
         ] {
-            if enabled {
-                let mut cf = base_s1_pool.clone();
-                let _ = maybe_rerank_with_neural_with_opts(committed_history, used_two_code_pass, active_scheme, lm, store, segments, &mut cf, &mut nn_scratch, opts, None, &[]);
-                if top1_matches(&cf) {
-                    return WaterfallCaseDiag { stage, stage1_rank: Some(s1_rank), score_deficit };
-                }
+            let mut cf = base_s1_pool.clone();
+            let _ = maybe_rerank_with_neural_with_opts(committed_history, used_two_code_pass, active_scheme, lm, store, segments, &mut cf, &mut nn_scratch, opts, None, &[]);
+            if top1_matches(&cf) {
+                return WaterfallCaseDiag { stage, stage1_rank: Some(s1_rank), score_deficit };
             }
         }
     }
@@ -7797,9 +7751,11 @@ pub fn needs_pangu_space(left: char, right: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fivegram::{build_test_tcsknm03, FivegramLm};
-    use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
-    use crate::neural::{TinyTransformerLm, EN_ID};
+    use crate::fivegram::{build_custom_tgrlm06, build_sample_tgrlm06, FivegramLm};
+    use crate::neural::test_helpers::{
+        build_deterministic_tgrnn03, build_deterministic_tgrnn03_for_chars, fusion_params,
+    };
+    use crate::neural::TinyTransformerLm;
 
     const TEST_YAML: &str = "...\n人\t2289348\tjr\n仅\t92355\tjr\n写\t109315\twf\n个\t1485568\tjg\n服\t127960\tvz\n务\t178334\ths\n调\t121390\tsmg\n用\t607554\tty\n";
     const TEST_EN: &str = "rust\trust\t-7.6\t1\ncode\tcode\t-6.6\t1\ngithub\tGitHub\t-7.0\t1\n";
@@ -8000,7 +7956,7 @@ mod tests {
     }
 
     #[test]
-    fn test_neural_rerank_margin_gate_flip_and_en_hijack_guard() {
+    fn test_neural_rerank_margin_gate_flip_and_guard_block() {
         let mut fx = TestFixture::new();
         let segs_jr = [dual("jr")];
         let base_out = fx.decode(&segs_jr, None);
@@ -8009,8 +7965,12 @@ mod tests {
         let stage1_gap = stage1_max - base_out.candidates[1].score;
         assert!(stage1_gap > 0.1);
 
-        let cfg_gated = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: (stage1_gap * 0.5) as f32, ..SyntheticConfig::default() };
-        fx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_gated, &['人', '仅'], &[(6, -8.0), (7, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, (stage1_gap * 0.5) as f32); 4],
+            &['人', '仅'],
+            &[('人', -8.0), ('仅', 8.0)],
+        );
+        fx.lm.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         let gated_out = fx.decode(&segs_jr, None);
         assert_eq!(gated_out.candidates[0].text, "人");
         assert!((gated_out.candidates[0].score - stage1_max).abs() < 1e-12);
@@ -8023,24 +7983,26 @@ mod tests {
         assert!(cache.neural_scratch.is_some());
 
         let mut hfx = TestFixture::new();
-        hfx.dict = TigerDict::from_yaml("...\n甲\t2000000\tab\n乙\t2000000\tef\n").unwrap();
-        hfx.lexicon = EnglishLexicon::from_tsv("abef\tabef\t-5.5\t1\n");
-        hfx.lm = ZhLm::from_tsv("U\t甲\t-4.5\nU\t乙\t-4.5\nB\t甲乙\t-1.2\nW\t甲乙\t1.4\n");
+        hfx.dict = TigerDict::from_yaml("...\n谢\t500000\tsz\n你\t1150732\tjx\n您\t70259\tjxy\n").unwrap();
+        hfx.lexicon = EnglishLexicon::from_tsv("");
+        hfx.lm = ZhLm::from_tsv("U\t谢\t-5.0\nU\t你\t-4.5\nU\t您\t-4.6\nB\t谢谢\t-0.8\nB\t谢你\t-2.4\nB\t谢您\t-1.2\nW\t谢谢\t1.8\n");
 
-        let segs_hijack = [dual("abef")];
-        let pre_nn = hfx.decode(&segs_hijack, None);
-        assert_eq!(pre_nn.candidates[0].text, "甲乙");
-        assert!(pre_nn.candidates.iter().any(|c| c.text == "abef" && c.spans.iter().any(|s| s.kind == SpanKind::EngAuto)));
+        let segs_guard = [dual("szszjx")];
+        let pre_nn = hfx.decode(&segs_guard, None);
+        assert_eq!(pre_nn.candidates[0].text, "谢谢你");
+        assert!(pre_nn.candidates.iter().any(|c| c.text == "谢谢您"));
 
-        let cfg_hijack = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 50.0, ..SyntheticConfig::default() };
-        hfx.lm.set_neural(TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&cfg_hijack, &['甲', '乙'], &[(EN_ID as usize, 25.0), (6, -10.0), (7, -10.0)], true),
-        ).unwrap());
-        let guarded_out = hfx.decode(&segs_hijack, None);
-        assert_eq!(guarded_out.candidates[0].text, "甲乙");
+        let g_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 50.0); 4],
+            &['谢', '你', '您'],
+            &[('你', -8.0), ('您', 20.0)],
+        );
+        hfx.lm.set_neural(TinyTransformerLm::from_bytes(g_bytes).unwrap());
+        let guarded_out = hfx.decode(&segs_guard, None);
+        assert_eq!(guarded_out.candidates[0].text, "谢谢你");
 
         let diag = diagnose_waterfall_segments(
-            &segs_hijack, "", &guarded_out.telemetry, &["abef".to_string()],
+            &segs_guard, "", &guarded_out.telemetry, &["谢谢您".to_string()],
             &hfx.config, &hfx.dict, &hfx.lexicon, &hfx.lm, &hfx.companion, &hfx.store, PackOverlay::empty_ref(), None,
         );
         assert_eq!(diag.stage, WaterfallStage::NeuralGuardBlock);
@@ -8076,8 +8038,8 @@ mod tests {
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml("...\n谢\t500000\tsz\n你\t1150732\tjx\n你\t256\tjxyx\n您\t70259\tjxy\n您\t397\tjxyh\n").unwrap();
         fx.lm = ZhLm::from_tsv("U\t谢\t-5.0\nU\t你\t-4.5\nU\t您\t-4.6\nB\t谢谢\t-0.8\nB\t谢你\t-2.4\nB\t谢您\t-1.2\nW\t谢谢\t1.8\n");
-        let cfg_nn = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 50.0, ..SyntheticConfig::default() };
-        fx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_nn, &['谢', '你', '您'], &[(7, -8.0), (8, 20.0)], true)).unwrap());
+        let nn_bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 50.0); 4], &['谢', '你', '您'], &[('你', -8.0), ('您', 20.0)]);
+        fx.lm.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
 
         let out = fx.decode(&[dual("szszjx")], None);
         assert_eq!(out.candidates[0].text, "谢谢你");
@@ -8098,9 +8060,8 @@ mod tests {
         let s1_gap = base.candidates[0].score - base.candidates[1].score;
         assert!(s1_gap > 1.5 && s1_gap < 2.6);
 
-        let cfg_nn = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
         let mut nn = TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&cfg_nn, &['甲', '乙', '丙', '丁'], &[(6, 0.0), (7, 0.0), (8, 1.25), (9, 1.25)], true),
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['甲', '乙', '丙', '丁'], &[('丙', 1.25), ('丁', 1.25)]),
         ).unwrap();
         nn.override_fusion_params(Some(0.0), Some(0.0), Some(0.0));
         fx.lm.set_neural(nn);
@@ -8117,31 +8078,36 @@ mod tests {
         let model_gap = base_jr.candidates[0].score - base_jr.candidates[1].score;
         assert!(model_gap > 0.2);
 
-        let cfg_u = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: (model_gap + 0.8) as f32, ..SyntheticConfig::default() };
-        ufx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_u, &['人', '仅'], &[(6, 0.0), (7, 3.0)], true)).unwrap());
+        let r_u = [fusion_params(1.0, 0.0, (model_gap + 0.8) as f32); 4];
+        ufx.lm.set_neural(TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(r_u, &['人', '仅'], &[('仅', 3.0)])).unwrap());
 
         let entities = HashMap::from([("人".to_string(), 4.0)]);
         let extras = ExtraScoringContext { live_entities: Some(&entities), ..Default::default() };
         let out_user = ufx.decode_ext(&[dual("jr")], "", PackOverlay::empty_ref(), 0, &extras, None);
         assert!(out_user.telemetry.neural_escalated && out_user.candidates[0].text == "人");
 
-        ufx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_u, &['仅'], &[(6, 20.0)], true)).unwrap());
+        ufx.lm.set_neural(TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(r_u, &['仅'], &[('仅', 20.0)])).unwrap());
         assert_eq!(ufx.decode(&[dual("jr")], None).candidates[0].text, "人");
     }
 
     #[test]
     fn test_backoff_aware_gate_tau_escalates_on_5g_backoff_and_skips_on_observed_4gram() {
         let build_5g = |include_4gram_jia: bool| {
-            let quad: &[crate::fivegram::TestNgramBlock<'_>] = if include_4gram_jia { &[(&[3, 4, 5], 0, &[(6, 225)])] } else { &[] };
-            build_test_tcsknm03(
+            // `codebook[0][57] == -1.168 == codebook[2][49]`, so 4-gram and 2-gram have identical score gap.
+            let tri: &[crate::fivegram::TestNgramBlock<'_>] = if include_4gram_jia { &[(&[4, 5], 0, &[])] } else { &[] };
+            let quad: &[crate::fivegram::TestNgramBlock<'_>] = if include_4gram_jia { &[(&[3, 4, 5], 0, &[(6, 49)])] } else { &[] };
+            build_custom_tgrlm06(
                 &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("我", 220), ("们", 210), ("的", 240), ("甲", 180), ("乙", 180)],
-                [&[(&[5], 0, &[(6, 225), (7, 195)])], &[], quad, &[]],
+                [&[(&[5], 0, &[(6, 57), (7, 49)])], tri, quad, &[]],
             )
         };
 
         let yaml = "...\n我\t2000000\taa\n们\t2000000\tbb\n的\t2000000\tcc\n甲\t2000000\tdd\n乙\t1000000\tdd\n";
-        let cfg_nn = SyntheticConfig { alpha_5g: 1.0, eos_w_5g: 0.0, gate_tau_5g: 1.0, ..SyntheticConfig::default() };
-        let nn_bytes = build_synthetic_tgrnn01(&cfg_nn, &['我', '们', '的', '甲', '乙'], &[(9, -8.0), (10, 8.0)], true);
+        let nn_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 1.0); 4],
+            &['我', '们', '的', '甲', '乙'],
+            &[('甲', -8.0), ('乙', 8.0)],
+        );
 
         let make_fx = |include_4g: bool| {
             let mut fx = TestFixture::new();
@@ -8315,12 +8281,10 @@ mod tests {
         assert_eq!(out_with_hist.candidates[0].text, "量子纠缠");
         assert!(((out_with_hist.candidates[0].score - out_no_hist.candidates[1].score) - 2.00).abs() < 1e-6);
 
-        let cfg_nn = SyntheticConfig { alpha_3g: 0.4, eos_w_3g: 0.0, gate_tau_3g: 0.2, ..SyntheticConfig::default() };
-        let nn_bytes = build_synthetic_tgrnn01(
-            &cfg_nn,
+        let nn_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(0.4, 0.0, 0.2); 4],
             &['甲', '乙', '丙', '丁', '量', '子', '纠', '缠'],
-            &[(6, 0.1), (7, 0.1), (8, 0.1), (9, 0.1), (10, 0.0), (11, 0.0), (12, 0.0), (13, 0.0)],
-            true,
+            &[('甲', 0.1), ('乙', 0.1), ('丙', 0.1), ('丁', 0.1)],
         );
         let mut nn = TinyTransformerLm::from_bytes(nn_bytes).unwrap();
         nn.override_fusion_params(Some(0.5), Some(0.0), Some(0.0));
@@ -8347,9 +8311,10 @@ mod tests {
         assert_eq!((&stage1_out.candidates[0].text[..], &stage1_out.candidates[1].text[..]), ("人", "仅"));
         assert!(!stage1_out.telemetry.neural_escalated);
 
-        let cfg_nn = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
         let mut fx_nn = TestFixture::new();
-        fx_nn.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_nn, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true)).unwrap());
+        fx_nn.lm.set_neural(TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['人', '仅'], &[('仅', 8.0)]),
+        ).unwrap());
 
         let latest_seq = AtomicU64::new(42);
         let mut cache = IncrementalDecodeCache::new();
@@ -8454,13 +8419,16 @@ mod tests {
 
     #[test]
     fn test_bos_initial_backoff_gate_and_isolated_2char_anti_flip_guard() {
-        let bos_5g = build_test_tcsknm03(
+        let bos_5g = build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("甲", 190), ("乙", 180), ("丙", 200), ("丁", 200), ("东", 200), ("欧", 190), ("区", 188)],
-            [&[(&[1], 0, &[(3, 225), (4, 195)]), (&[7], 0, &[(8, 220), (9, 210)])], &[], &[], &[]],
+            [&[(&[1], 0, &[(3, 56), (4, 48)]), (&[7], 0, &[(8, 55), (9, 52)])], &[], &[], &[]],
         );
 
-        let cfg_nn = SyntheticConfig { alpha_5g: 1.0, eos_w_5g: 0.0, gate_tau_5g: 1.0, ..SyntheticConfig::default() };
-        let nn_bytes = build_synthetic_tgrnn01(&cfg_nn, &['甲', '乙', '丙', '丁', '东', '欧', '区'], &[(6, -8.0), (7, 8.0), (11, -8.0), (12, 8.0)], true);
+        let nn_bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 1.0); 4],
+            &['甲', '乙', '丙', '丁', '东', '欧', '区'],
+            &[('甲', -8.0), ('乙', 8.0), ('欧', -8.0), ('区', 8.0)],
+        );
 
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml("...\n甲\t2000000\taax\n乙\t1000000\taaz\n丙\t2000000\tbb\n丁\t2000000\tcc\n东\t2000000\try\n欧\t2000000\tnbz\n区\t1500000\tnbw\n").unwrap();
@@ -8518,9 +8486,8 @@ mod tests {
         fx.dict = TigerDict::from_yaml("...\n甲\t2000000\tab\n丙\t1500000\tab\n乙\t2000000\tef\n丁\t1500000\tef\n").unwrap();
         fx.lexicon = EnglishLexicon::from_tsv("abef\tabef\t-4.2\t1\n");
         fx.lm = ZhLm::from_tsv("U\t甲\t-4.5\nU\t乙\t-4.5\nU\t丙\t-4.8\nU\t丁\t-4.8\nB\t甲乙\t-1.0\nB\t丙丁\t-1.8\nB\t甲丁\t-2.4\nW\t甲乙\t1.8\n");
-        let cfg_nn = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 50.0, ..SyntheticConfig::default() };
         fx.lm.set_neural(TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&cfg_nn, &['甲', '乙', '丙', '丁'], &[(6, 2.0), (7, 2.0), (8, -12.0), (9, -12.0)], true),
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 50.0); 4], &['甲', '乙', '丙', '丁'], &[('甲', 2.0), ('乙', 2.0), ('丙', -12.0), ('丁', -12.0)]),
         ).unwrap());
 
         let out_resort = fx.decode(&[dual("abef")], None);
@@ -8533,9 +8500,8 @@ mod tests {
         let mut fx2 = TestFixture::new();
         fx2.dict = TigerDict::from_yaml("...\n甲\t2000000\taa\n丙\t500000\taa\n乙\t2000000\tbb\n丁\t1800000\tbb\n").unwrap();
         fx2.lm = ZhLm::from_tsv("U\t甲\t-4.5\nU\t乙\t-4.5\nU\t丁\t-4.7\nU\t丙\t-9.5\nB\t甲乙\t-1.2\nB\t甲丁\t-1.5\nB\t丙丁\t-4.5\n");
-        let cfg_tight = SyntheticConfig { alpha_3g: 0.5, eos_w_3g: 0.0, gate_tau_3g: 1.2, ..SyntheticConfig::default() };
         fx2.lm.set_neural(TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&cfg_tight, &['甲', '乙', '丙', '丁'], &[(6, 0.0), (7, 0.0), (8, 0.0), (9, 2.0)], true),
+            build_deterministic_tgrnn03_for_chars([fusion_params(0.5, 0.0, 1.2); 4], &['甲', '乙', '丙', '丁'], &[('丁', 2.0)]),
         ).unwrap());
 
         let entities = HashMap::from([("丙丁".to_string(), 8.8)]);
@@ -8575,7 +8541,7 @@ mod tests {
 
     #[test]
     fn test_p0_5_standard_5gram_total_keys_2_incremental_cache_parity() {
-        let buf = build_test_tcsknm03(
+        let buf = build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("甲", 200), ("乙", 180), ("丙", 190)],
             [&[], &[], &[], &[]],
         );
@@ -8721,9 +8687,10 @@ mod tests {
         fx.dict = TigerDict::from_yaml(&yaml).unwrap();
         fx.lexicon = EnglishLexicon::from_tsv("");
         fx.lm = ZhLm::from_tsv("");
-        fx.lm.set_fivegram(FivegramLm::from_bytes(build_test_tcsknm03(&vocab, [&[], &[], &[], &[]])).unwrap());
-        let nn_cfg = SyntheticConfig { top_k_rerank: 8, gate_tau_5g: 20.0, ..SyntheticConfig::default() };
-        fx.lm.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &chars, &[(11, 9.0)], true)).unwrap());
+        fx.lm.set_fivegram(FivegramLm::from_bytes(build_custom_tgrlm06(&vocab, [&[], &[], &[], &[]])).unwrap());
+        fx.lm.set_neural(TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &chars, &[('六', 9.0)]),
+        ).unwrap());
 
         let segs = [dual("aa")];
         let out = fx.decode(&segs, None);
@@ -8737,7 +8704,7 @@ mod tests {
 
     #[test]
     fn test_fivegram_cache_persists_until_engine_revision_changes() {
-        let make_model = |p| FivegramLm::from_bytes(build_test_tcsknm03(
+        let make_model = |p| FivegramLm::from_bytes(build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("甲", 180), ("乙", 170), ("丙", p)],
             [&[], &[], &[], &[]],
         )).unwrap();
@@ -8803,117 +8770,14 @@ mod tests {
         }
     }
 
-    /// Dev-only mode-free accuracy and Stage-1 keystroke benchmark. Model paths are
-    /// supplied by the caller; no holdout corpus is accepted by this harness.
-    #[test]
-    #[ignore]
-    fn benchmark_mode_free_chime_dev() {
-        use std::{path::Path, time::Instant};
-        let corpus = std::env::var("TIGER_DEV_CORPUS").expect("TIGER_DEV_CORPUS");
-        assert_eq!(Path::new(&corpus).file_name().unwrap(), "chime_dev.tsv");
-        let data = std::env::var("TIGER_DEV_DATA").unwrap_or_else(|_| "data".into());
-        let mut engine = crate::Engine::load_text_only_for_compile(Path::new(&data)).unwrap();
-        if let Ok(path) = std::env::var("TIGER_DEV_FIVEGRAM") {
-            engine.lm.set_fivegram(FivegramLm::load(Path::new(&path)).unwrap());
-        }
-        if let Ok(path) = std::env::var("TIGER_DEV_NEURAL") {
-            engine.set_neural(TinyTransformerLm::load(Path::new(&path)).unwrap());
-        }
-        let normalize = |s: &str| s.chars().filter(|&c| !matches!(c,
-            '，' | '。' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’' |
-            '（' | '）' | '《' | '》' | '【' | '】' | '—' | '…' | ',' | '.' | '!' | '?'
-        )).collect::<String>().trim().to_string();
-        let raw = std::fs::read_to_string(corpus).unwrap();
-        let targets: Vec<Vec<String>> = raw.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .map(|l| l.split('\t').nth(5).unwrap().split('|').map(&normalize).collect()).collect();
-        assert_eq!(targets.len(), 1258);
-        let mut records = Vec::new();
-        for two_code in [false, true] {
-            let cases: Vec<_> = targets.iter().map(|alts| {
-                let mut keys = String::new();
-                let mut ascii = String::new();
-                for ch in alts[0].chars() {
-                    if is_cjk_char(ch) {
-                        keys.push_str(&engine.encode_sentence_hint(&ascii, false));
-                        ascii.clear();
-                        if two_code {
-                            let info = engine.dict.lookup_char_info(ch, true).unwrap();
-                            let code = info.codes.iter().find(|b| b.code.len() == 2)
-                                .map_or_else(|| info.codes[0].code.chars().take(2).collect(), |b| b.code.clone());
-                            keys.push_str(&code);
-                        } else {
-                            keys.push_str(&engine.encode_sentence_hint(&ch.to_string(), false));
-                        }
-                    } else {
-                        ascii.push(ch);
-                    }
-                }
-                keys.push_str(&engine.encode_sentence_hint(&ascii, false));
-                if !two_code { keys = engine.encode_sentence_hint(&alts[0], false); }
-                (alts, keys)
-            }).collect();
-            let config = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
-            let mut hits = 0;
-            let mut top5 = 0;
-            let mut outputs = Vec::new();
-            for (alts, keys) in &cases {
-                let mut session = crate::Session::new(config.clone());
-                let out = if std::env::var_os("TIGER_DEV_INCREMENTAL").is_some() {
-                    let mut out = session.snapshot(&engine);
-                    for ch in keys.chars() {
-                        let action = if ch == ' ' { tiger_types::KeyAction::Space } else { tiger_types::KeyAction::Char { ch } };
-                        out = session.handle_key(&engine, action);
-                    }
-                    out
-                } else { session.handle_sequence_fast(&engine, keys) };
-                let correct = |text: &str| alts.iter().any(|a| a.replace(' ', "") == text.replace(' ', ""));
-                let got = format!("{}{}", out.committed_history, out.candidates.first().map_or("", |c| c.text.as_str()));
-                hits += usize::from(correct(&got));
-                top5 += usize::from(out.candidates.iter().take(5).any(|c| correct(&format!("{}{}", out.committed_history, c.text))));
-                let diag = (!correct(&got) && std::env::var_os("TIGER_DEV_WATERFALL").is_some())
-                    .then(|| engine.diagnose_waterfall(keys, alts, &config, Some(&session)));
-                outputs.push(serde_json::json!({"expected": alts, "keys": keys, "got": got, "waterfall": diag.map(|d| format!("{d:?}")),
-                    "regime": REGIME_PROBE.with(|p| p.borrow().clone()),
-                    "committed": out.committed_history,
-                    "neural_escalated": session.step_telemetry_ref().neural_escalated,
-                    "stage1_gap": session.step_telemetry_ref().stage1_top2_gap,
-                    "stage1_top1": session.step_telemetry_ref().stage1_top1_text,
-                    "spans": out.candidates.first().map(|c| c.spans.iter().map(|s| (&s.raw_code, &s.surface, s.kind)).collect::<Vec<_>>()),
-                    "candidates": out.candidates.iter().take(8).map(|c| &c.text).collect::<Vec<_>>() }));
-            }
-            eprintln!("DEV two_code={two_code} hits={hits}/{} top5={top5}", cases.len());
-            let mut latency = Vec::new();
-            if std::env::var_os("TIGER_DEV_LATENCY").is_some() {
-                let nn = engine.lm.neural.take();
-                for (_, keys) in &cases {
-                    let mut session = crate::Session::new(config.clone());
-                    for ch in keys.chars() {
-                        let start = Instant::now();
-                        let _ = session.handle_key(&engine, tiger_types::KeyAction::Char { ch });
-                        latency.push(start.elapsed().as_nanos() as f64 / 1000.0);
-                    }
-                }
-                engine.lm.neural = nn;
-            }
-            latency.sort_by(f64::total_cmp);
-            let pct = |p: f64| latency.get(((latency.len().saturating_sub(1)) as f64 * p) as usize).copied();
-            let record = serde_json::json!({"two_code": two_code, "hits": hits, "total": cases.len(), "top5": top5,
-                "stage1_us": [pct(0.5), pct(0.95), pct(0.99)], "outputs": outputs});
-            eprintln!("DEV stage1_us={:?}", record["stage1_us"]);
-            records.push(record);
-        }
-        if let Ok(path) = std::env::var("TIGER_DEV_REPORT") {
-            std::fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
-        }
-    }
-
     #[test]
     fn test_neural_non_finite_fusion_aborts_and_returns_false() {
         let mut fx = TestFixture::new();
         fx.dict = TigerDict::from_yaml("...\n人\t2289348\tjr\n仅\t92355\tjr\n").unwrap();
-        let bytes = build_synthetic_tgrnn01(
-            &SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 50.0, ..SyntheticConfig::default() },
-            &['人', '仅'], &[(6, -2.0), (7, 2.0)], true,
+        let bytes = build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 50.0); 4],
+            &['人', '仅'],
+            &[('人', -2.0), ('仅', 2.0)],
         );
         fx.lm.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         let mut hyps = vec![
@@ -8962,8 +8826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hoisted_resolve_ctx_parity_and_compound2_across_fivegram_backends() {
-        let (tcs_b, tgr4_b, tgr5_b, tgr6_b) = crate::fivegram::build_matched_fivegram_backends();
+    fn test_hoisted_resolve_ctx_parity_and_compound2_tgrlm06() {
         let yaml = concat!(
             "...\n我\t2000000\tt\ttu\n们\t2000000\tjm\n的\t2000000\tu\tun\n",
             "月\t1500000\tvv\n腰\t1400000\tvv\n肚\t1300000\tvv\n朋\t120000\tvvab\n",
@@ -8974,91 +8837,76 @@ mod tests {
             "W\t我们\t1.95\nW\t朋友\t2.10\nW\t国家\t1.80\n",
         );
 
-        let mut tgr5_out_cands = None;
-        let mut tgr6_out_cands = None;
-        for (label, bytes) in [
-            ("TCSKNM03", tcs_b),
-            ("TGRLM04", tgr4_b),
-            ("TGRLM05", tgr5_b),
-            ("TGRLM06", tgr6_b),
-        ] {
-            let mut fx = TestFixture::new();
-            fx.dict = TigerDict::from_yaml(yaml).unwrap();
-            fx.lexicon = EnglishLexicon::from_tsv("");
-            fx.lm = ZhLm::from_tsv(lm_tsv);
-            fx.lm.set_fivegram(FivegramLm::from_bytes(bytes).unwrap());
-            fx.lm.build_compound2_index(&fx.dict);
-            fx.config.enable_user_learning = false;
-            assert!(!fx.lm.lookup_compound2(*b"vvuu").is_empty(), "{label}: expected ZhCompound2 bridge for vvuu");
+        let mut fx = TestFixture::new();
+        fx.dict = TigerDict::from_yaml(yaml).unwrap();
+        fx.lexicon = EnglishLexicon::from_tsv("");
+        fx.lm = ZhLm::from_tsv(lm_tsv);
+        fx.lm.set_fivegram(FivegramLm::from_bytes(build_sample_tgrlm06()).unwrap());
+        fx.lm.build_compound2_index(&fx.dict);
+        fx.config.enable_user_learning = false;
+        assert!(!fx.lm.lookup_compound2(*b"vvuu").is_empty(), "expected ZhCompound2 bridge for vvuu");
 
-            // 1. Direct hoisted vs unhoisted `eval_compound2_steps` and two 2-key `eval_zh_step` parity (< 1e-12),
-            // both with and without `FivegramProbCache`.
-            let env = DecodeEnv {
-                config: &fx.config, dict: &fx.dict, lexicon: &fx.lexicon, lm: &fx.lm,
-                store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
-                extras: &ExtraScoringContext::default(), reject_tail_max_len: None,
-                scheme: InputScheme::Tiger, two_code_pass: true, has_custom_phrases: false, has_user_signals: false,
-            };
-            let prev_node = ArenaNode {
-                score: -10.0, path_hash: 0x1234,
-                tokens_packed: pack_state_k0([ContextToken::Zh('们'), ContextToken::Zh('的')]),
-                cum_user_score: 0.0,
-                zh_tail: ['我', '们', '的', '\0', '\0'],
-                fg_hist: [BOS_CP, '我' as u32, '们' as u32, '的' as u32],
-                prev_node: NO_NODE, edge_pos: 4, edge_idx: 0, span_count: 3,
-                zh_tail_len: 3, fg_flags: pack_fg_flags(4, false, false),
-            };
-            let hoisted_ctx = fx.lm.resolve_fivegram_ctx(&prev_node.fg_hist[..prev_node.fg_hist_len() as usize]).unwrap();
-            let hoisted_tail = fx.lm.resolve_zh_tail(&prev_node.zh_tail[..prev_node.zh_tail_len as usize]);
-            let (c2_h1, c2_h2) = eval_compound2_steps(
-                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
-                &prev_node, 6, None, Some(&hoisted_ctx), Some(&hoisted_tail), None,
-            );
-            let (c2_u1, c2_u2) = eval_compound2_steps(
-                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
-                &prev_node, 6, None, None, None, None,
-            );
-            let mut pcache = FivegramProbCache::new();
-            let (c2_c1, c2_c2) = eval_compound2_steps(
-                &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
-                &prev_node, 6, None, Some(&hoisted_ctx), Some(&hoisted_tail), Some(&mut pcache),
-            );
-            // Two separate 2-key Zh edges (unhoisted & hoisted)
-            let zh_s1 = eval_zh_step(
-                &env, '朋', "vv", "朋", -0.55, -0.1,
-                unpack_state_k0(prev_node.tokens_packed), &prev_node.zh_tail, prev_node.zh_tail_len,
-                &prev_node.fg_hist, prev_node.fg_hist_len(), Some('的'), None, None, None,
-            );
-            let ctx_after_c1 = fx.lm.resolve_fivegram_ctx(&zh_s1.next_fg[..zh_s1.next_fg_len as usize]).unwrap();
-            let tail_after_c1 = fx.lm.resolve_zh_tail(&zh_s1.next_tail[..zh_s1.next_tail_len as usize]);
-            let zh_s2 = eval_zh_step(
-                &env, '友', "uu", "友", 0.0, 0.0,
-                zh_s1.next_tokens, &zh_s1.next_tail, zh_s1.next_tail_len,
-                &zh_s1.next_fg, zh_s1.next_fg_len, Some('朋'), Some(&ctx_after_c1), Some(&tail_after_c1), None,
-            );
-            for (name, a1, a2) in [("unhoisted", &c2_u1, &c2_u2), ("cached", &c2_c1, &c2_c2), ("two_zh", &zh_s1, &zh_s2)] {
-                assert!((c2_h1.total_span_score - a1.total_span_score).abs() < 1e-12, "{label} {name} step1");
-                assert!((c2_h2.total_span_score - a2.total_span_score).abs() < 1e-12, "{label} {name} step2");
-                assert_eq!((c2_h1.matched_order, c2_h2.matched_order), (a1.matched_order, a2.matched_order), "{label} {name} order");
-            }
-
-            // 2. End-to-end 2code decoding with PrefixReuse + FivegramProbCache vs fresh uncached decode.
-            let keys = "tujmunvvuu";
-            let fresh_full = fx.decode(&[dual(keys)], None);
-            assert_eq!(fresh_full.candidates[0].text, "我们的朋友", "{label} should decode compound2 target");
-            let mut inc_cache = IncrementalDecodeCache::new();
-            for len in (1..=keys.len()).chain((1..keys.len()).rev()) {
-                let inc = fx.decode(&[dual(&keys[..len])], Some(&mut inc_cache));
-                let fresh = fx.decode(&[dual(&keys[..len])], None);
-                assert_candidates_eq(&inc.candidates, &fresh.candidates);
-            }
-            if label == "TGRLM05" {
-                tgr5_out_cands = Some(fresh_full.candidates);
-            } else if label == "TGRLM06" {
-                tgr6_out_cands = Some(fresh_full.candidates);
-            }
+        // 1. Direct hoisted vs unhoisted `eval_compound2_steps` and two 2-key `eval_zh_step` parity (< 1e-12),
+        // both with and without `FivegramProbCache`.
+        let env = DecodeEnv {
+            config: &fx.config, dict: &fx.dict, lexicon: &fx.lexicon, lm: &fx.lm,
+            store: &fx.store, pack_overlay: PackOverlay::empty_ref(),
+            extras: &ExtraScoringContext::default(), reject_tail_max_len: None,
+            scheme: InputScheme::Tiger, two_code_pass: true, has_custom_phrases: false, has_user_signals: false,
+        };
+        let prev_node = ArenaNode {
+            score: -10.0, path_hash: 0x1234,
+            tokens_packed: pack_state_k0([ContextToken::Zh('们'), ContextToken::Zh('的')]),
+            cum_user_score: 0.0,
+            zh_tail: ['我', '们', '的', '\0', '\0'],
+            fg_hist: [BOS_CP, '我' as u32, '们' as u32, '的' as u32],
+            prev_node: NO_NODE, edge_pos: 4, edge_idx: 0, span_count: 3,
+            zh_tail_len: 3, fg_flags: pack_fg_flags(4, false, false),
+        };
+        let hoisted_ctx = fx.lm.resolve_fivegram_ctx(&prev_node.fg_hist[..prev_node.fg_hist_len() as usize]).unwrap();
+        let hoisted_tail = fx.lm.resolve_zh_tail(&prev_node.zh_tail[..prev_node.zh_tail_len as usize]);
+        let (c2_h1, c2_h2) = eval_compound2_steps(
+            &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+            &prev_node, 6, None, Some(&hoisted_ctx), Some(&hoisted_tail), None,
+        );
+        let (c2_u1, c2_u2) = eval_compound2_steps(
+            &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+            &prev_node, 6, None, None, None, None,
+        );
+        let mut pcache = FivegramProbCache::new();
+        let (c2_c1, c2_c2) = eval_compound2_steps(
+            &env, "vvuu", '朋', -0.55, -0.1, '友', 0.0, 0.0,
+            &prev_node, 6, None, Some(&hoisted_ctx), Some(&hoisted_tail), Some(&mut pcache),
+        );
+        // Two separate 2-key Zh edges (unhoisted & hoisted)
+        let zh_s1 = eval_zh_step(
+            &env, '朋', "vv", "朋", -0.55, -0.1,
+            unpack_state_k0(prev_node.tokens_packed), &prev_node.zh_tail, prev_node.zh_tail_len,
+            &prev_node.fg_hist, prev_node.fg_hist_len(), Some('的'), None, None, None,
+        );
+        let ctx_after_c1 = fx.lm.resolve_fivegram_ctx(&zh_s1.next_fg[..zh_s1.next_fg_len as usize]).unwrap();
+        let tail_after_c1 = fx.lm.resolve_zh_tail(&zh_s1.next_tail[..zh_s1.next_tail_len as usize]);
+        let zh_s2 = eval_zh_step(
+            &env, '友', "uu", "友", 0.0, 0.0,
+            zh_s1.next_tokens, &zh_s1.next_tail, zh_s1.next_tail_len,
+            &zh_s1.next_fg, zh_s1.next_fg_len, Some('朋'), Some(&ctx_after_c1), Some(&tail_after_c1), None,
+        );
+        for (name, a1, a2) in [("unhoisted", &c2_u1, &c2_u2), ("cached", &c2_c1, &c2_c2), ("two_zh", &zh_s1, &zh_s2)] {
+            assert!((c2_h1.total_span_score - a1.total_span_score).abs() < 1e-12, "TGRLM06 {name} step1");
+            assert!((c2_h2.total_span_score - a2.total_span_score).abs() < 1e-12, "TGRLM06 {name} step2");
+            assert_eq!((c2_h1.matched_order, c2_h2.matched_order), (a1.matched_order, a2.matched_order), "TGRLM06 {name} order");
         }
-        assert_candidates_eq(tgr5_out_cands.as_ref().unwrap(), tgr6_out_cands.as_ref().unwrap());
+
+        // 2. End-to-end 2code decoding with PrefixReuse + FivegramProbCache vs fresh uncached decode.
+        let keys = "tujmunvvuu";
+        let fresh_full = fx.decode(&[dual(keys)], None);
+        assert_eq!(fresh_full.candidates[0].text, "我们的朋友", "TGRLM06 should decode compound2 target");
+        let mut inc_cache = IncrementalDecodeCache::new();
+        for len in (1..=keys.len()).chain((1..keys.len()).rev()) {
+            let inc = fx.decode(&[dual(&keys[..len])], Some(&mut inc_cache));
+            let fresh = fx.decode(&[dual(&keys[..len])], None);
+            assert_candidates_eq(&inc.candidates, &fresh.candidates);
+        }
     }
 
     #[test]
@@ -9088,15 +8936,7 @@ mod tests {
         let closed = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 0.01, backoff_gate_boost: 0.0 };
         let open = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
         // Boost token 261 ("乙") heavily (`logit = 128 * 0.05 = +6.4` vs `0.0` for "甲").
-        let nn_2code_open = TinyTransformerLm::from_bytes(
-            crate::neural::test_helpers::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
-        ).unwrap();
-        let nn_std_open = TinyTransformerLm::from_bytes(
-            crate::neural::test_helpers::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
-        ).unwrap();
-        assert!(nn_2code_open.is_tgrnn03() && nn_2code_open.exact_log_z());
-
-        let fg_bytes = build_test_tcsknm03(
+        let fg_bytes = build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("甲", 200), ("乙", 160), ("丙", 190), ("丁", 190)],
             [&[], &[], &[], &[]],
         );
@@ -9119,7 +8959,7 @@ mod tests {
         // 4-code `std` input "aabb" ("甲" vs "乙") vs 3-span `2code` input "aaccdd" ("甲丙丁" vs "乙丙丁").
         for with_fg in [false, true] {
             let fx_2c = mk_fx(with_fg, TinyTransformerLm::from_bytes(
-                crate::neural::test_helpers::build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+                build_deterministic_tgrnn03([closed, open, closed, open], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
             ).unwrap());
             let out_std = fx_2c.decode(&[dual("aabb")], None);
             assert_eq!(out_std.candidates[0].text, "甲", "with_fg={with_fg}: std regime closed must keep Stage-1 Top-1");
@@ -9129,7 +8969,7 @@ mod tests {
             assert!(out_2c.telemetry.neural_escalated);
 
             let fx_std = mk_fx(with_fg, TinyTransformerLm::from_bytes(
-                crate::neural::test_helpers::build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
+                build_deterministic_tgrnn03([open, closed, open, closed], 1.0, 1.0, &extra_tokens, &merges, &[(261, 0.05)]),
             ).unwrap());
             let out_std2 = fx_std.decode(&[dual("aabb")], None);
             assert_eq!(out_std2.candidates[0].text, "乙", "with_fg={with_fg}: std regime open must flip to 乙");
@@ -9138,25 +8978,26 @@ mod tests {
             assert_eq!(out_2c2.candidates[0].text, "甲丙丁", "with_fg={with_fg}: 2code regime closed must keep Stage-1 Top-1");
             assert!(!out_2c2.telemetry.neural_escalated);
         }
-        let _ = (nn_2code_open, nn_std_open);
 
         // 2. `TGRNN03` forces on-disk header `char_gamma = 0.0`; explicit runtime override
         // (`TIGER_NEURAL_GAMMA` / `override_fusion_params`) counts CJK chars + ASCII words (not BPE tokens).
         let r_gam0 = NeuralFusionParams { alpha: 0.60, lambda_s1: 0.25, char_gamma: 0.0, eos_w: 0.15, gate_tau: 50.0, backoff_gate_boost: 0.0 };
         let r_gam_pos = NeuralFusionParams { char_gamma: 0.50, ..r_gam0 };
         let nn_gam0 = TinyTransformerLm::from_bytes(
-            crate::neural::test_helpers::build_deterministic_tgrnn03([r_gam0; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+            build_deterministic_tgrnn03([r_gam0; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
         ).unwrap();
         let mut nn_gam_hdr = TinyTransformerLm::from_bytes(
-            crate::neural::test_helpers::build_deterministic_tgrnn03([r_gam_pos; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
+            build_deterministic_tgrnn03([r_gam_pos; 4], 1.0, 1.0, &extra_tokens, &merges, &[(265, 0.04), (263, 0.02), (264, 0.02)]),
         ).unwrap();
         // Header char_gamma must be forced to 0.0 on TGRNN03.
         assert_eq!(nn_gam_hdr.active_fusion_params(false, false).char_gamma, 0.0);
-        assert_eq!(nn_gam0.count_candidate_tokens("甲乙"), 1);
-        assert_eq!(nn_gam0.count_candidate_tokens("丙丁"), 2);
+        let (mut t1, mut t2) = (Vec::new(), Vec::new());
+        nn_gam0.tokenize_text("甲乙", &mut t1);
+        nn_gam0.tokenize_text("丙丁", &mut t2);
+        assert_eq!((t1.len(), t2.len()), (1, 2));
 
         let raw_scores = nn_gam0
-            .score_candidates_shared_prefix_for_regime_cancellable("", &["甲乙", "丙丁"], true, true, false, &mut NeuralScratch::new(), None)
+            .score_candidates_shared_prefix_for_regime_cancellable("", &["甲乙", "丙丁"], true, true, &mut NeuralScratch::new(), None)
             .unwrap();
         let empty_store = UserStore::open_in_memory().unwrap();
         let make_hyps = || vec![
@@ -9470,8 +9311,8 @@ mod tests {
             span_meta: vec![SpanMeta { raw_start: 0, raw_end: 2, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true }],
             ..BeamHyp::default()
         };
-        assert!(!is_neural_2code_regime(InputScheme::MohuZrm, false, true, true, &single_2key_hyp));
-        assert!(!is_neural_2code_regime(InputScheme::MohuZrm, false, true, false, &single_2key_hyp));
+        assert!(!is_neural_2code_regime(InputScheme::MohuZrm, false, true, &single_2key_hyp));
+        assert!(!is_neural_2code_regime(InputScheme::MohuZrm, false, false, &single_2key_hyp));
 
         // 5. `mohu_regime_score` gives zero unearned advantage for replacing a 4-key English span with 2 CJK chars,
         //    and strips constant Primary4 base tier bonus even when net tier_delta is negative from reading_prior.
@@ -9798,18 +9639,11 @@ mod tests {
         let dict = TigerDict::from_yaml_for_scheme(yaml, InputScheme::MohuZrm).unwrap();
         let mut lm = ZhLm::from_tsv(lm_tsv);
         let comp2 = lm.make_mohu_zrm_compound2_index(&dict);
-        let nn_cfg = SyntheticConfig {
-            alpha_3g: 1.0,
-            eos_w_3g: 0.0,
-            gate_tau_3g: 50.0,
-            ..SyntheticConfig::default()
-        };
         lm.set_neural(
-            TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
-                &nn_cfg,
+            TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+                [fusion_params(1.0, 0.0, 50.0); 4],
                 &['请', '晴', '清', '跟', '打'],
-                &[(6, 8.0), (7, -8.0), (8, 0.0), (9, 0.0), (10, 0.0)],
-                true,
+                &[('请', 8.0), ('晴', -8.0)],
             ))
             .unwrap(),
         );
@@ -9875,20 +9709,19 @@ mod tests {
             "码\t900000\tmass\n表\t900000\tbcfe\n马\t800000\tmaaa\n标\t800000\tbcms\n"
         );
         let lm2_tsv = "U\t码\t-3.5\nU\t表\t-3.5\nU\t马\t-4.2\nU\t标\t-4.2\nW\t码表\t2.8\n";
-        let fg2 = build_test_tcsknm03(
+        let fg2 = build_custom_tgrlm06(
             &[("<unk>", 10), ("<s>", 20), ("</s>", 20), ("码", 200), ("表", 200), ("马", 195), ("标", 195)],
-            [&[(&[3], 0, &[(4, 220)]), (&[5], 0, &[(6, 200)])], &[], &[], &[]],
+            [&[(&[3], 0, &[(4, 55)]), (&[5], 0, &[(6, 50)])], &[], &[], &[]],
         );
         let dict2 = TigerDict::from_yaml_for_scheme(yaml2, InputScheme::MohuZrm).unwrap();
         let mut lm2 = ZhLm::from_tsv(lm2_tsv);
         lm2.set_fivegram(FivegramLm::from_bytes(fg2).unwrap());
         let comp2_b = lm2.make_mohu_zrm_compound2_index(&dict2);
         // Neural strongly favors "马标" over "码表" if "马标" is allowed into the Stage-2 pool.
-        let mut nn2 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
-            &SyntheticConfig { alpha_5g: 1.0, eos_w_5g: 0.0, gate_tau_5g: 50.0, ..SyntheticConfig::default() },
+        let mut nn2 = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 50.0); 4],
             &['码', '表', '马', '标'],
-            &[(6, -6.0), (7, -6.0), (8, 8.0), (9, 8.0)],
-            true,
+            &[('码', -6.0), ('表', -6.0), ('马', 8.0), ('标', 8.0)],
         ))
         .unwrap();
         nn2.override_fusion_params(Some(0.0), Some(0.0), Some(0.0));
@@ -9940,19 +9773,12 @@ mod tests {
         let dict = TigerDict::from_yaml_for_scheme(yaml, InputScheme::MohuZrm).unwrap();
         let mut lm = ZhLm::from_tsv(lm_tsv);
         let comp2 = lm.make_mohu_zrm_compound2_index(&dict);
-        // Neural heavily penalizes '请' (id 7) and favors UNK (id 3) so if #2 "我晴跟打" is NOT dropped
-        // by the UNK CJK guard, it flips cleanly to #1!
-        let nn_cfg = SyntheticConfig {
-            alpha_3g: 1.0,
-            eos_w_3g: 0.0,
-            gate_tau_3g: 50.0,
-            ..SyntheticConfig::default()
-        };
-        let mut nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(
-            &nn_cfg,
+        // Neural heavily penalizes '请' so that even though UNK '晴' falls back to 3 UTF-8 bytes,
+        // "我晴跟打" strongly outranks "我请跟打" whenever #2 is NOT dropped by the UNK CJK guard.
+        let mut nn = TinyTransformerLm::from_bytes(build_deterministic_tgrnn03_for_chars(
+            [fusion_params(1.0, 0.0, 50.0); 4],
             &['我', '请', '跟', '打'],
-            &[(3, 10.0), (6, 0.0), (7, -10.0), (8, 0.0), (9, 0.0)],
-            true,
+            &[('请', -30.0)],
         ))
         .unwrap();
         nn.override_fusion_params(Some(0.0), Some(0.0), Some(0.0));

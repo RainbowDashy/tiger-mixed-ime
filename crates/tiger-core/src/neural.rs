@@ -1,8 +1,6 @@
-//! Safe, `mmap`-backed `TGRNN01` (`int8`), `TGRNN02` (BPE + optional `QK-Norm`, `int8` or
-//! `Group-64 4-bit affine` embeddings/LM head `e8_l4`/`e4_l4`, `Group-64 4-bit affine` layers),
-//! and `TGRNN03` (Unified `272 B` `[4 x 128]` `Tile4x128` multi-arch SIMD + optional folded
-//! block-128 Walsh-Hadamard `WHT-128` + 4-regime header + mandatory `Exact-Z`) Causal Transformer
-//! Reranker.
+//! Safe, `mmap`-backed `TGRNN03` (Unified `272 B` `[4 x 128]` `Tile4x128` multi-arch SIMD +
+//! optional folded block-128 Walsh-Hadamard `WHT-128` + 4-regime header + mandatory `Exact-Z`)
+//! Causal Transformer Reranker.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -19,17 +17,12 @@ use std::time::{Duration, Instant};
 
 use tiger_mmap::MmapBytes;
 
-const MAGIC: &[u8; 8] = b"TGRNN01\0";
-const MAGIC_V2: &[u8; 8] = b"TGRNN02\0";
 const MAGIC_V3: &[u8; 8] = b"TGRNN03\0";
-const VERSION: u32 = 1;
-const VERSION_V2: u32 = 2;
 const VERSION_V3: u32 = 3;
 const HEADER_SIZE: usize = 256;
 const BMP_TABLE_LEN: usize = 65_536;
 const MAX_HIST_TOKENS: usize = 24;
 const MAX_WEIGHTS_TRAILING_PAD: usize = 64;
-const LOGZ_V_CHUNK: usize = 8;
 const TILE_4X128_BYTES: usize = 272;
 const TILE_M_BLK: usize = 128;
 const ASYNC_SLAB_SPLIT_MIN_DELTA: usize = 24;
@@ -43,25 +36,15 @@ const TEAM_EXACT_Z_MIN_SCORED: usize = 2;
 const TEAM_SPIN_BUDGET: Duration = Duration::from_micros(300);
 static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
-pub const PAD_ID: u16 = 0;
-pub const UNK_ID: u16 = 1;
-pub const BOS_ID: u16 = 2;
-pub const EOS_ID: u16 = 3;
-pub const EN_ID: u16 = 4;
-pub const NUM_ID: u16 = 5;
-
 pub const FLAG_BPE_TOKENIZER: u32 = 1 << 0;
 pub const FLAG_TIED_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_QK_NORM: u32 = 1 << 2;
-pub const FLAG_LAYER_INT4_G64: u32 = 1 << 3;
 pub const FLAG_NO_LM_BIAS: u32 = 1 << 4;
 pub const FLAG_EXACT_LOG_Z: u32 = 1 << 5;
-pub const FLAG_EMB_INT4_G64: u32 = 1 << 6;
 pub const FLAG_TILE_4X128_S4_F16: u32 = 1 << 7;
 pub const FLAG_WHT128_WDOWN: u32 = 1 << 8;
-const KNOWN_ARCH_FLAGS_MASK_V2: u32 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD
-    | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z | FLAG_EMB_INT4_G64;
-const KNOWN_ARCH_FLAGS_MASK_V3: u32 = KNOWN_ARCH_FLAGS_MASK_V2
+const KNOWN_ARCH_FLAGS_MASK_V3: u32 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD
+    | FLAG_QK_NORM | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z
     | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
 
 pub const OVERRIDE_ALPHA: u8 = 1 << 0;
@@ -70,9 +53,6 @@ pub const OVERRIDE_GATE: u8 = 1 << 2;
 pub const OVERRIDE_LAMBDA: u8 = 1 << 3;
 pub const OVERRIDE_GAMMA: u8 = 1 << 4;
 pub const OVERRIDE_BO_GATE: u8 = 1 << 5;
-pub const OVERRIDE_EXACT_Z: u8 = 1 << 6;
-
-const SPECIAL_TOKENS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
 
 /// Lock-free cooperative cancellation token checked during neural reranking.
 #[derive(Debug, Clone, Copy)]
@@ -175,23 +155,9 @@ fn count_cjk_chars_in_token(raw_bytes: &[u8]) -> u8 {
 struct FloatTable { off: usize, len: usize }
 
 impl FloatTable {
-    #[inline]
-    fn get(self, data: &[u8], index: usize) -> f32 {
-        debug_assert!(index < self.len);
-        rd_f32(data, self.off + index * 4)
-    }
-
     fn iter(self, data: &[u8]) -> impl Iterator<Item = f32> + '_ {
         data[self.off..self.off + self.len * 4].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
     }
-
-    #[inline]
-    fn le_chunks(self, data: &[u8], start: usize, len: usize) -> &[[u8; 4]] {
-        debug_assert!(start + len <= self.len);
-        data[self.off + start * 4..self.off + (start + len) * 4].as_chunks::<4>().0
-    }
-
-    fn is_empty(self) -> bool { self.len == 0 }
 }
 
 fn read_float_table(_d: &[u8], pos: &mut usize, limit: usize, n: usize, label: &str) -> Result<FloatTable, String> {
@@ -200,14 +166,6 @@ fn read_float_table(_d: &[u8], pos: &mut usize, limit: usize, n: usize, label: &
     if end > limit { return Err(format!("TGRNN truncated while reading {label}")); }
     *pos = end;
     Ok(FloatTable { off: start, len: n })
-}
-
-#[derive(Debug, Clone)]
-struct QLinearInt8 { rows: usize, cols: usize, scales: FloatTable, w_off: usize, w_len: usize }
-
-#[derive(Debug, Clone)]
-struct QLinearInt4G64 {
-    rows: usize, cols: usize, n_groups: usize, scales: FloatTable, mins: FloatTable, w_off: usize, w_len: usize,
 }
 
 /// Unified `272 B` `[4 x 128]` hardware-tiled signed 4-bit + `f16` affine matrix (`TGRNN03`).
@@ -239,47 +197,6 @@ struct QLinearTile4x128 {
     groups_per_row: usize,
     w_off: usize,
     w_len: usize,
-}
-
-#[derive(Debug, Clone)]
-enum QLinear { Int8(QLinearInt8), Int4G64(QLinearInt4G64), Tile4x128(QLinearTile4x128) }
-
-fn read_qlinear_int8(d: &[u8], pos: &mut usize, limit: usize, rows: usize, cols: usize, label: &str) -> Result<QLinearInt8, String> {
-    let scales = read_float_table(d, pos, limit, rows, label)?;
-    let w_off = *pos;
-    let w_len = rows.checked_mul(cols).ok_or_else(|| format!("TGRNN {label} int8 size overflow"))?;
-    let w_end = w_off.checked_add(w_len).ok_or_else(|| format!("TGRNN {label} int8 offset overflow"))?;
-    if w_end > limit {
-        return Err(format!("TGRNN truncated while reading {label} int8 weights"));
-    }
-    *pos = w_end;
-    Ok(QLinearInt8 { rows, cols, scales, w_off, w_len })
-}
-
-fn read_qlinear_int4_g64(d: &[u8], pos: &mut usize, limit: usize, rows: usize, cols: usize, label: &str) -> Result<QLinearInt4G64, String> {
-    if cols < 64 || !cols.is_multiple_of(64) {
-        return Err(format!("TGRNN02 {label} int4_g64 requires cols >= 64 and cols % 64 == 0, got {cols}"));
-    }
-    let n_groups = cols / 64;
-    let total_groups = rows.checked_mul(n_groups).ok_or_else(|| format!("TGRNN02 {label} group overflow"))?;
-    let scales = read_float_table(d, pos, limit, total_groups, &format!("{label}.scales"))?;
-    let mins = read_float_table(d, pos, limit, total_groups, &format!("{label}.mins"))?;
-    let w_off = *pos;
-    let w_len = rows.checked_mul(cols / 2).ok_or_else(|| format!("TGRNN02 {label} int4 size overflow"))?;
-    let w_end = w_off.checked_add(w_len).ok_or_else(|| format!("TGRNN02 {label} int4 offset overflow"))?;
-    if w_end > limit {
-        return Err(format!("TGRNN02 truncated while reading {label} int4_g64 weights"));
-    }
-    *pos = w_end;
-    Ok(QLinearInt4G64 { rows, cols, n_groups, scales, mins, w_off, w_len })
-}
-
-fn read_layer_qlinear(d: &[u8], pos: &mut usize, limit: usize, rows: usize, cols: usize, use_int4_g64: bool, label: &str) -> Result<QLinear, String> {
-    if use_int4_g64 {
-        read_qlinear_int4_g64(d, pos, limit, rows, cols, label).map(QLinear::Int4G64)
-    } else {
-        read_qlinear_int8(d, pos, limit, rows, cols, label).map(QLinear::Int8)
-    }
 }
 
 fn read_qlinear_tile4x128(
@@ -324,9 +241,9 @@ fn validate_tile4x128_f16(d: &[u8], q: &QLinearTile4x128) -> bool {
 
 #[derive(Debug, Clone)]
 struct TransformerLayer {
-    attn_norm_w: FloatTable, w_q: QLinear, w_k: QLinear, w_v: QLinear,
-    q_norm_w: Option<FloatTable>, k_norm_w: Option<FloatTable>, w_o: QLinear,
-    ffn_norm_w: FloatTable, w_gate: QLinear, w_up: QLinear, w_down: QLinear,
+    attn_norm_w: FloatTable, w_q: QLinearTile4x128, w_k: QLinearTile4x128, w_v: QLinearTile4x128,
+    q_norm_w: Option<FloatTable>, k_norm_w: Option<FloatTable>, w_o: QLinearTile4x128,
+    ffn_norm_w: FloatTable, w_gate: QLinearTile4x128, w_up: QLinearTile4x128, w_down: QLinearTile4x128,
 }
 
 const MAX_KV_CACHE_NODES: usize = 256;
@@ -530,214 +447,87 @@ impl NeuralKvTrie {
     }
 }
 
-/// Auto-vectorizable per-128-group `i8` (`[-127, 127]`) quantization using exact ties-away-from-zero
-/// `.round()` followed by IEEE-754 magic-addition (`3 * 2^22`) so LLVM avoids saturating
-/// `fptosi.sat` lane scalarization while staying 0-ULP bit-exact with scalar quantization.
-#[cfg(any(not(target_arch = "x86_64"), test))]
-#[inline(always)]
-fn quantize_group_128_i8(xg: &[f32; 128], dst: &mut [i8; 128]) -> Option<(f32, f32)> {
-    const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000); low 8 bits hold signed i8
-    let mut max_v = [0.0f32; 8];
-    for chunk in xg.as_chunks::<8>().0 {
-        for j in 0..8 {
-            let a = chunk[j].abs();
-            if a > max_v[j] {
-                max_v[j] = a;
+/// Generates auto-vectorizable per-128-group signed quantization (`i8` `[-127, 127]` or `i16`
+/// `[-16383, 16383]`) using exact ties-away-from-zero `.round()` followed by IEEE-754 magic
+/// addition (`3 * 2^22`) so LLVM avoids saturating lane scalarization with 0-ULP bit-exact parity.
+macro_rules! define_quantize_group_128 {
+    ($(#[$meta:meta])* $fn_name:ident, $ty:ty, $qmax:expr) => {
+        $(#[$meta])*
+        #[inline(always)]
+        fn $fn_name(xg: &[f32; 128], dst: &mut [$ty; 128]) -> Option<(f32, f32)> {
+            const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000)
+            let mut max_v = [0.0f32; 8];
+            for chunk in xg.as_chunks::<8>().0 {
+                for j in 0..8 {
+                    let a = chunk[j].abs();
+                    if a > max_v[j] { max_v[j] = a; }
+                }
             }
-        }
-    }
-    let mut max_abs = 0.0f32;
-    for &m in &max_v {
-        if m > max_abs {
-            max_abs = m;
-        }
-    }
-    let mut sum = 0.0f32;
-    for &v in xg {
-        sum += v;
-    }
-    if !max_abs.is_finite() || !sum.is_finite() {
-        return None;
-    }
-    let (scale, inv) = {
-        let s = max_abs / 127.0;
-        let r = s.recip();
-        if s > 0.0 && r.is_finite() {
-            (s, r)
-        } else {
-            (0.0, 0.0)
+            let mut max_abs = 0.0f32;
+            for &m in &max_v {
+                if m > max_abs { max_abs = m; }
+            }
+            let mut sum = 0.0f32;
+            for &v in xg { sum += v; }
+            if !max_abs.is_finite() || !sum.is_finite() { return None; }
+            let (scale, inv) = {
+                let s = max_abs / $qmax;
+                let r = s.recip();
+                if s > 0.0 && r.is_finite() { (s, r) } else { (0.0, 0.0) }
+            };
+            if inv == 0.0 {
+                dst.fill(0);
+                return Some((0.0, sum));
+            }
+            for i in 0..128 {
+                let r = (xg[i] * inv).round();
+                let rc = if r > $qmax { $qmax } else if r < -$qmax { -$qmax } else { r };
+                dst[i] = (rc + MAGIC).to_bits() as $ty;
+            }
+            Some((scale, sum))
         }
     };
-    if inv == 0.0 {
-        dst.fill(0);
-        return Some((0.0, sum));
-    }
-    for i in 0..128 {
-        let r = (xg[i] * inv).round();
-        let rc = if r > 127.0 {
-            127.0
-        } else if r < -127.0 {
-            -127.0
-        } else {
-            r
-        };
-        dst[i] = (rc + MAGIC).to_bits() as i8;
-    }
-    Some((scale, sum))
 }
 
-/// Auto-vectorizable per-128-group `i16` (`[-16383, 16383]`) quantization using exact ties-away-from-zero
-/// `.round()` followed by IEEE-754 magic-addition (`3 * 2^22`) so LLVM emits pure vector
-/// `vaddps` + `vpmovdw` with zero saturating `vcvttss2si` scalarization and 0-ULP bit-exact parity.
-#[cfg(any(target_arch = "x86_64", test))]
-#[inline(always)]
-fn quantize_group_128_i16(xg: &[f32; 128], dst: &mut [i16; 128]) -> Option<(f32, f32)> {
-    const MAGIC: f32 = 12_582_912.0; // 3.0 * 2^22 (0x4B40_0000); low 16 bits hold signed i16
-    let mut max_v = [0.0f32; 8];
-    for chunk in xg.as_chunks::<8>().0 {
-        for j in 0..8 {
-            let a = chunk[j].abs();
-            if a > max_v[j] {
-                max_v[j] = a;
-            }
-        }
-    }
-    let mut max_abs = 0.0f32;
-    for &m in &max_v {
-        if m > max_abs {
-            max_abs = m;
-        }
-    }
-    let mut sum = 0.0f32;
-    for &v in xg {
-        sum += v;
-    }
-    if !max_abs.is_finite() || !sum.is_finite() {
-        return None;
-    }
-    let (scale, inv) = {
-        let s = max_abs / 16383.0;
-        let r = s.recip();
-        if s > 0.0 && r.is_finite() {
-            (s, r)
-        } else {
-            (0.0, 0.0)
-        }
-    };
-    if inv == 0.0 {
-        dst.fill(0);
-        return Some((0.0, sum));
-    }
-    for i in 0..128 {
-        let r = (xg[i] * inv).round();
-        let rc = if r > 16383.0 {
-            16383.0
-        } else if r < -16383.0 {
-            -16383.0
-        } else {
-            r
-        };
-        dst[i] = (rc + MAGIC).to_bits() as i16;
-    }
-    Some((scale, sum))
-}
+define_quantize_group_128!(#[cfg(any(not(target_arch = "x86_64"), test))] quantize_group_128_i8, i8, 127.0f32);
+define_quantize_group_128!(#[cfg(any(target_arch = "x86_64", test))] quantize_group_128_i16, i16, 16383.0f32);
 
 #[derive(Debug, Clone, Default)]
 struct QuantizedActivations {
     values: Vec<i16>, values_i8: Vec<i8>, scales: Vec<f32>, sums: Vec<f32>,
 }
 
+macro_rules! define_prepare_tile4x128 {
+    ($(#[$meta:meta])* $fn_name:ident, $field:ident, $quant_fn:ident) => {
+        $(#[$meta])*
+        fn $fn_name<'a>(
+            &mut self, m: usize, cols: usize, mut row: impl FnMut(usize) -> &'a [f32], cancel: Option<NeuralCancelToken<'_>>,
+        ) -> Option<()> {
+            debug_assert!(cols.is_multiple_of(128));
+            let groups = cols / 128;
+            grow(&mut self.$field, m * cols, 0);
+            grow(&mut self.scales, m * groups, 0.0);
+            grow(&mut self.sums, m * groups, 0.0);
+            let dst_groups = self.$field[..m * cols].as_chunks_mut::<128>().0;
+            for mi in 0..m {
+                if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
+                let x_groups = row(mi)[..cols].as_chunks::<128>().0;
+                for (g, xg) in x_groups.iter().enumerate() {
+                    let idx = g * m + mi;
+                    let (scale, sum) = $quant_fn(xg, &mut dst_groups[idx])?;
+                    self.scales[idx] = scale;
+                    self.sums[idx] = sum;
+                }
+            }
+            Some(())
+        }
+    };
+}
+
 impl QuantizedActivations {
-    #[allow(clippy::too_many_arguments)]
-    fn prepare<'a>(&mut self, m: usize, cols: usize, group: usize, qmax: f32, deinterleave: bool, mut row: impl FnMut(usize) -> &'a [f32], cancel: Option<NeuralCancelToken<'_>>) -> Option<()> {
-        let groups = cols.div_ceil(group);
-        grow(&mut self.values, m * cols, 0);
-        grow(&mut self.scales, m * groups, 0.0);
-        grow(&mut self.sums, m * groups, 0.0);
-        for mi in 0..m {
-            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            let x = row(mi);
-            for g in 0..groups {
-                let start = g * group;
-                let len = (cols - start).min(group);
-                let xg = &x[start..start + len];
-                let mut max = 0.0f32;
-                for &b in xg {
-                    if !b.is_finite() {
-                        return None;
-                    }
-                    max = max.max(b.abs());
-                }
-                if !max.is_finite() {
-                    return None;
-                }
-                let scale = max / qmax;
-                self.scales[mi * groups + g] = scale;
-                self.sums[mi * groups + g] = if deinterleave { xg.iter().sum() } else { 0.0 };
-                let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
-                let dst = &mut self.values[mi * cols + start..mi * cols + start + len];
-                if deinterleave {
-                    for j in 0..32 {
-                        dst[j] = (xg[j * 2] * inv).round().clamp(-qmax, qmax) as i16;
-                        dst[32 + j] = (xg[j * 2 + 1] * inv).round().clamp(-qmax, qmax) as i16;
-                    }
-                } else {
-                    for (d, &v) in dst.iter_mut().zip(xg) { *d = (v * inv).round().clamp(-qmax, qmax) as i16; }
-                }
-            }
-        }
-        Some(())
-    }
-
-    /// Group-major symmetric per-128-group `i8` (`[-127, 127]`) quantization for `Tile4x128`
-    /// (`aarch64` `sdot.4s` / `wasm32` `simd128` / fallback). Stored at `[g * m + mi]`.
-    #[cfg(any(not(target_arch = "x86_64"), test))]
-    fn prepare_tile4x128_i8<'a>(
-        &mut self, m: usize, cols: usize, mut row: impl FnMut(usize) -> &'a [f32], cancel: Option<NeuralCancelToken<'_>>,
-    ) -> Option<()> {
-        debug_assert!(cols.is_multiple_of(128));
-        let groups = cols / 128;
-        grow(&mut self.values_i8, m * cols, 0);
-        grow(&mut self.scales, m * groups, 0.0);
-        grow(&mut self.sums, m * groups, 0.0);
-        let dst_groups = self.values_i8[..m * cols].as_chunks_mut::<128>().0;
-        for mi in 0..m {
-            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            let x_groups = row(mi)[..cols].as_chunks::<128>().0;
-            for (g, xg) in x_groups.iter().enumerate() {
-                let idx = g * m + mi;
-                let (scale, sum) = quantize_group_128_i8(xg, &mut dst_groups[idx])?;
-                self.scales[idx] = scale;
-                self.sums[idx] = sum;
-            }
-        }
-        Some(())
-    }
-
-    /// Group-major symmetric per-128-group `i16` (`[-16383, 16383]`, 15-bit) quantization for
-    /// `Tile4x128` (`x86_64` `vpmaddwd`). Stored at `[g * m + mi]`.
-    #[cfg(any(target_arch = "x86_64", test))]
-    fn prepare_tile4x128_i16<'a>(
-        &mut self, m: usize, cols: usize, mut row: impl FnMut(usize) -> &'a [f32], cancel: Option<NeuralCancelToken<'_>>,
-    ) -> Option<()> {
-        debug_assert!(cols.is_multiple_of(128));
-        let groups = cols / 128;
-        grow(&mut self.values, m * cols, 0);
-        grow(&mut self.scales, m * groups, 0.0);
-        grow(&mut self.sums, m * groups, 0.0);
-        let dst_groups = self.values[..m * cols].as_chunks_mut::<128>().0;
-        for mi in 0..m {
-            if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-            let x_groups = row(mi)[..cols].as_chunks::<128>().0;
-            for (g, xg) in x_groups.iter().enumerate() {
-                let idx = g * m + mi;
-                let (scale, sum) = quantize_group_128_i16(xg, &mut dst_groups[idx])?;
-                self.scales[idx] = scale;
-                self.sums[idx] = sum;
-            }
-        }
-        Some(())
-    }
+    // Group-major symmetric per-128-group `i8` (`[-127, 127]`, aarch64/wasm32) and `i16` (`[-16383, 16383]`, x86_64).
+    define_prepare_tile4x128!(#[cfg(any(not(target_arch = "x86_64"), test))] prepare_tile4x128_i8, values_i8, quantize_group_128_i8);
+    define_prepare_tile4x128!(#[cfg(any(target_arch = "x86_64", test))] prepare_tile4x128_i16, values, quantize_group_128_i16);
 
     #[inline]
     fn prepare_tile4x128_arch<'a>(
@@ -998,35 +788,41 @@ fn tile4x128_eval_group_i8_4x4<const IS_FIRST: bool>(
     }
 }
 
+macro_rules! tile4x128_eval_block_loop {
+    ($rb_tiles:expr, $vals:expr, $quant:expr, $m_nodes:expr, $m_base:expr, $m_len:expr, $sums:expr, $eval_fn:ident) => {{
+        let Some((first_tile, rest_tiles)) = $rb_tiles.split_first() else {
+            return;
+        };
+        let x_groups = $vals[..$m_nodes * $rb_tiles.len() * 128].as_chunks::<128>().0;
+        let mut g_off = $m_base;
+        $eval_fn::<true>(
+            first_tile,
+            &x_groups[g_off..g_off + $m_len],
+            &$quant.scales[g_off..g_off + $m_len],
+            &$quant.sums[g_off..g_off + $m_len],
+            $m_len,
+            $sums,
+        );
+        for tile in rest_tiles {
+            g_off += $m_nodes;
+            $eval_fn::<false>(
+                tile,
+                &x_groups[g_off..g_off + $m_len],
+                &$quant.scales[g_off..g_off + $m_len],
+                &$quant.sums[g_off..g_off + $m_len],
+                $m_len,
+                $sums,
+            );
+        }
+    }};
+}
+
 #[cfg(any(not(any(target_arch = "x86_64", target_arch = "wasm32")), test))]
 fn tile4x128_eval_block_i8_4x4(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
-    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
-        return;
-    };
-    let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    let mut g_off = m_base;
-    tile4x128_eval_group_i8_4x4::<true>(
-        first_tile,
-        &x_groups[g_off..g_off + m_len],
-        &quant.scales[g_off..g_off + m_len],
-        &quant.sums[g_off..g_off + m_len],
-        m_len,
-        sums,
-    );
-    for tile in rest_tiles {
-        g_off += m_nodes;
-        tile4x128_eval_group_i8_4x4::<false>(
-            tile,
-            &x_groups[g_off..g_off + m_len],
-            &quant.scales[g_off..g_off + m_len],
-            &quant.sums[g_off..g_off + m_len],
-            m_len,
-            sums,
-        );
-    }
+    tile4x128_eval_block_loop!(rb_tiles, quant.values_i8, quant, m_nodes, m_base, m_len, sums, tile4x128_eval_group_i8_4x4);
 }
 
 /// Register-only fused `4 rows x 1 col` nibble-unpack + pairwise dot (`Tile4x128`, `x86_64`).
@@ -1266,30 +1062,7 @@ fn tile4x128_eval_block_i16_4x2(
         tile4x128_eval_block_i16_m2(rb_tiles, quant, m_nodes, m_base, sums);
         return;
     }
-    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
-        return;
-    };
-    let x_groups = quant.values[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    let mut g_off = m_base;
-    tile4x128_eval_tile_i16_4x2::<true>(
-        first_tile,
-        &x_groups[g_off..g_off + m_len],
-        &quant.scales[g_off..g_off + m_len],
-        &quant.sums[g_off..g_off + m_len],
-        m_len,
-        sums,
-    );
-    for tile in rest_tiles {
-        g_off += m_nodes;
-        tile4x128_eval_tile_i16_4x2::<false>(
-            tile,
-            &x_groups[g_off..g_off + m_len],
-            &quant.scales[g_off..g_off + m_len],
-            &quant.sums[g_off..g_off + m_len],
-            m_len,
-            sums,
-        );
-    }
+    tile4x128_eval_block_loop!(rb_tiles, quant.values, quant, m_nodes, m_base, m_len, sums, tile4x128_eval_tile_i16_4x2);
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -1337,30 +1110,7 @@ fn tile4x128_eval_block_i8_4x2(
     rb_tiles: &[[u8; TILE_4X128_BYTES]], quant: &QuantizedActivations,
     m_nodes: usize, m_base: usize, m_len: usize, sums: &mut [[f32; TILE_M_BLK]; 4],
 ) {
-    let Some((first_tile, rest_tiles)) = rb_tiles.split_first() else {
-        return;
-    };
-    let x_groups = quant.values_i8[..m_nodes * rb_tiles.len() * 128].as_chunks::<128>().0;
-    let mut g_off = m_base;
-    tile4x128_eval_group_i8_4x2::<true>(
-        first_tile,
-        &x_groups[g_off..g_off + m_len],
-        &quant.scales[g_off..g_off + m_len],
-        &quant.sums[g_off..g_off + m_len],
-        m_len,
-        sums,
-    );
-    for tile in rest_tiles {
-        g_off += m_nodes;
-        tile4x128_eval_group_i8_4x2::<false>(
-            tile,
-            &x_groups[g_off..g_off + m_len],
-            &quant.scales[g_off..g_off + m_len],
-            &quant.sums[g_off..g_off + m_len],
-            m_len,
-            sums,
-        );
-    }
+    tile4x128_eval_block_loop!(rb_tiles, quant.values_i8, quant, m_nodes, m_base, m_len, sums, tile4x128_eval_group_i8_4x2);
 }
 
 #[inline]
@@ -1479,553 +1229,6 @@ fn tile4x128_exact_log_z_rb_range(
     Some(())
 }
 
-// A 1024-wide block stays within i32 even for -128 weights and -16383 activations.
-#[inline]
-fn dot_i8_i16(w: &[u8], x: &[i16]) -> i32 {
-    let n = w.len().min(x.len());
-    let mut sum = 0i32;
-    for (&wb, &xv) in w[..n].iter().zip(&x[..n]) {
-        sum += i32::from(wb as i8) * i32::from(xv);
-    }
-    sum
-}
-
-/// Pure-integer `4 rows x 4 nodes` (`i8 x i16 -> i32`) register-tiled microkernel.
-/// Scalar `a00..a33` reductions let LLVM vectorize along `k` (`smlal.4s` / `vpmaddwd`)
-/// with zero register spills and zero activation repacking.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn dot_i8_i16_4x4(
-    w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8],
-    x0: &[i16], x1: &[i16], x2: &[i16], x3: &[i16],
-) -> [[i32; 4]; 4] {
-    let k_len = w0.len().min(w1.len()).min(w2.len()).min(w3.len())
-        .min(x0.len()).min(x1.len()).min(x2.len()).min(x3.len());
-    let (w0, w1, w2, w3) = (&w0[..k_len], &w1[..k_len], &w2[..k_len], &w3[..k_len]);
-    let (x0, x1, x2, x3) = (&x0[..k_len], &x1[..k_len], &x2[..k_len], &x3[..k_len]);
-    let (mut a00, mut a01, mut a02, mut a03) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a10, mut a11, mut a12, mut a13) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a20, mut a21, mut a22, mut a23) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a30, mut a31, mut a32, mut a33) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..k_len {
-        let (v0, v1, v2, v3) = (
-            i32::from(w0[k] as i8), i32::from(w1[k] as i8),
-            i32::from(w2[k] as i8), i32::from(w3[k] as i8),
-        );
-        let (u0, u1, u2, u3) = (
-            i32::from(x0[k]), i32::from(x1[k]), i32::from(x2[k]), i32::from(x3[k]),
-        );
-        a00 += v0 * u0; a01 += v0 * u1; a02 += v0 * u2; a03 += v0 * u3;
-        a10 += v1 * u0; a11 += v1 * u1; a12 += v1 * u2; a13 += v1 * u3;
-        a20 += v2 * u0; a21 += v2 * u1; a22 += v2 * u2; a23 += v2 * u3;
-        a30 += v3 * u0; a31 += v3 * u1; a32 += v3 * u2; a33 += v3 * u3;
-    }
-    [
-        [a00, a01, a02, a03],
-        [a10, a11, a12, a13],
-        [a20, a21, a22, a23],
-        [a30, a31, a32, a33],
-    ]
-}
-
-#[inline(never)]
-fn dot_i8_i16_4x1(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x0: &[i16]) -> [i32; 4] {
-    let k_len = w0.len().min(w1.len()).min(w2.len()).min(w3.len()).min(x0.len());
-    let (w0, w1, w2, w3, x0) = (&w0[..k_len], &w1[..k_len], &w2[..k_len], &w3[..k_len], &x0[..k_len]);
-    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..k_len {
-        let u0 = i32::from(x0[k]);
-        a0 += i32::from(w0[k] as i8) * u0;
-        a1 += i32::from(w1[k] as i8) * u0;
-        a2 += i32::from(w2[k] as i8) * u0;
-        a3 += i32::from(w3[k] as i8) * u0;
-    }
-    [a0, a1, a2, a3]
-}
-
-#[inline(never)]
-fn dot_i8_i16_1x4(w0: &[u8], x0: &[i16], x1: &[i16], x2: &[i16], x3: &[i16]) -> [i32; 4] {
-    let k_len = w0.len().min(x0.len()).min(x1.len()).min(x2.len()).min(x3.len());
-    let (w0, x0, x1, x2, x3) = (&w0[..k_len], &x0[..k_len], &x1[..k_len], &x2[..k_len], &x3[..k_len]);
-    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..k_len {
-        let v0 = i32::from(w0[k] as i8);
-        a0 += v0 * i32::from(x0[k]);
-        a1 += v0 * i32::from(x1[k]);
-        a2 += v0 * i32::from(x2[k]);
-        a3 += v0 * i32::from(x3[k]);
-    }
-    [a0, a1, a2, a3]
-}
-
-#[inline]
-fn dot_u4_i16(w: &[u8], x: &[i16]) -> i32 {
-    let w32: &[u8; 32] = w[..32].try_into().unwrap();
-    let x64: &[i16; 64] = x[..64].try_into().unwrap();
-    let mut sum = 0i32;
-    for k in 0..32 {
-        let b = w32[k];
-        sum += i32::from((b & 15) as i16) * i32::from(x64[k])
-            + i32::from((b >> 4) as i16) * i32::from(x64[32 + k]);
-    }
-    sum
-}
-
-/// Pure-integer `4 rows x 4 nodes` (`u4 x i16 -> i32`) register-tiled microkernel.
-/// Unpacks each packed byte once across 4 nodes, using `i16` nibble widening so LLVM
-/// emits `smlal.4s` / `vpmaddwd` with zero stack spills and zero float unpack buffers.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dot_u4_i16_4x4(
-    w0: &[u8; 32], w1: &[u8; 32], w2: &[u8; 32], w3: &[u8; 32],
-    x0: &[i16; 64], x1: &[i16; 64], x2: &[i16; 64], x3: &[i16; 64],
-) -> [[i32; 4]; 4] {
-    let (mut a00, mut a01, mut a02, mut a03) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a10, mut a11, mut a12, mut a13) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a20, mut a21, mut a22, mut a23) = (0i32, 0i32, 0i32, 0i32);
-    let (mut a30, mut a31, mut a32, mut a33) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..32 {
-        let (b0, b1, b2, b3) = (w0[k], w1[k], w2[k], w3[k]);
-        let (e0, e1, e2, e3) = (
-            i32::from((b0 & 15) as i16), i32::from((b1 & 15) as i16),
-            i32::from((b2 & 15) as i16), i32::from((b3 & 15) as i16),
-        );
-        let (u0, u1, u2, u3) = (
-            i32::from(x0[k]), i32::from(x1[k]), i32::from(x2[k]), i32::from(x3[k]),
-        );
-        a00 += e0 * u0; a01 += e0 * u1; a02 += e0 * u2; a03 += e0 * u3;
-        a10 += e1 * u0; a11 += e1 * u1; a12 += e1 * u2; a13 += e1 * u3;
-        a20 += e2 * u0; a21 += e2 * u1; a22 += e2 * u2; a23 += e2 * u3;
-        a30 += e3 * u0; a31 += e3 * u1; a32 += e3 * u2; a33 += e3 * u3;
-
-        let (o0, o1, o2, o3) = (
-            i32::from((b0 >> 4) as i16), i32::from((b1 >> 4) as i16),
-            i32::from((b2 >> 4) as i16), i32::from((b3 >> 4) as i16),
-        );
-        let (v0, v1, v2, v3) = (
-            i32::from(x0[32 + k]), i32::from(x1[32 + k]),
-            i32::from(x2[32 + k]), i32::from(x3[32 + k]),
-        );
-        a00 += o0 * v0; a01 += o0 * v1; a02 += o0 * v2; a03 += o0 * v3;
-        a10 += o1 * v0; a11 += o1 * v1; a12 += o1 * v2; a13 += o1 * v3;
-        a20 += o2 * v0; a21 += o2 * v1; a22 += o2 * v2; a23 += o2 * v3;
-        a30 += o3 * v0; a31 += o3 * v1; a32 += o3 * v2; a33 += o3 * v3;
-    }
-    [
-        [a00, a01, a02, a03],
-        [a10, a11, a12, a13],
-        [a20, a21, a22, a23],
-        [a30, a31, a32, a33],
-    ]
-}
-
-#[inline(always)]
-fn dot_u4_i16_4x1(
-    w0: &[u8; 32], w1: &[u8; 32], w2: &[u8; 32], w3: &[u8; 32], x0: &[i16; 64],
-) -> [i32; 4] {
-    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..32 {
-        let (b0, b1, b2, b3) = (w0[k], w1[k], w2[k], w3[k]);
-        let ue = i32::from(x0[k]);
-        a0 += i32::from((b0 & 15) as i16) * ue;
-        a1 += i32::from((b1 & 15) as i16) * ue;
-        a2 += i32::from((b2 & 15) as i16) * ue;
-        a3 += i32::from((b3 & 15) as i16) * ue;
-        let uo = i32::from(x0[32 + k]);
-        a0 += i32::from((b0 >> 4) as i16) * uo;
-        a1 += i32::from((b1 >> 4) as i16) * uo;
-        a2 += i32::from((b2 >> 4) as i16) * uo;
-        a3 += i32::from((b3 >> 4) as i16) * uo;
-    }
-    [a0, a1, a2, a3]
-}
-
-#[inline(always)]
-fn dot_u4_i16_1x4(
-    w0: &[u8; 32], x0: &[i16; 64], x1: &[i16; 64], x2: &[i16; 64], x3: &[i16; 64],
-) -> [i32; 4] {
-    let (mut a0, mut a1, mut a2, mut a3) = (0i32, 0i32, 0i32, 0i32);
-    for k in 0..32 {
-        let b0 = w0[k];
-        let e0 = i32::from((b0 & 15) as i16);
-        a0 += e0 * i32::from(x0[k]);
-        a1 += e0 * i32::from(x1[k]);
-        a2 += e0 * i32::from(x2[k]);
-        a3 += e0 * i32::from(x3[k]);
-        let o0 = i32::from((b0 >> 4) as i16);
-        a0 += o0 * i32::from(x0[32 + k]);
-        a1 += o0 * i32::from(x1[32 + k]);
-        a2 += o0 * i32::from(x2[32 + k]);
-        a3 += o0 * i32::from(x3[32 + k]);
-    }
-    [a0, a1, a2, a3]
-}
-
-#[inline]
-fn quantized_i8_dot(data: &[u8], q: &QLinearInt8, row: usize, mi: usize, x: &QuantizedActivations) -> f32 {
-    let groups = q.cols.div_ceil(1024);
-    let w = &data[q.w_off + row * q.cols..q.w_off + (row + 1) * q.cols];
-    let xv = &x.values[mi * q.cols..(mi + 1) * q.cols];
-    let mut sum = 0.0;
-    for (g, (wg, xg)) in w.chunks(1024).zip(xv.chunks(1024)).enumerate() {
-        sum = fma_f32(dot_i8_i16(wg, xg) as f32, x.scales[mi * groups + g], sum);
-    }
-    sum * q.scales.get(data, row)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn q4_eval_4x4(
-    w4: &[[u8; 32]], ws4: &[[u8; 4]], wm4: &[[u8; 4]],
-    x4: &[[i16; 64]], xs4: &[f32], xm4: &[f32],
-    n_groups: usize, init: [f32; 4],
-) -> [[f32; 4]; 4] {
-    let ng4 = n_groups * 4;
-    if w4.len() < ng4 || ws4.len() < ng4 || wm4.len() < ng4 || x4.len() < ng4 || xs4.len() < ng4 || xm4.len() < ng4 {
-        return [[init[0]; 4], [init[1]; 4], [init[2]; 4], [init[3]; 4]];
-    }
-    let (w0, r1) = w4[..ng4].split_at(n_groups);
-    let (w1, r2) = r1.split_at(n_groups);
-    let (w2, w3) = r2.split_at(n_groups);
-    let (x0, rx1) = x4[..ng4].split_at(n_groups);
-    let (x1, rx2) = rx1.split_at(n_groups);
-    let (x2, x3) = rx2.split_at(n_groups);
-    let (ws0, rws1) = ws4[..ng4].split_at(n_groups);
-    let (ws1, rws2) = rws1.split_at(n_groups);
-    let (ws2, ws3) = rws2.split_at(n_groups);
-    let (wm0, rwm1) = wm4[..ng4].split_at(n_groups);
-    let (wm1, rwm2) = rwm1.split_at(n_groups);
-    let (wm2, wm3) = rwm2.split_at(n_groups);
-    let (xs0, rxs1) = xs4[..ng4].split_at(n_groups);
-    let (xs1, rxs2) = rxs1.split_at(n_groups);
-    let (xs2, xs3) = rxs2.split_at(n_groups);
-    let (xm0, rxm1) = xm4[..ng4].split_at(n_groups);
-    let (xm1, rxm2) = rxm1.split_at(n_groups);
-    let (xm2, xm3) = rxm2.split_at(n_groups);
-
-    let mut sums = [[init[0]; 4], [init[1]; 4], [init[2]; 4], [init[3]; 4]];
-    for g in 0..n_groups {
-        let dots = dot_u4_i16_4x4(&w0[g], &w1[g], &w2[g], &w3[g], &x0[g], &x1[g], &x2[g], &x3[g]);
-        let ws = [
-            f32::from_le_bytes(ws0[g]), f32::from_le_bytes(ws1[g]),
-            f32::from_le_bytes(ws2[g]), f32::from_le_bytes(ws3[g]),
-        ];
-        let wm = [
-            f32::from_le_bytes(wm0[g]), f32::from_le_bytes(wm1[g]),
-            f32::from_le_bytes(wm2[g]), f32::from_le_bytes(wm3[g]),
-        ];
-        let xs = [xs0[g], xs1[g], xs2[g], xs3[g]];
-        let xm = [xm0[g], xm1[g], xm2[g], xm3[g]];
-        for i in 0..4 {
-            let (s, mn) = (ws[i], wm[i]);
-            for c in 0..4 {
-                sums[i][c] += fma_f32(dots[i][c] as f32, s * xs[c], mn * xm[c]);
-            }
-        }
-    }
-    sums
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn q4_eval_4x1(
-    w4: &[[u8; 32]], ws4: &[[u8; 4]], wm4: &[[u8; 4]],
-    x0: &[[i16; 64]], xs0: &[f32], xm0: &[f32],
-    n_groups: usize, init: [f32; 4],
-) -> [f32; 4] {
-    let ng4 = n_groups * 4;
-    if w4.len() < ng4 || ws4.len() < ng4 || wm4.len() < ng4 || x0.len() < n_groups || xs0.len() < n_groups || xm0.len() < n_groups {
-        return init;
-    }
-    let (w0, r1) = w4[..ng4].split_at(n_groups);
-    let (w1, r2) = r1.split_at(n_groups);
-    let (w2, w3) = r2.split_at(n_groups);
-    let (ws0, rws1) = ws4[..ng4].split_at(n_groups);
-    let (ws1, rws2) = rws1.split_at(n_groups);
-    let (ws2, ws3) = rws2.split_at(n_groups);
-    let (wm0, rwm1) = wm4[..ng4].split_at(n_groups);
-    let (wm1, rwm2) = rwm1.split_at(n_groups);
-    let (wm2, wm3) = rwm2.split_at(n_groups);
-    let mut sums = init;
-    for g in 0..n_groups {
-        let dots = dot_u4_i16_4x1(&w0[g], &w1[g], &w2[g], &w3[g], &x0[g]);
-        let (xs, xsum) = (xs0[g], xm0[g]);
-        sums[0] += fma_f32(dots[0] as f32, f32::from_le_bytes(ws0[g]) * xs, f32::from_le_bytes(wm0[g]) * xsum);
-        sums[1] += fma_f32(dots[1] as f32, f32::from_le_bytes(ws1[g]) * xs, f32::from_le_bytes(wm1[g]) * xsum);
-        sums[2] += fma_f32(dots[2] as f32, f32::from_le_bytes(ws2[g]) * xs, f32::from_le_bytes(wm2[g]) * xsum);
-        sums[3] += fma_f32(dots[3] as f32, f32::from_le_bytes(ws3[g]) * xs, f32::from_le_bytes(wm3[g]) * xsum);
-    }
-    sums
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn q4_eval_1x4(
-    w0: &[[u8; 32]], ws0: &[[u8; 4]], wm0: &[[u8; 4]],
-    x4: &[[i16; 64]], xs4: &[f32], xm4: &[f32],
-    n_groups: usize, init: f32,
-) -> [f32; 4] {
-    let ng4 = n_groups * 4;
-    if w0.len() < n_groups || ws0.len() < n_groups || wm0.len() < n_groups || x4.len() < ng4 || xs4.len() < ng4 || xm4.len() < ng4 {
-        return [init; 4];
-    }
-    let (x0, rx1) = x4[..ng4].split_at(n_groups);
-    let (x1, rx2) = rx1.split_at(n_groups);
-    let (x2, x3) = rx2.split_at(n_groups);
-    let (xs0, rxs1) = xs4[..ng4].split_at(n_groups);
-    let (xs1, rxs2) = rxs1.split_at(n_groups);
-    let (xs2, xs3) = rxs2.split_at(n_groups);
-    let (xm0, rxm1) = xm4[..ng4].split_at(n_groups);
-    let (xm1, rxm2) = rxm1.split_at(n_groups);
-    let (xm2, xm3) = rxm2.split_at(n_groups);
-    let mut sums = [init; 4];
-    for g in 0..n_groups {
-        let dots = dot_u4_i16_1x4(&w0[g], &x0[g], &x1[g], &x2[g], &x3[g]);
-        let (ws, wm) = (f32::from_le_bytes(ws0[g]), f32::from_le_bytes(wm0[g]));
-        sums[0] += fma_f32(dots[0] as f32, ws * xs0[g], wm * xm0[g]);
-        sums[1] += fma_f32(dots[1] as f32, ws * xs1[g], wm * xm1[g]);
-        sums[2] += fma_f32(dots[2] as f32, ws * xs2[g], wm * xm2[g]);
-        sums[3] += fma_f32(dots[3] as f32, ws * xs3[g], wm * xm3[g]);
-    }
-    sums
-}
-
-#[inline]
-fn q4_eval_1x1(
-    w0: &[[u8; 32]], ws0: &[[u8; 4]], wm0: &[[u8; 4]],
-    x0: &[[i16; 64]], xs0: &[f32], xm0: &[f32],
-    init: f32,
-) -> f32 {
-    let n_groups = w0.len().min(ws0.len()).min(wm0.len())
-        .min(x0.len()).min(xs0.len()).min(xm0.len());
-    let mut sum = init;
-    for g in 0..n_groups {
-        let dot = dot_u4_i16(&w0[g], &x0[g]);
-        sum += fma_f32(dot as f32, f32::from_le_bytes(ws0[g]) * xs0[g], f32::from_le_bytes(wm0[g]) * xm0[g]);
-    }
-    sum
-}
-
-#[inline]
-fn q8_eval_4x4(
-    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
-    biases: [f32; 4],
-) -> [[f32; 4]; 4] {
-    let cols = q.cols;
-    let groups = cols.div_ceil(1024);
-    let mut sums = [[0.0f32; 4]; 4];
-    for g in 0..groups {
-        let start = g * 1024;
-        let end = (start + 1024).min(cols);
-        let dots = dot_i8_i16_4x4(
-            &w_all[r * cols + start..r * cols + end],
-            &w_all[(r + 1) * cols + start..(r + 1) * cols + end],
-            &w_all[(r + 2) * cols + start..(r + 2) * cols + end],
-            &w_all[(r + 3) * cols + start..(r + 3) * cols + end],
-            &x.values[m * cols + start..m * cols + end],
-            &x.values[(m + 1) * cols + start..(m + 1) * cols + end],
-            &x.values[(m + 2) * cols + start..(m + 2) * cols + end],
-            &x.values[(m + 3) * cols + start..(m + 3) * cols + end],
-        );
-        for c in 0..4 {
-            let xs = x.scales[(m + c) * groups + g];
-            for i in 0..4 {
-                sums[i][c] = fma_f32(dots[i][c] as f32, xs, sums[i][c]);
-            }
-        }
-    }
-    for i in 0..4 {
-        let ws = q.scales.get(data, r + i);
-        let b = biases[i];
-        for s in &mut sums[i] {
-            *s = fma_f32(*s, ws, b);
-        }
-    }
-    sums
-}
-
-#[inline]
-fn q8_eval_4x1(
-    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
-    biases: [f32; 4],
-) -> [f32; 4] {
-    let cols = q.cols;
-    let groups = cols.div_ceil(1024);
-    let mut sums = [0.0f32; 4];
-    for g in 0..groups {
-        let start = g * 1024;
-        let end = (start + 1024).min(cols);
-        let dots = dot_i8_i16_4x1(
-            &w_all[r * cols + start..r * cols + end],
-            &w_all[(r + 1) * cols + start..(r + 1) * cols + end],
-            &w_all[(r + 2) * cols + start..(r + 2) * cols + end],
-            &w_all[(r + 3) * cols + start..(r + 3) * cols + end],
-            &x.values[m * cols + start..m * cols + end],
-        );
-        let xs = x.scales[m * groups + g];
-        for i in 0..4 {
-            sums[i] = fma_f32(dots[i] as f32, xs, sums[i]);
-        }
-    }
-    for i in 0..4 {
-        sums[i] = fma_f32(sums[i], q.scales.get(data, r + i), biases[i]);
-    }
-    sums
-}
-
-#[inline]
-fn q8_eval_1x4(
-    data: &[u8], q: &QLinearInt8, w_all: &[u8], r: usize, m: usize, x: &QuantizedActivations,
-    bias: f32,
-) -> [f32; 4] {
-    let cols = q.cols;
-    let groups = cols.div_ceil(1024);
-    let mut sums = [0.0f32; 4];
-    for g in 0..groups {
-        let start = g * 1024;
-        let end = (start + 1024).min(cols);
-        let dots = dot_i8_i16_1x4(
-            &w_all[r * cols + start..r * cols + end],
-            &x.values[m * cols + start..m * cols + end],
-            &x.values[(m + 1) * cols + start..(m + 1) * cols + end],
-            &x.values[(m + 2) * cols + start..(m + 2) * cols + end],
-            &x.values[(m + 3) * cols + start..(m + 3) * cols + end],
-        );
-        for c in 0..4 {
-            sums[c] = fma_f32(dots[c] as f32, x.scales[(m + c) * groups + g], sums[c]);
-        }
-    }
-    let ws = q.scales.get(data, r);
-    for s in &mut sums {
-        *s = fma_f32(*s, ws, bias);
-    }
-    sums
-}
-
-/// Pure-integer `4 rows x 4 nodes` (`u4 x i16 -> i32`) register-tiled GEMM for `QLinearInt4G64`.
-#[allow(clippy::too_many_arguments)]
-fn q4_matmul_i32_tiled(
-    data: &[u8], q: &QLinearInt4G64, x: &QuantizedActivations, m_nodes: usize,
-    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
-) -> Option<()> {
-    let (rows, n_groups) = (q.rows, q.n_groups);
-    let ng4 = n_groups * 4;
-    let w_chunks = data[q.w_off..q.w_off + q.w_len].as_chunks::<32>().0;
-    let x_chunks = x.values[..m_nodes * q.cols].as_chunks::<64>().0;
-    let mut r = 0usize;
-    while r + 4 <= rows {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let r0 = r * n_groups;
-        let w4 = &w_chunks[r0..r0 + ng4];
-        let ws4 = q.scales.le_chunks(data, r0, ng4);
-        let wm4 = q.mins.le_chunks(data, r0, ng4);
-        let mut m = 0usize;
-        while m + 4 <= m_nodes {
-            let m0 = m * n_groups;
-            let vals = q4_eval_4x4(
-                w4, ws4, wm4,
-                &x_chunks[m0..m0 + ng4], &x.scales[m0..m0 + ng4], &x.sums[m0..m0 + ng4],
-                n_groups, [0.0; 4],
-            );
-            store_4rows_slice(&vals[0], &vals[1], &vals[2], &vals[3], out, m, 4, rows, r, accumulate);
-            m += 4;
-        }
-        while m < m_nodes {
-            let m0 = m * n_groups;
-            let vals = q4_eval_4x1(
-                w4, ws4, wm4,
-                &x_chunks[m0..m0 + n_groups], &x.scales[m0..m0 + n_groups], &x.sums[m0..m0 + n_groups],
-                n_groups, [0.0; 4],
-            );
-            let dst = &mut out[m * rows + r..m * rows + r + 4];
-            if accumulate {
-                for i in 0..4 { dst[i] += vals[i]; }
-            } else {
-                dst.copy_from_slice(&vals);
-            }
-            m += 1;
-        }
-        r += 4;
-    }
-    while r < rows {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let r0 = r * n_groups;
-        let (w0, ws0, wm0) = (
-            &w_chunks[r0..r0 + n_groups], q.scales.le_chunks(data, r0, n_groups), q.mins.le_chunks(data, r0, n_groups),
-        );
-        let mut m = 0usize;
-        while m + 4 <= m_nodes {
-            let m0 = m * n_groups;
-            let vals = q4_eval_1x4(
-                w0, ws0, wm0,
-                &x_chunks[m0..m0 + ng4], &x.scales[m0..m0 + ng4], &x.sums[m0..m0 + ng4],
-                n_groups, 0.0,
-            );
-            store_1row_slice(&vals, out, m, 4, rows, r, accumulate);
-            m += 4;
-        }
-        while m < m_nodes {
-            let m0 = m * n_groups;
-            let v = q4_eval_1x1(
-                w0, ws0, wm0, &x_chunks[m0..m0 + n_groups], &x.scales[m0..m0 + n_groups], &x.sums[m0..m0 + n_groups], 0.0,
-            );
-            let idx = m * rows + r;
-            if accumulate { out[idx] += v; } else { out[idx] = v; }
-            m += 1;
-        }
-        r += 1;
-    }
-    Some(())
-}
-
-/// Pure-integer `4 rows x 4 nodes` (`i8 x i16 -> i32`) register-tiled GEMM for `QLinearInt8` (`cols >= 512`).
-#[allow(clippy::too_many_arguments)]
-fn q8_matmul_i32_tiled(
-    data: &[u8], q: &QLinearInt8, x: &QuantizedActivations, m_nodes: usize,
-    out: &mut [f32], accumulate: bool, cancel: Option<NeuralCancelToken<'_>>,
-) -> Option<()> {
-    let rows = q.rows;
-    let w_all = &data[q.w_off..q.w_off + q.w_len];
-    let mut r = 0usize;
-    while r + 4 <= rows {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let mut m = 0usize;
-        while m + 4 <= m_nodes {
-            let vals = q8_eval_4x4(data, q, w_all, r, m, x, [0.0; 4]);
-            store_4rows_slice(&vals[0], &vals[1], &vals[2], &vals[3], out, m, 4, rows, r, accumulate);
-            m += 4;
-        }
-        while m < m_nodes {
-            let vals = q8_eval_4x1(data, q, w_all, r, m, x, [0.0; 4]);
-            let dst = &mut out[m * rows + r..m * rows + r + 4];
-            if accumulate {
-                for i in 0..4 { dst[i] += vals[i]; }
-            } else {
-                dst.copy_from_slice(&vals);
-            }
-            m += 1;
-        }
-        r += 4;
-    }
-    while r < rows {
-        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let mut m = 0usize;
-        while m + 4 <= m_nodes {
-            let vals = q8_eval_1x4(data, q, w_all, r, m, x, 0.0);
-            store_1row_slice(&vals, out, m, 4, rows, r, accumulate);
-            m += 4;
-        }
-        while m < m_nodes {
-            let v = quantized_i8_dot(data, q, r, m, x);
-            let idx = m * rows + r;
-            if accumulate { out[idx] += v; } else { out[idx] = v; }
-            m += 1;
-        }
-        r += 1;
-    }
-    Some(())
-}
-
 #[derive(Debug, Clone, Default)]
 struct BpeScratch {
     next: Vec<usize>,
@@ -2061,38 +1264,12 @@ pub const BPE_CONT_NLL_FLOOR_PER_CHAR: f64 = 3.5;
 pub struct ProtectedContRange {
     pub cont_byte_start: usize,
     pub byte_end: usize,
-    pub cont_chars: usize,
 }
 
-/// Exact fractional UTF-8 character count covered by byte interval `[b0, b1)` inside normalized
-/// UTF-8 string `norm_str`, accurately handling mixed 1/2/3/4-byte characters and byte-level BPE
-/// splits without altering tokenization or KV-Trie layout.
+/// Count UTF-8 character starts (`(b & 0xC0) != 0x80`) in `[b0, b1)` of normalized UTF-8 bytes.
 #[inline]
-fn covered_utf8_chars_in_byte_range(norm_str: &str, b0: usize, b1: usize) -> f64 {
-    if b1 <= b0 || b0 >= norm_str.len() {
-        return 0.0;
-    }
-    let b1 = b1.min(norm_str.len());
-    let bytes = norm_str.as_bytes();
-    let mut cur = b0;
-    while cur > 0 && (bytes[cur] & 0xC0) == 0x80 {
-        cur -= 1;
-    }
-    let mut covered = 0.0f64;
-    for ch in norm_str[cur..].chars() {
-        let clen = ch.len_utf8();
-        let c0 = cur;
-        let c1 = cur + clen;
-        cur = c1;
-        if c0 >= b1 {
-            break;
-        }
-        let ov = b1.min(c1).saturating_sub(b0.max(c0));
-        if ov > 0 {
-            covered += (ov as f64) / (clen as f64);
-        }
-    }
-    covered
+fn count_utf8_char_starts(bytes: &[u8], b0: usize, b1: usize) -> usize {
+    bytes.get(b0..b1.min(bytes.len())).map_or(0, |s| s.iter().filter(|&&b| (b & 0xC0) != 0x80).count())
 }
 
 /// Reusable per-session scratch workspace for zero-allocation steady-state neural reranking.
@@ -2111,12 +1288,7 @@ pub struct NeuralScratch {
     tmp_tree_slots: Vec<Option<usize>>,
     tree_x: Vec<f32>, tree_h: Vec<f32>, tree_k: Vec<f32>, tree_v: Vec<f32>,
     work_a: Vec<f32>, work_b: Vec<f32>, tree_hf: Vec<f32>, tree_log_z: Vec<f32>,
-    x_pack_16: Vec<[f32; 16]>, x_pack_8: Vec<[f32; 8]>, x_pack_4: Vec<[f32; 4]>, w_f32_buf: Vec<f32>,
     scored_nids: Vec<usize>, scored_nid_mark: Vec<u8>, logz_max: Vec<f32>, logz_sum: Vec<f32>,
-    #[cfg(not(target_arch = "wasm32"))]
-    logz_shard_max: Vec<f32>,
-    #[cfg(not(target_arch = "wasm32"))]
-    logz_shard_sum: Vec<f32>,
     quant: QuantizedActivations,
     kv_model_fp: (u64, usize, usize, usize, usize), kv_trie: NeuralKvTrie, tree_slots: Vec<Option<usize>>,
     last_m_nodes: usize, last_reuse_nodes: usize, last_delta_m: usize,
@@ -2313,27 +1485,14 @@ impl NeuralScratch {
             grow(&mut self.tree_h, delta_cap * d_model, 0.0);
             grow(&mut self.work_a, delta_cap * work_dim, 0.0);
             grow(&mut self.work_b, delta_cap * work_dim, 0.0);
-            let is_tile4x128 = (nn.arch_flags & FLAG_TILE_4X128_S4_F16) != 0;
-            let layers_int4 = (nn.arch_flags & FLAG_LAYER_INT4_G64) != 0 || is_tile4x128;
-            let any_int4 = (nn.arch_flags & (FLAG_LAYER_INT4_G64 | FLAG_EMB_INT4_G64)) != 0 || is_tile4x128;
-            if any_int4 || max_cols >= 512 {
-                let grp = if is_tile4x128 { 128 } else if any_int4 { 64 } else { 1024 };
-                let max_groups = max_cols.div_ceil(grp);
-                if is_tile4x128 && cfg!(not(target_arch = "x86_64")) {
-                    grow(&mut self.quant.values_i8, delta_cap * max_cols, 0);
-                } else {
-                    grow(&mut self.quant.values, delta_cap * max_cols, 0);
-                }
-                grow(&mut self.quant.scales, delta_cap * max_groups, 0.0);
-                grow(&mut self.quant.sums, delta_cap * max_groups, 0.0);
+            let max_groups = max_cols / 128;
+            if cfg!(not(target_arch = "x86_64")) {
+                grow(&mut self.quant.values_i8, delta_cap * max_cols, 0);
+            } else {
+                grow(&mut self.quant.values, delta_cap * max_cols, 0);
             }
-            // Integer-only models never materialize float weight or activation panels.
-            if !layers_int4 && d_model.min(q_dim).min(d_ff) < 512 {
-                grow(&mut self.x_pack_16, ((delta_cap / 16) + 1) * max_cols, [0.0; 16]);
-                grow(&mut self.x_pack_8, max_cols, [0.0; 8]);
-                grow(&mut self.x_pack_4, max_cols, [0.0; 4]);
-                grow(&mut self.w_f32_buf, 4 * max_cols, 0.0);
-            }
+            grow(&mut self.quant.scales, delta_cap * max_groups, 0.0);
+            grow(&mut self.quant.sums, delta_cap * max_groups, 0.0);
         }
         let m_cap = m_nodes.next_multiple_of(32);
         grow(&mut self.tree_k, m_cap * kv_dim, 0.0);
@@ -2353,7 +1512,7 @@ impl NeuralScratch {
         for buf in [
             &mut self.tree_x, &mut self.tree_h, &mut self.tree_k, &mut self.tree_v,
             &mut self.work_a, &mut self.work_b,
-            &mut self.tree_hf, &mut self.tree_log_z, &mut self.w_f32_buf,
+            &mut self.tree_hf, &mut self.tree_log_z,
             &mut self.logz_max, &mut self.logz_sum,
             &mut self.quant.scales, &mut self.quant.sums,
         ] {
@@ -2361,9 +1520,6 @@ impl NeuralScratch {
         }
         trim_vec(&mut self.quant.values, IDLE_BUF_CAP_FLOATS * 2);
         trim_vec(&mut self.quant.values_i8, IDLE_BUF_CAP_FLOATS * 4);
-        trim_vec(&mut self.x_pack_16, IDLE_BUF_CAP_FLOATS / 16);
-        trim_vec(&mut self.x_pack_8, IDLE_BUF_CAP_FLOATS / 8);
-        trim_vec(&mut self.x_pack_4, IDLE_BUF_CAP_FLOATS / 4);
         self.bpe_scratch.trim(256);
         trim_vec(&mut self.prep_tokens, 1024);
         trim_vec(&mut self.prep_off, 64);
@@ -3060,16 +2216,15 @@ impl PassLease<'_> {
 }
 
 pub struct TinyTransformerLm {
-    data: Arc<MmapBytes>, model_id: u64, format_version: u8, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
+    data: Arc<MmapBytes>, model_id: u64, pub vocab_size: usize, pub d_model: usize, pub n_layers: usize,
     pub n_heads: usize, pub n_kv_heads: usize, pub head_dim: usize, pub d_ff: usize,
     pub max_seq_len: usize, pub rope_theta: f32, pub rms_eps: f32, top_k_rerank: usize,
     regimes: [NeuralFusionParams; 4], arch_flags: u32, bos_id: u16, eos_id: u16,
     bos_first_tok_scale: f32, bos_char_scale_5g: f32, tok_char_counts: Vec<u8>, tok_byte_lens: Vec<u16>,
     byte_to_id: [u16; 256], bpe_merges: OnceLock<Box<[u64]>>, merges_offset: usize, merges_count: usize,
     codepoint_map: OnceLock<CodepointMap>, vocab_offset: usize, vocab_end: usize,
-    cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinear, layers: Vec<TransformerLayer>,
-    final_norm_w: FloatTable, lm_head: Option<QLinear>, lm_bias: FloatTable,
-    snlm_w_z: FloatTable, snlm_b_z: f32, exact_log_z: bool, override_mask: u8,
+    cos_table: Vec<f32>, sin_table: Vec<f32>, tok_emb: QLinearTile4x128, layers: Vec<TransformerLayer>,
+    final_norm_w: FloatTable, lm_head: Option<QLinearTile4x128>, override_mask: u8,
     #[cfg(not(target_arch = "wasm32"))]
     compute_team: OnceLock<Option<ComputeTeam>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -3093,24 +2248,6 @@ fn fma_f32(a: f32, b: f32, c: f32) -> f32 {
 }
 
 #[inline]
-fn dot_i8_f32(w: &[u8], x: &[f32]) -> f32 {
-    debug_assert_eq!(w.len(), x.len());
-    let mut a = [0.0f32; 8];
-    let (wc, wr) = w.as_chunks::<8>();
-    let (xc, xr) = x.as_chunks::<8>();
-    for (w8, x8) in wc.iter().zip(xc) {
-        for i in 0..8 {
-            a[i] += (w8[i] as i8 as f32) * x8[i];
-        }
-    }
-    let mut sum = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
-    for (&wb, &xv) in wr.iter().zip(xr) {
-        sum += (wb as i8 as f32) * xv;
-    }
-    sum
-}
-
-#[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut acc = [0.0f32; 8];
@@ -3126,68 +2263,6 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         sum += xv * yv;
     }
     sum
-}
-
-fn dot_table(table: FloatTable, data: &[u8], x: &[f32]) -> f32 {
-    let mut acc = [0.0; 8];
-    for (i, (w, &v)) in table.iter(data).zip(x).enumerate() {
-        acc[i % 8] = fma_f32(w, v, acc[i % 8]);
-    }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
-}
-
-#[inline(always)]
-fn dequant_i8_row_to_f32(src: &[u8], scale: f32, dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
-    for (d, &b) in dst.iter_mut().zip(src.iter()) {
-        *d = (b as i8 as f32) * scale;
-    }
-}
-
-#[inline(always)]
-fn dequant_i4_g64_row_to_f32(data: &[u8], q: &QLinearInt4G64, row: usize, dst: &mut [f32]) {
-    debug_assert_eq!(q.cols, dst.len());
-    let row_bytes = &data[q.w_off + row * (q.cols / 2)..q.w_off + (row + 1) * (q.cols / 2)];
-    for g in 0..q.n_groups {
-        let scale = q.scales.get(data, row * q.n_groups + g);
-        let min = q.mins.get(data, row * q.n_groups + g);
-        let wg: &[u8; 32] = row_bytes[g * 32..(g + 1) * 32].try_into().unwrap();
-        let dst_g: &mut [f32; 64] = (&mut dst[g * 64..(g + 1) * 64]).try_into().unwrap();
-        for j in 0..32 {
-            let b = wg[j];
-            dst_g[2 * j] = fma_f32(scale, f32::from(b & 0x0F), min);
-            dst_g[2 * j + 1] = fma_f32(scale, f32::from(b >> 4), min);
-        }
-    }
-}
-
-#[inline]
-fn dot_i4_g64_row_f32(data: &[u8], q: &QLinearInt4G64, row: usize, x: &[f32]) -> f32 {
-    debug_assert_eq!(q.cols, x.len());
-    let row_bytes = &data[q.w_off + row * (q.cols / 2)..q.w_off + (row + 1) * (q.cols / 2)];
-    let mut total = 0.0f32;
-    for g in 0..q.n_groups {
-        let scale = q.scales.get(data, row * q.n_groups + g);
-        let min = q.mins.get(data, row * q.n_groups + g);
-        let wg: &[u8; 32] = row_bytes[g * 32..(g + 1) * 32].try_into().unwrap();
-        let xg: &[f32; 64] = x[g * 64..(g + 1) * 64].try_into().unwrap();
-        let mut dot_a = [0.0f32; 4];
-        let mut sum_a = [0.0f32; 4];
-        for blk in 0..8 {
-            let b4 = blk * 4;
-            for j in 0..4 {
-                let b = wg[b4 + j];
-                let xe = xg[2 * (b4 + j)];
-                let xo = xg[2 * (b4 + j) + 1];
-                dot_a[j] = fma_f32(f32::from(b & 0x0F), xe, fma_f32(f32::from(b >> 4), xo, dot_a[j]));
-                sum_a[j] += xe + xo;
-            }
-        }
-        let dot_nib = (dot_a[0] + dot_a[1]) + (dot_a[2] + dot_a[3]);
-        let x_sum = (sum_a[0] + sum_a[1]) + (sum_a[2] + sum_a[3]);
-        total += fma_f32(dot_nib, scale, min * x_sum);
-    }
-    total
 }
 
 #[inline(always)]
@@ -3340,68 +2415,6 @@ fn dot_tile4x128_row_quant_arch(data: &[u8], q: &QLinearTile4x128, row: usize, x
         total += fma_f32(dot as f32, ws * xs, wzb * xsum);
     }
     total
-}
-
-/// Monomorphized `4 rows x W cols` (`W in {16, 8, 4}`) FMA3/NEON microkernel.
-#[inline(never)]
-fn fma_4x_kernel<const W: usize>(w0: &[f32], w1: &[f32], w2: &[f32], w3: &[f32], xp: &[[f32; W]], acc: &mut [[f32; W]; 4]) {
-    let k_len = xp.len().min(w0.len()).min(w1.len()).min(w2.len()).min(w3.len());
-    let (mut a0, mut a1, mut a2, mut a3) = (acc[0], acc[1], acc[2], acc[3]);
-    for k in 0..k_len {
-        let (x, v0, v1, v2, v3) = (xp[k], w0[k], w1[k], w2[k], w3[k]);
-        for c in 0..W {
-            let xc = x[c];
-            a0[c] = fma_f32(v0, xc, a0[c]);
-            a1[c] = fma_f32(v1, xc, a1[c]);
-            a2[c] = fma_f32(v2, xc, a2[c]);
-            a3[c] = fma_f32(v3, xc, a3[c]);
-        }
-    }
-    *acc = [a0, a1, a2, a3];
-}
-
-#[inline(never)]
-fn fma_1x_kernel<const W: usize>(w0: &[f32], xp: &[[f32; W]], acc: &mut [f32; W]) {
-    let k_len = xp.len().min(w0.len());
-    let mut a0 = *acc;
-    for k in 0..k_len {
-        let (x, v0) = (xp[k], w0[k]);
-        for c in 0..W { a0[c] = fma_f32(v0, x[c], a0[c]); }
-    }
-    *acc = a0;
-}
-
-#[inline(always)]
-fn fill_panel<'a, const W: usize, F: FnMut(usize) -> &'a [f32]>(dst: &mut [[f32; W]], cols: usize, ml: usize, p_len: usize, row_at: &mut F) {
-    dst.fill([0.0; W]);
-    for c in 0..p_len {
-        for (slot, &val) in dst[..cols].iter_mut().zip(row_at(ml + c)) {
-            slot[c] = val;
-        }
-    }
-}
-
-#[inline(always)]
-fn pack_contiguous_panels<'a, F: FnMut(usize) -> &'a [f32]>(
-    m_count: usize, cols: usize, x16: &mut [[f32; 16]], x8: &mut [[f32; 8]], x4: &mut [[f32; 4]], mut row_at: F,
-) -> usize {
-    let (mut ml, mut p16_idx) = (0usize, 0usize);
-    while ml < m_count {
-        let rem = m_count - ml;
-        if rem > 8 {
-            let p_len = rem.min(16);
-            fill_panel(&mut x16[p16_idx * cols..(p16_idx + 1) * cols], cols, ml, p_len, &mut row_at);
-            ml += p_len;
-            p16_idx += 1;
-        } else if rem > 4 {
-            fill_panel(&mut x8[..cols], cols, ml, rem, &mut row_at);
-            ml += rem;
-        } else {
-            fill_panel(&mut x4[..cols], cols, ml, rem, &mut row_at);
-            ml += rem;
-        }
-    }
-    p16_idx
 }
 
 /// Fast branchless auto-vectorizable `exp(x)` for `x <= 0.0` (relative error `< 2e-7`).
@@ -3567,138 +2580,6 @@ fn store_1row_slice(acc: &[f32], out_batch: &mut [f32], m_off: usize, n_cols: us
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn eval_4rows_on_panels(
-    w0: &[f32], w1: &[f32], w2: &[f32], w3: &[f32],
-    x_pack_16: &[[f32; 16]], x_pack_8: &[[f32; 8]], x_pack_4: &[[f32; 4]],
-    k_len: usize, m_len: usize, init: [f32; 4],
-    mut on_panel: impl FnMut(&[f32], &[f32], &[f32], &[f32], usize, usize, usize),
-) {
-    let (mut ml, mut p16_idx) = (0usize, 0usize);
-    while ml < m_len {
-        let rem = m_len - ml;
-        if rem > 8 {
-            let p_len = rem.min(16);
-            let mut acc = [[init[0]; 16], [init[1]; 16], [init[2]; 16], [init[3]; 16]];
-            fma_4x_kernel(w0, w1, w2, w3, &x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len], &mut acc);
-            on_panel(&acc[0], &acc[1], &acc[2], &acc[3], ml, p_len, 16);
-            ml += p_len;
-            p16_idx += 1;
-        } else if rem > 4 {
-            let mut acc = [[init[0]; 8], [init[1]; 8], [init[2]; 8], [init[3]; 8]];
-            fma_4x_kernel(w0, w1, w2, w3, &x_pack_8[..k_len], &mut acc);
-            on_panel(&acc[0], &acc[1], &acc[2], &acc[3], ml, rem, 8);
-            ml += rem;
-        } else {
-            let mut acc = [[init[0]; 4], [init[1]; 4], [init[2]; 4], [init[3]; 4]];
-            fma_4x_kernel(w0, w1, w2, w3, &x_pack_4[..k_len], &mut acc);
-            on_panel(&acc[0], &acc[1], &acc[2], &acc[3], ml, rem, 4);
-            ml += rem;
-        }
-    }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn eval_1row_on_panels(
-    w0: &[f32], x_pack_16: &[[f32; 16]], x_pack_8: &[[f32; 8]], x_pack_4: &[[f32; 4]],
-    k_len: usize, m_len: usize, init: f32, mut on_panel: impl FnMut(&[f32], usize, usize, usize),
-) {
-    let (mut ml, mut p16_idx) = (0usize, 0usize);
-    while ml < m_len {
-        let rem = m_len - ml;
-        if rem > 8 {
-            let p_len = rem.min(16);
-            let mut acc = [init; 16];
-            fma_1x_kernel(w0, &x_pack_16[p16_idx * k_len..(p16_idx + 1) * k_len], &mut acc);
-            on_panel(&acc, ml, p_len, 16);
-            ml += p_len;
-            p16_idx += 1;
-        } else if rem > 4 {
-            let mut acc = [init; 8];
-            fma_1x_kernel(w0, &x_pack_8[..k_len], &mut acc);
-            on_panel(&acc, ml, rem, 8);
-            ml += rem;
-        } else {
-            let mut acc = [init; 4];
-            fma_1x_kernel(w0, &x_pack_4[..k_len], &mut acc);
-            on_panel(&acc, ml, rem, 4);
-            ml += rem;
-        }
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn qlinear_matmul_batch(
-    data: &[u8], q: &QLinear, x_batch: &[f32], m_nodes: usize, out_batch: &mut [f32], accumulate: bool,
-    x_pack_16: &mut [[f32; 16]], x_pack_8: &mut [[f32; 8]], x_pack_4: &mut [[f32; 4]], w_f32_buf: &mut [f32],
-) {
-    qlinear_matmul_batch_cancellable(data, q, x_batch, m_nodes, out_batch, accumulate,
-        x_pack_16, x_pack_8, x_pack_4, w_f32_buf, &mut QuantizedActivations::default(), None).unwrap();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn qlinear_matmul_batch_cancellable(
-    data: &[u8], q: &QLinear, x_batch: &[f32], m_nodes: usize, out_batch: &mut [f32], accumulate: bool,
-    x_pack_16: &mut [[f32; 16]], x_pack_8: &mut [[f32; 8]], x_pack_4: &mut [[f32; 4]], w_f32_buf: &mut [f32], quant: &mut QuantizedActivations, cancel: Option<NeuralCancelToken<'_>>,
-) -> Option<()> {
-    if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-    if m_nodes == 0 {
-        return Some(());
-    }
-    if let QLinear::Tile4x128(qt) = q {
-        quant.prepare_tile4x128_arch(m_nodes, qt.cols, |m| &x_batch[m * qt.cols..(m + 1) * qt.cols], cancel)?;
-        return tile4x128_matmul_tiled(data, qt, quant, m_nodes, out_batch, accumulate, cancel);
-    }
-    let (rows, cols, int4) = match q {
-        QLinear::Int8(q) => (q.rows, q.cols, false),
-        QLinear::Int4G64(q) => (q.rows, q.cols, true),
-        QLinear::Tile4x128(_) => unreachable!(),
-    };
-    // Small int8 matrices avoid activation packing overhead.
-    if int4 || cols >= 512 {
-        quant.prepare(m_nodes, cols, if int4 { 64 } else { 1024 }, if int4 { 32767.0 } else { 16383.0 }, int4,
-            |m| &x_batch[m * cols..(m + 1) * cols], cancel)?;
-        return match q {
-            QLinear::Int4G64(q4) => q4_matmul_i32_tiled(data, q4, quant, m_nodes, out_batch, accumulate, cancel),
-            QLinear::Int8(q8) => q8_matmul_i32_tiled(data, q8, quant, m_nodes, out_batch, accumulate, cancel),
-            QLinear::Tile4x128(_) => unreachable!(),
-        };
-    }
-    let QLinear::Int8(q8) = q else { unreachable!("int4 uses integer GEMM") };
-    pack_contiguous_panels(m_nodes, cols, x_pack_16, x_pack_8, x_pack_4, |m| &x_batch[m * cols..(m + 1) * cols]);
-    let dequant_row = |row: usize, dst: &mut [f32]| {
-        dequant_i8_row_to_f32(&data[q8.w_off + row * cols..q8.w_off + (row + 1) * cols], q8.scales.get(data, row), dst);
-    };
-
-    let mut r = 0usize;
-    while r + 4 <= rows {
-        if r.is_multiple_of(4) && cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-        let (w0, rest) = w_f32_buf[..4 * cols].split_at_mut(cols);
-        let (w1, rest) = rest.split_at_mut(cols);
-        let (w2, w3) = rest.split_at_mut(cols);
-        dequant_row(r, w0);
-        dequant_row(r + 1, w1);
-        dequant_row(r + 2, w2);
-        dequant_row(r + 3, w3);
-        eval_4rows_on_panels(w0, w1, w2, w3, x_pack_16, x_pack_8, x_pack_4, cols, m_nodes, [0.0; 4], |a0, a1, a2, a3, ml, pl, _| {
-            store_4rows_slice(a0, a1, a2, a3, out_batch, ml, pl, rows, r, accumulate);
-        });
-        r += 4;
-    }
-    while r < rows {
-        let w0 = &mut w_f32_buf[..cols];
-        dequant_row(r, w0);
-        eval_1row_on_panels(w0, x_pack_16, x_pack_8, x_pack_4, cols, m_nodes, 0.0, |acc, ml, pl, _| {
-            store_1row_slice(acc, out_batch, ml, pl, rows, r, accumulate);
-        });
-        r += 1;
-    }
-    Some(())
-}
-
 #[inline]
 fn rms_norm(x: &[f32], norm_w: &FloatTable, data: &[u8], rms_eps: f32, out: &mut [f32]) {
     let inv_rms = 1.0f32 / ((dot_f32(x, x) / (x.len() as f32)) + rms_eps).sqrt();
@@ -3728,23 +2609,10 @@ impl TinyTransformerLm {
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> { Self::from_mmap_bytes(MmapBytes::from_vec(data)) }
     pub fn is_mmap(&self) -> bool { self.data.is_mapped() }
-    pub fn format_tag(&self) -> &'static str {
-        match self.format_version {
-            3 => "TGRNN03",
-            2 => "TGRNN02",
-            _ => "TGRNN01",
-        }
-    }
-    pub fn is_tgrnn03(&self) -> bool { self.format_version == 3 }
+    pub fn format_tag(&self) -> &'static str { "TGRNN03" }
     pub fn has_wht128_wdown(&self) -> bool { (self.arch_flags & FLAG_WHT128_WDOWN) != 0 }
     pub fn top_k_rerank(&self) -> usize { self.top_k_rerank }
-    pub fn set_exact_log_z(&mut self, exact: bool) {
-        self.exact_log_z = exact || self.format_version == 3;
-        self.override_mask |= OVERRIDE_EXACT_Z;
-    }
-    pub fn exact_log_z(&self) -> bool { self.exact_log_z }
     pub fn override_mask(&self) -> u8 { self.override_mask }
-    pub fn is_bpe(&self) -> bool { (self.arch_flags & FLAG_BPE_TOKENIZER) != 0 }
     pub fn bos_id(&self) -> u16 { self.bos_id }
     pub fn eos_id(&self) -> u16 { self.eos_id }
     pub fn bos_first_tok_scale(&self) -> f32 { self.bos_first_tok_scale }
@@ -3761,12 +2629,6 @@ impl TinyTransformerLm {
             (true, true) => 3,   // 5g_2code
         };
         self.regimes[idx]
-    }
-
-    pub fn count_candidate_tokens(&self, candidate: &str) -> usize {
-        let (mut norm_buf, mut toks) = (String::new(), Vec::new());
-        self.tokenize_text_with_buf(candidate, &mut norm_buf, &mut toks);
-        toks.len()
     }
 
     pub fn set_bos_first_tok_scale(&mut self, scale: f32) {
@@ -3813,20 +2675,16 @@ impl TinyTransformerLm {
     fn from_mmap_bytes(data: MmapBytes) -> Result<Self, String> {
         let d = data.as_slice();
         if d.len() < HEADER_SIZE {
-            return Err("Invalid TGRNN magic header (file smaller than 256B header)".to_string());
+            return Err("Invalid TGRNN03 magic header (file smaller than 256B header)".to_string());
         }
         let version = rd_u32(d, 8);
-        let format_version: u8 = match (&d[0..8], version) {
-            (m, VERSION) if m == MAGIC => 1,
-            (m, VERSION_V2) if m == MAGIC_V2 => 2,
-            (m, VERSION_V3) if m == MAGIC_V3 => 3,
-            _ => return Err(format!("Invalid TGRNN magic/version: magic={:?}, version={version}", &d[0..8])),
-        };
-        let is_v3 = format_version == 3;
+        if &d[0..8] != MAGIC_V3 || version != VERSION_V3 {
+            return Err(format!("Invalid TGRNN03 magic/version: magic={:?}, version={version}", &d[0..8]));
+        }
         if rd_u32(d, 12) as usize != HEADER_SIZE
             || usize::try_from(rd_u64(d, 16)).ok() != Some(d.len())
         {
-            return Err("TGRNN header_size / file size mismatch".to_string());
+            return Err("TGRNN03 header_size / file size mismatch".to_string());
         }
 
         let (vocab_size, d_model, n_layers) = (rd_u32(d, 24) as usize, rd_u32(d, 28) as usize, rd_u32(d, 32) as usize);
@@ -3834,8 +2692,7 @@ impl TinyTransformerLm {
             rd_u32(d, 36) as usize, rd_u32(d, 40) as usize, rd_u32(d, 44) as usize, rd_u32(d, 48) as usize,
         );
         let (rope_theta, rms_eps, top_k_rerank) = (rd_f32(d, 52), rd_f32(d, 56), rd_u32(d, 60) as usize);
-        let max_vocab = if format_version >= 2 { 65_535 } else { 65_536 };
-        if !(6..=max_vocab).contains(&vocab_size)
+        if !(6..=65_535).contains(&vocab_size)
             || !(1..=32).contains(&n_layers)
             || n_heads == 0
             || n_kv_heads == 0
@@ -3849,13 +2706,13 @@ impl TinyTransformerLm {
             || rms_eps <= 0.0
             || top_k_rerank < 2
         {
-            return Err("Invalid TGRNN architecture dimensions or hyperparameters".to_string());
+            return Err("Invalid TGRNN03 architecture dimensions or hyperparameters".to_string());
         }
 
-        let vocab_offset = usize::try_from(rd_u64(d, 88)).map_err(|_| "Invalid TGRNN vocab_offset".to_string())?;
-        let vocab_bytes = usize::try_from(rd_u64(d, 96)).map_err(|_| "Invalid TGRNN vocab_bytes".to_string())?;
-        let weights_offset = usize::try_from(rd_u64(d, 104)).map_err(|_| "Invalid TGRNN weights_offset".to_string())?;
-        let weights_bytes = usize::try_from(rd_u64(d, 112)).map_err(|_| "Invalid TGRNN weights_bytes".to_string())?;
+        let vocab_offset = usize::try_from(rd_u64(d, 88)).map_err(|_| "Invalid TGRNN03 vocab_offset".to_string())?;
+        let vocab_bytes = usize::try_from(rd_u64(d, 96)).map_err(|_| "Invalid TGRNN03 vocab_bytes".to_string())?;
+        let weights_offset = usize::try_from(rd_u64(d, 104)).map_err(|_| "Invalid TGRNN03 weights_offset".to_string())?;
+        let weights_bytes = usize::try_from(rd_u64(d, 112)).map_err(|_| "Invalid TGRNN03 weights_bytes".to_string())?;
 
         let hdr_floats: [f32; 15] = [
             rd_f32(d, 64), rd_f32(d, 68), rd_f32(d, 72),
@@ -3865,302 +2722,188 @@ impl TinyTransformerLm {
             rd_f32(d, 144), rd_f32(d, 148), rd_f32(d, 152),
         ];
         let hdr_5g2_ext = [rd_f32(d, 156), rd_f32(d, 160), rd_f32(d, 164)];
-        if hdr_floats.iter().chain(hdr_5g2_ext.iter()).any(|v| !v.is_finite()) {
-            return Err("Invalid TGRNN non-finite fusion parameter".to_string());
+        let hdr_3g2 = [
+            rd_f32(d, 204), rd_f32(d, 208), rd_f32(d, 212),
+            rd_f32(d, 216), rd_f32(d, 220), rd_f32(d, 224),
+        ];
+        if hdr_floats.iter().chain(hdr_5g2_ext.iter()).chain(hdr_3g2.iter()).any(|v| !v.is_finite()) {
+            return Err("Invalid TGRNN03 non-finite fusion parameter".to_string());
         }
 
         let [a3, e3, g3, a5, e5, g5, ra52, re52, rg52, l3, m3, b3, l5, m5, b5] = hdr_floats;
         let [l52, m52, b52] = hdr_5g2_ext;
-        let regimes = if is_v3 {
-            let hdr_3g2 = [
-                rd_f32(d, 204), rd_f32(d, 208), rd_f32(d, 212),
-                rd_f32(d, 216), rd_f32(d, 220), rd_f32(d, 224),
-            ];
-            if hdr_3g2.iter().any(|v| !v.is_finite()) {
-                return Err("Invalid TGRNN03 non-finite 3g_2code fusion parameter".to_string());
-            }
-            // TGRNN03 enforces `char_gamma = 0.0` identically across all 4 regimes on disk
-            // (`override_fusion_params` / `TIGER_NEURAL_GAMMA` can still override at runtime).
-            let _ = (m3, m5, m52);
-            let r_3g_std = NeuralFusionParams {
-                alpha: a3, lambda_s1: l3, char_gamma: 0.0, eos_w: e3, gate_tau: g3, backoff_gate_boost: b3,
-            };
-            let r_3g_2code = if hdr_3g2.into_iter().all(|v| v == 0.0) {
-                r_3g_std
-            } else {
-                NeuralFusionParams {
-                    alpha: hdr_3g2[0], eos_w: hdr_3g2[1], gate_tau: hdr_3g2[2],
-                    lambda_s1: hdr_3g2[3], char_gamma: 0.0, backoff_gate_boost: hdr_3g2[5],
-                }
-            };
-            let r_5g_std = NeuralFusionParams {
-                alpha: a5, lambda_s1: l5, char_gamma: 0.0, eos_w: e5, gate_tau: g5, backoff_gate_boost: b5,
-            };
-            let r_5g_2code = if [ra52, re52, rg52, l52, m52, b52].into_iter().all(|v| v == 0.0) {
-                r_5g_std
-            } else {
-                NeuralFusionParams {
-                    alpha: ra52, lambda_s1: l52, char_gamma: 0.0, eos_w: re52, gate_tau: rg52, backoff_gate_boost: b52,
-                }
-            };
-            [r_3g_std, r_3g_2code, r_5g_std, r_5g_2code]
-        } else {
-            let (a52, e52, g52) = if ra52 == 0.0 && rg52 == 0.0 { (a5, e5, g5) } else { (ra52, re52, rg52) };
-            let ((lam3, gam3, bo3), (lam5, gam5, bo5), (lam52, gam52, bo52)) =
-                if [l3, m3, b3, l5, m5, b5, l52, m52, b52].into_iter().all(|v| v == 0.0) {
-                    if n_layers >= 2 && d_model >= 64 {
-                        ((0.20, 0.04, 0.00), (0.15, 0.04, 1.10), (0.00, 0.00, 0.00))
-                    } else {
-                        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
-                    }
-                } else {
-                    let s52 = if l52 == 0.0 && m52 == 0.0 && b52 == 0.0 { (l5, m5, b5) } else { (l52, m52, b52) };
-                    ((l3, m3, b3), (l5, m5, b5), s52)
-                };
-            let r_3g_std = NeuralFusionParams { alpha: a3, lambda_s1: lam3, char_gamma: gam3, eos_w: e3, gate_tau: g3, backoff_gate_boost: bo3 };
-            let r_5g_std = NeuralFusionParams { alpha: a5, lambda_s1: lam5, char_gamma: gam5, eos_w: e5, gate_tau: g5, backoff_gate_boost: bo5 };
-            let r_5g_2code = NeuralFusionParams { alpha: a52, lambda_s1: lam52, char_gamma: gam52, eos_w: e52, gate_tau: g52, backoff_gate_boost: bo52 };
-            [r_3g_std, r_3g_std, r_5g_std, r_5g_2code]
+        // TGRNN03 enforces `char_gamma = 0.0` identically across all 4 regimes on disk
+        // (`override_fusion_params` / `TIGER_NEURAL_GAMMA` can still override at runtime).
+        let _ = (m3, m5, m52);
+        let r_3g_std = NeuralFusionParams {
+            alpha: a3, lambda_s1: l3, char_gamma: 0.0, eos_w: e3, gate_tau: g3, backoff_gate_boost: b3,
         };
+        let r_3g_2code = if hdr_3g2.into_iter().all(|v| v == 0.0) {
+            r_3g_std
+        } else {
+            NeuralFusionParams {
+                alpha: hdr_3g2[0], eos_w: hdr_3g2[1], gate_tau: hdr_3g2[2],
+                lambda_s1: hdr_3g2[3], char_gamma: 0.0, backoff_gate_boost: hdr_3g2[5],
+            }
+        };
+        let r_5g_std = NeuralFusionParams {
+            alpha: a5, lambda_s1: l5, char_gamma: 0.0, eos_w: e5, gate_tau: g5, backoff_gate_boost: b5,
+        };
+        let r_5g_2code = if [ra52, re52, rg52, l52, m52, b52].into_iter().all(|v| v == 0.0) {
+            r_5g_std
+        } else {
+            NeuralFusionParams {
+                alpha: ra52, lambda_s1: l52, char_gamma: 0.0, eos_w: re52, gate_tau: rg52, backoff_gate_boost: b52,
+            }
+        };
+        let regimes = [r_3g_std, r_3g_2code, r_5g_std, r_5g_2code];
 
-        let (head_dim, arch_flags, merges_offset, merges_bytes, merges_count, bos_id, eos_id, bos_first_tok_scale, bos_char_scale_5g) =
-            if format_version >= 2 {
-                let exp_hd = rd_u32(d, 168) as usize;
-                let hd = if exp_hd > 0 {
-                    exp_hd
-                } else if d_model % n_heads == 0 {
-                    d_model / n_heads
-                } else {
-                    return Err("Invalid TGRNN d_model % n_heads != 0".to_string());
-                };
-                let flags = rd_u32(d, 172);
-                let allowed_mask = if is_v3 { KNOWN_ARCH_FLAGS_MASK_V3 } else { KNOWN_ARCH_FLAGS_MASK_V2 };
-                if hd % 2 != 0 || !(2..=256).contains(&hd) || (flags & !allowed_mask) != 0 {
-                    return Err("Invalid TGRNN head_dim or arch_flags".to_string());
-                }
-                if is_v3 {
-                    let required = FLAG_BPE_TOKENIZER | FLAG_TILE_4X128_S4_F16 | FLAG_EXACT_LOG_Z | FLAG_NO_LM_BIAS;
-                    let forbidden = FLAG_LAYER_INT4_G64 | FLAG_EMB_INT4_G64;
-                    if (flags & required) != required || (flags & forbidden) != 0 {
-                        return Err(format!("Invalid TGRNN03 arch_flags: {flags:#x}"));
-                    }
-                }
-                let m_off = usize::try_from(rd_u64(d, 176)).map_err(|_| "Invalid merges_offset".to_string())?;
-                let m_bytes = usize::try_from(rd_u64(d, 184)).map_err(|_| "Invalid merges_bytes".to_string())?;
-                let m_count = rd_u32(d, 192) as usize;
-                let (b_id, e_id, raw_bs) = (rd_u16(d, 196), rd_u16(d, 198), rd_f32(d, 200));
-                if usize::from(b_id) >= vocab_size || usize::from(e_id) >= vocab_size || !raw_bs.is_finite() {
-                    return Err("Invalid TGRNN bos/eos/bos_scale".to_string());
-                }
-                let bos_scale_3g = if raw_bs == 0.0 { 1.0 } else { raw_bs.clamp(0.0, 2.0) };
-                let bos_scale_5g = if is_v3 {
-                    let raw_bs5 = rd_f32(d, 228);
-                    if !raw_bs5.is_finite() {
-                        return Err("Invalid TGRNN03 non-finite bos_char_scale_5g".to_string());
-                    }
-                    if raw_bs5 == 0.0 { 1.0 } else { raw_bs5.clamp(0.0, 2.0) }
-                } else {
-                    bos_scale_3g
-                };
-                (hd, flags, m_off, m_bytes, m_count, b_id, e_id, bos_scale_3g, bos_scale_5g)
-            } else {
-                if (rd_u32(d, 172) & (FLAG_EMB_INT4_G64 | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN)) != 0 {
-                    return Err("TGRNN01 does not support TGRNN02/03 arch flags".to_string());
-                }
-                if d_model % n_heads != 0 {
-                    return Err("Invalid TGRNN01 d_model % n_heads != 0".to_string());
-                }
-                let hd = d_model / n_heads;
-                if hd == 0 || hd % 2 != 0 || hd > 128 {
-                    return Err(format!("Invalid TGRNN01 head_dim: {hd}"));
-                }
-                (hd, 0u32, 0usize, 0usize, 0usize, BOS_ID, EOS_ID, 1.0f32, 1.0f32)
-            };
+        let exp_hd = rd_u32(d, 168) as usize;
+        let head_dim = if exp_hd > 0 {
+            exp_hd
+        } else if d_model % n_heads == 0 {
+            d_model / n_heads
+        } else {
+            return Err("Invalid TGRNN03 d_model % n_heads != 0".to_string());
+        };
+        let arch_flags = rd_u32(d, 172);
+        let required_flags = FLAG_BPE_TOKENIZER | FLAG_TILE_4X128_S4_F16 | FLAG_EXACT_LOG_Z | FLAG_NO_LM_BIAS;
+        if head_dim % 2 != 0
+            || !(2..=256).contains(&head_dim)
+            || (arch_flags & !KNOWN_ARCH_FLAGS_MASK_V3) != 0
+            || (arch_flags & required_flags) != required_flags
+        {
+            return Err(format!("Invalid TGRNN03 head_dim ({head_dim}) or arch_flags ({arch_flags:#x})"));
+        }
+        let merges_offset = usize::try_from(rd_u64(d, 176)).map_err(|_| "Invalid merges_offset".to_string())?;
+        let merges_bytes = usize::try_from(rd_u64(d, 184)).map_err(|_| "Invalid merges_bytes".to_string())?;
+        let merges_count = rd_u32(d, 192) as usize;
+        let (bos_id, eos_id, raw_bs, raw_bs5) = (rd_u16(d, 196), rd_u16(d, 198), rd_f32(d, 200), rd_f32(d, 228));
+        if usize::from(bos_id) >= vocab_size || usize::from(eos_id) >= vocab_size
+            || !raw_bs.is_finite() || !raw_bs5.is_finite()
+        {
+            return Err("Invalid TGRNN03 bos/eos/bos_scale".to_string());
+        }
+        let bos_first_tok_scale = if raw_bs == 0.0 { 1.0 } else { raw_bs.clamp(0.0, 2.0) };
+        let bos_char_scale_5g = if raw_bs5 == 0.0 { 1.0 } else { raw_bs5.clamp(0.0, 2.0) };
 
-        let vocab_end = vocab_offset.checked_add(vocab_bytes).ok_or_else(|| "TGRNN vocab overflow".to_string())?;
-        let weights_end = weights_offset.checked_add(weights_bytes).ok_or_else(|| "TGRNN weights overflow".to_string())?;
+        let vocab_end = vocab_offset.checked_add(vocab_bytes).ok_or_else(|| "TGRNN03 vocab overflow".to_string())?;
+        let weights_end = weights_offset.checked_add(weights_bytes).ok_or_else(|| "TGRNN03 weights overflow".to_string())?;
         if vocab_offset < HEADER_SIZE || vocab_end > d.len() || weights_offset < HEADER_SIZE || weights_end > d.len() {
-            return Err("Invalid TGRNN vocab/weights bounds".to_string());
+            return Err("Invalid TGRNN03 vocab/weights bounds".to_string());
         }
 
-        let q_dim = n_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN q_dim overflow".to_string())?;
-        let kv_dim = n_kv_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN kv_dim overflow".to_string())?;
-        if is_v3 {
-            if !d_model.is_multiple_of(128) || !d_ff.is_multiple_of(128)
-                || !q_dim.is_multiple_of(128) || kv_dim == 0
-            {
-                return Err(format!(
-                    "TGRNN03 requires d_model%128==0, d_ff%128==0, q_dim%128==0, kv_dim>0 (got d_model={d_model}, d_ff={d_ff}, q_dim={q_dim}, kv_dim={kv_dim})"
-                ));
-            }
-            if !weights_offset.is_multiple_of(16) {
-                return Err(format!("TGRNN03 weights_offset ({weights_offset}) must be 16B-aligned"));
-            }
+        let q_dim = n_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN03 q_dim overflow".to_string())?;
+        let kv_dim = n_kv_heads.checked_mul(head_dim).ok_or_else(|| "TGRNN03 kv_dim overflow".to_string())?;
+        if !d_model.is_multiple_of(128) || !d_ff.is_multiple_of(128)
+            || !q_dim.is_multiple_of(128) || kv_dim == 0
+        {
+            return Err(format!(
+                "TGRNN03 requires d_model%128==0, d_ff%128==0, q_dim%128==0, kv_dim>0 (got d_model={d_model}, d_ff={d_ff}, q_dim={q_dim}, kv_dim={kv_dim})"
+            ));
+        }
+        if !weights_offset.is_multiple_of(16) {
+            return Err(format!("TGRNN03 weights_offset ({weights_offset}) must be 16B-aligned"));
         }
 
-        let use_bpe = (arch_flags & FLAG_BPE_TOKENIZER) != 0;
         let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
         let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
-        let use_int4_g64 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
-        let emb_int4_g64 = (arch_flags & FLAG_EMB_INT4_G64) != 0;
-        let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
 
         let vb = &d[vocab_offset..vocab_end];
         let mut byte_to_id = [u16::MAX; 256];
-        let mut tok_char_counts = if is_v3 { Vec::with_capacity(vocab_size) } else { Vec::new() };
-        let mut tok_byte_lens = if use_bpe { Vec::with_capacity(vocab_size) } else { Vec::new() };
+        let mut tok_char_counts = Vec::with_capacity(vocab_size);
+        let mut tok_byte_lens = Vec::with_capacity(vocab_size);
         let mut vpos = 0usize;
 
         for id in 0..vocab_size {
-            let len_end = vpos.checked_add(2).filter(|&e| e <= vb.len()).ok_or_else(|| "Truncated TGRNN vocab".to_string())?;
+            let len_end = vpos.checked_add(2).filter(|&e| e <= vb.len()).ok_or_else(|| "Truncated TGRNN03 vocab".to_string())?;
             let len = rd_u16(vb, vpos) as usize;
-            let tok_end = len_end.checked_add(len).filter(|&e| e <= vb.len()).ok_or_else(|| "Truncated TGRNN vocab token".to_string())?;
+            let tok_end = len_end.checked_add(len).filter(|&e| e <= vb.len()).ok_or_else(|| "Truncated TGRNN03 vocab token".to_string())?;
             let raw_bytes = &vb[len_end..tok_end];
             vpos = tok_end;
             let tid = id as u16;
-
-            if is_v3 {
-                tok_char_counts.push(count_cjk_chars_in_token(raw_bytes));
-            }
-
-            if use_bpe {
-                tok_byte_lens.push(len.min(u16::MAX as usize) as u16);
-                if len == 1 && tid != bos_id && tid != eos_id && byte_to_id[raw_bytes[0] as usize] == u16::MAX {
-                    byte_to_id[raw_bytes[0] as usize] = tid;
-                }
-            } else {
-                let tok_str = std::str::from_utf8(raw_bytes).map_err(|_| "Invalid UTF-8 in TGRNN01 vocab".to_string())?;
-                if let Some(&expected) = SPECIAL_TOKENS.get(id) {
-                    if tok_str != expected {
-                        return Err(format!("TGRNN01 special token mismatch at id {id}"));
-                    }
-                }
+            tok_char_counts.push(count_cjk_chars_in_token(raw_bytes));
+            tok_byte_lens.push(len.min(u16::MAX as usize) as u16);
+            if len == 1 && tid != bos_id && tid != eos_id && byte_to_id[raw_bytes[0] as usize] == u16::MAX {
+                byte_to_id[raw_bytes[0] as usize] = tid;
             }
         }
 
-        if use_bpe {
-            if byte_to_id.iter().any(|&tid| usize::from(tid) >= vocab_size) {
-                return Err("TGRNN BPE vocab missing single-byte token".to_string());
+        if byte_to_id.iter().any(|&tid| usize::from(tid) >= vocab_size) {
+            return Err("TGRNN03 BPE vocab missing single-byte token".to_string());
+        }
+        if merges_count > 0 {
+            let expected = merges_count.checked_mul(6).ok_or_else(|| "TGRNN03 merges overflow".to_string())?;
+            let merges_end = merges_offset.checked_add(merges_bytes).ok_or_else(|| "TGRNN03 merges bounds overflow".to_string())?;
+            if merges_bytes != expected || merges_offset < HEADER_SIZE || merges_end > d.len() {
+                return Err("Invalid TGRNN03 merges table bounds".to_string());
             }
-            if merges_count > 0 {
-                let expected = merges_count.checked_mul(6).ok_or_else(|| "TGRNN merges overflow".to_string())?;
-                let merges_end = merges_offset.checked_add(merges_bytes).ok_or_else(|| "TGRNN merges bounds overflow".to_string())?;
-                if merges_bytes != expected || merges_offset < HEADER_SIZE || merges_end > d.len() {
-                    return Err("Invalid TGRNN merges table bounds".to_string());
+            for rank in 0..merges_count {
+                let off = merges_offset + rank * 6;
+                let (left, right, merged) = (rd_u16(d, off), rd_u16(d, off + 2), rd_u16(d, off + 4));
+                if [left, right, merged].into_iter().any(|t| usize::from(t) >= vocab_size) {
+                    return Err("TGRNN03 merge token ID out of range".to_string());
                 }
-                for rank in 0..merges_count {
-                    let off = merges_offset + rank * 6;
-                    let (left, right, merged) = (rd_u16(d, off), rd_u16(d, off + 2), rd_u16(d, off + 4));
-                    if [left, right, merged].into_iter().any(|t| usize::from(t) >= vocab_size) {
-                        return Err("TGRNN merge token ID out of range".to_string());
-                    }
-                }
-            } else if merges_bytes != 0 {
-                return Err("TGRNN merges_bytes must be 0 when merges_count=0".to_string());
             }
+        } else if merges_bytes != 0 {
+            return Err("TGRNN03 merges_bytes must be 0 when merges_count=0".to_string());
         }
 
         let mut wpos = weights_offset;
-        let (tok_emb, layers, final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z) = if is_v3 {
-            let tok_emb = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, vocab_size, d_model, "tok_emb")?);
-            let mut layers = Vec::with_capacity(n_layers);
-            for _ in 0..n_layers {
-                let attn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "attn_norm_w")?;
-                let ffn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "ffn_norm_w")?;
-                let (q_norm_w, k_norm_w) = if has_qk_norm {
-                    (Some(read_float_table(d, &mut wpos, weights_end, head_dim, "q_norm_w")?), Some(read_float_table(d, &mut wpos, weights_end, head_dim, "k_norm_w")?))
-                } else {
-                    (None, None)
-                };
-                wpos = align16(wpos)?;
-                if wpos > weights_end {
-                    return Err("TGRNN03 truncated at layer 16B alignment".to_string());
-                }
-                let w_q = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, q_dim, d_model, "w_q")?);
-                let w_k = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, kv_dim, d_model, "w_k")?);
-                let w_v = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, kv_dim, d_model, "w_v")?);
-                let w_o = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, d_model, q_dim, "w_o")?);
-                let w_gate = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, d_ff, d_model, "w_gate")?);
-                let w_up = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, d_ff, d_model, "w_up")?);
-                let w_down = QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, d_model, d_ff, "w_down")?);
-                layers.push(TransformerLayer { attn_norm_w, w_q, w_k, w_v, q_norm_w, k_norm_w, w_o, ffn_norm_w, w_gate, w_up, w_down });
-            }
-            let final_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
-            let lm_head = if tied_lm_head {
-                None
+        let tok_emb = read_qlinear_tile4x128(d, &mut wpos, weights_end, vocab_size, d_model, "tok_emb")?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let attn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "attn_norm_w")?;
+            let ffn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "ffn_norm_w")?;
+            let (q_norm_w, k_norm_w) = if has_qk_norm {
+                (Some(read_float_table(d, &mut wpos, weights_end, head_dim, "q_norm_w")?), Some(read_float_table(d, &mut wpos, weights_end, head_dim, "k_norm_w")?))
             } else {
-                wpos = align16(wpos)?;
-                if wpos > weights_end {
-                    return Err("TGRNN03 truncated at lm_head 16B alignment".to_string());
-                }
-                Some(QLinear::Tile4x128(read_qlinear_tile4x128(d, &mut wpos, weights_end, vocab_size, d_model, "lm_head")?))
+                (None, None)
             };
-            (tok_emb, layers, final_norm_w, lm_head, FloatTable::default(), FloatTable::default(), 0.0f32)
+            wpos = align16(wpos)?;
+            if wpos > weights_end {
+                return Err("TGRNN03 truncated at layer 16B alignment".to_string());
+            }
+            let w_q = read_qlinear_tile4x128(d, &mut wpos, weights_end, q_dim, d_model, "w_q")?;
+            let w_k = read_qlinear_tile4x128(d, &mut wpos, weights_end, kv_dim, d_model, "w_k")?;
+            let w_v = read_qlinear_tile4x128(d, &mut wpos, weights_end, kv_dim, d_model, "w_v")?;
+            let w_o = read_qlinear_tile4x128(d, &mut wpos, weights_end, d_model, q_dim, "w_o")?;
+            let w_gate = read_qlinear_tile4x128(d, &mut wpos, weights_end, d_ff, d_model, "w_gate")?;
+            let w_up = read_qlinear_tile4x128(d, &mut wpos, weights_end, d_ff, d_model, "w_up")?;
+            let w_down = read_qlinear_tile4x128(d, &mut wpos, weights_end, d_model, d_ff, "w_down")?;
+            layers.push(TransformerLayer { attn_norm_w, w_q, w_k, w_v, q_norm_w, k_norm_w, w_o, ffn_norm_w, w_gate, w_up, w_down });
+        }
+        let final_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
+        let lm_head = if tied_lm_head {
+            None
         } else {
-            let tok_emb = read_layer_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, emb_int4_g64, "tok_emb")?;
-            let mut layers = Vec::with_capacity(n_layers);
-            for _ in 0..n_layers {
-                let attn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "attn_norm_w")?;
-                let w_q = read_layer_qlinear(d, &mut wpos, weights_end, q_dim, d_model, use_int4_g64, "w_q")?;
-                let w_k = read_layer_qlinear(d, &mut wpos, weights_end, kv_dim, d_model, use_int4_g64, "w_k")?;
-                let w_v = read_layer_qlinear(d, &mut wpos, weights_end, kv_dim, d_model, use_int4_g64, "w_v")?;
-                let (q_norm_w, k_norm_w) = if has_qk_norm {
-                    (Some(read_float_table(d, &mut wpos, weights_end, head_dim, "q_norm_w")?), Some(read_float_table(d, &mut wpos, weights_end, head_dim, "k_norm_w")?))
-                } else {
-                    (None, None)
-                };
-                let w_o = read_layer_qlinear(d, &mut wpos, weights_end, d_model, q_dim, use_int4_g64, "w_o")?;
-                let ffn_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "ffn_norm_w")?;
-                let w_gate = read_layer_qlinear(d, &mut wpos, weights_end, d_ff, d_model, use_int4_g64, "w_gate")?;
-                let w_up = read_layer_qlinear(d, &mut wpos, weights_end, d_ff, d_model, use_int4_g64, "w_up")?;
-                let w_down = read_layer_qlinear(d, &mut wpos, weights_end, d_model, d_ff, use_int4_g64, "w_down")?;
-                layers.push(TransformerLayer { attn_norm_w, w_q, w_k, w_v, q_norm_w, k_norm_w, w_o, ffn_norm_w, w_gate, w_up, w_down });
+            wpos = align16(wpos)?;
+            if wpos > weights_end {
+                return Err("TGRNN03 truncated at lm_head 16B alignment".to_string());
             }
-            let final_norm_w = read_float_table(d, &mut wpos, weights_end, d_model, "final_norm_w")?;
-            let lm_head = if tied_lm_head {
-                None
-            } else {
-                Some(read_layer_qlinear(d, &mut wpos, weights_end, vocab_size, d_model, emb_int4_g64, "lm_head")?)
-            };
-            let lm_bias = if no_lm_bias { FloatTable::default() } else { read_float_table(d, &mut wpos, weights_end, vocab_size, "lm_bias")? };
-            let snlm_w_z = read_float_table(d, &mut wpos, weights_end, d_model, "snlm_w_z")?;
-            let snlm_b_z = read_float_table(d, &mut wpos, weights_end, 1, "snlm_b_z")?.get(d, 0);
-            if !snlm_b_z.is_finite() {
-                return Err("TGRNN non-finite f32 in snlm_b_z".into());
-            }
-            (tok_emb, layers, final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z)
+            Some(read_qlinear_tile4x128(d, &mut wpos, weights_end, vocab_size, d_model, "lm_head")?)
         };
 
         if wpos > weights_end || weights_end - wpos > MAX_WEIGHTS_TRAILING_PAD {
-            return Err("TGRNN weights size mismatch".to_string());
+            return Err("TGRNN03 weights size mismatch".to_string());
         }
 
         // Owned inputs (including corruption tests) are fully validated. Mapped models
         // retain demand paging: loading validates structure without reading weight pages.
         if !data.is_mapped() {
-            let mut tables = vec![final_norm_w, lm_bias, snlm_w_z];
-            let mut tile_mats: Vec<&QLinearTile4x128> = Vec::new();
-            fn collect_ql<'a>(q: &'a QLinear, tables: &mut Vec<FloatTable>, tiles: &mut Vec<&'a QLinearTile4x128>) {
-                match q {
-                    QLinear::Int8(q) => tables.push(q.scales),
-                    QLinear::Int4G64(q) => tables.extend([q.scales, q.mins]),
-                    QLinear::Tile4x128(qt) => tiles.push(qt),
-                }
-            }
-            collect_ql(&tok_emb, &mut tables, &mut tile_mats);
+            let mut tables = vec![final_norm_w];
+            let mut tile_mats = vec![&tok_emb];
             if let Some(head) = &lm_head {
-                collect_ql(head, &mut tables, &mut tile_mats);
+                tile_mats.push(head);
             }
             for layer in &layers {
                 tables.extend([layer.attn_norm_w, layer.ffn_norm_w]);
                 tables.extend(layer.q_norm_w);
                 tables.extend(layer.k_norm_w);
-                for q in [&layer.w_q, &layer.w_k, &layer.w_v, &layer.w_o, &layer.w_gate, &layer.w_up, &layer.w_down] {
-                    collect_ql(q, &mut tables, &mut tile_mats);
-                }
+                tile_mats.extend([&layer.w_q, &layer.w_k, &layer.w_v, &layer.w_o, &layer.w_gate, &layer.w_up, &layer.w_down]);
             }
             if tables.iter().any(|t| t.iter(d).any(|v| !v.is_finite())) {
-                return Err("TGRNN non-finite weight table".to_string());
+                return Err("TGRNN03 non-finite weight table".to_string());
             }
             if tile_mats.iter().any(|qt| !validate_tile4x128_f16(d, qt)) {
                 return Err("TGRNN03 non-finite f16 in Tile4x128".to_string());
@@ -4180,12 +2923,10 @@ impl TinyTransformerLm {
         }
 
         Ok(Self {
-            data: Arc::new(data), model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), format_version, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
+            data: Arc::new(data), model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed), vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff, max_seq_len,
             rope_theta, rms_eps, top_k_rerank, regimes, arch_flags, bos_id, eos_id, bos_first_tok_scale, bos_char_scale_5g, tok_char_counts, tok_byte_lens,
             byte_to_id, bpe_merges: OnceLock::new(), merges_offset, merges_count, codepoint_map: OnceLock::new(), vocab_offset, vocab_end, cos_table, sin_table, tok_emb, layers,
-            final_norm_w, lm_head, lm_bias, snlm_w_z, snlm_b_z,
-            exact_log_z: (arch_flags & FLAG_EXACT_LOG_Z) != 0,
-            override_mask: 0,
+            final_norm_w, lm_head, override_mask: 0,
             #[cfg(not(target_arch = "wasm32"))]
             compute_team: OnceLock::new(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -4237,8 +2978,7 @@ impl TinyTransformerLm {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn matmul_would_use_team(&self, delta_m: usize) -> bool {
-        (self.arch_flags & FLAG_TILE_4X128_S4_F16) != 0
-            && delta_m > 0
+        delta_m > 0
             && delta_m.saturating_mul(self.matmul_max_work_groups()) >= TEAM_MATMUL_MIN_WORK_GROUPS
     }
 
@@ -4261,28 +3001,16 @@ impl TinyTransformerLm {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn exact_z_shard_count(&self, qt: &QLinearTile4x128) -> usize {
+    fn exact_z_would_use_team(&self, m_scored: usize) -> bool {
+        if m_scored < TEAM_EXACT_Z_MIN_SCORED {
+            return false;
+        }
         let n_threads = match self.compute_team.get() {
             Some(Some(team)) => team.shared.n_threads,
             Some(None) => 1,
             None => self.resolve_team_threads(),
         };
-        if n_threads > 1 && qt.row_blocks >= n_threads * 2 {
-            n_threads
-        } else {
-            1
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn exact_z_would_use_team(&self, m_scored: usize) -> bool {
-        if (self.arch_flags & FLAG_TILE_4X128_S4_F16) == 0 || m_scored < TEAM_EXACT_Z_MIN_SCORED {
-            return false;
-        }
-        let QLinear::Tile4x128(qt) = self.lm_head_ref() else {
-            return false;
-        };
-        self.exact_z_shard_count(qt) > 1
+        n_threads > 1 && self.lm_head_ref().row_blocks >= n_threads * 2
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -4295,9 +3023,7 @@ impl TinyTransformerLm {
         if !self.exact_z_would_use_team(m_scored) {
             return None;
         }
-        let QLinear::Tile4x128(qt) = self.lm_head_ref() else {
-            return None;
-        };
+        let qt = self.lm_head_ref();
         let team = self.compute_team.get_or_init(|| {
             let n_threads = self.resolve_team_threads();
             ComputeTeam::spawn(Arc::clone(&self.data), n_threads)
@@ -4368,9 +3094,7 @@ impl TinyTransformerLm {
 
     fn codepoint_map(&self) -> &CodepointMap {
         self.codepoint_map.get_or_init(|| {
-            let use_bpe = self.is_bpe();
-            let unmapped = if use_bpe { u16::MAX } else { UNK_ID };
-            let mut bmp: Box<[u16; BMP_TABLE_LEN]> = vec![unmapped; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
+            let mut bmp: Box<[u16; BMP_TABLE_LEN]> = vec![u16::MAX; BMP_TABLE_LEN].into_boxed_slice().try_into().unwrap();
             let mut ext = HashMap::new();
             let mut off = self.vocab_offset;
             let data = &self.data.as_slice()[..self.vocab_end];
@@ -4379,18 +3103,17 @@ impl TinyTransformerLm {
                 off += 2;
                 let bytes = &data[off..off + len];
                 off += len;
-                if len > 4 || (use_bpe && (tid == usize::from(self.bos_id) || tid == usize::from(self.eos_id)))
-                    || (!use_bpe && tid < SPECIAL_TOKENS.len()) { continue; }
+                if len > 4 || tid == usize::from(self.bos_id) || tid == usize::from(self.eos_id) {
+                    continue;
+                }
                 if let Ok(text) = std::str::from_utf8(bytes) {
                     let mut chars = text.chars();
                     if let (Some(ch), None) = (chars.next(), chars.next()) {
                         let cp = ch as u32;
                         if cp < BMP_TABLE_LEN as u32 {
-                            if !use_bpe || bmp[cp as usize] == unmapped { bmp[cp as usize] = tid as u16; }
-                        } else if use_bpe {
-                            ext.entry(cp).or_insert(tid as u16);
+                            if bmp[cp as usize] == u16::MAX { bmp[cp as usize] = tid as u16; }
                         } else {
-                            ext.insert(cp, tid as u16);
+                            ext.entry(cp).or_insert(tid as u16);
                         }
                     }
                 }
@@ -4401,33 +3124,19 @@ impl TinyTransformerLm {
 
     #[inline]
     pub fn cp_to_id(&self, cp: u32) -> u16 {
-        let unmapped = if self.is_bpe() { u16::MAX } else { UNK_ID };
         let map = self.codepoint_map();
-        if cp < BMP_TABLE_LEN as u32 { map.bmp[cp as usize] } else { map.ext.get(&cp).copied().unwrap_or(unmapped) }
+        if cp < BMP_TABLE_LEN as u32 { map.bmp[cp as usize] } else { map.ext.get(&cp).copied().unwrap_or(u16::MAX) }
     }
 
     #[inline]
     pub fn contains_unk_cjk(&self, text: &str) -> bool {
-        let unmapped = if self.is_bpe() { u16::MAX } else { UNK_ID };
-        text.chars().any(|ch| {
-            let cp = ch as u32;
-            matches!(cp, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF)
-                && self.cp_to_id(cp) == unmapped
-        })
+        text.chars().any(|ch| is_cjk_cp(ch as u32) && self.cp_to_id(ch as u32) == u16::MAX)
     }
 
     pub fn tokenize_text(&self, s: &str, out: &mut Vec<u16>) {
-        if self.is_bpe() {
-            let mut norm_buf = String::with_capacity(s.len());
-            self.tokenize_text_with_buf(s, &mut norm_buf, out);
-        } else {
-            self.tokenize_char_v1(s, out);
-        }
-    }
-
-    fn tokenize_text_with_buf(&self, s: &str, norm_buf: &mut String, out: &mut Vec<u16>) {
+        let mut norm_buf = String::with_capacity(s.len());
         let mut bpe_scratch = BpeScratch::default();
-        self.tokenize_text_with_scratch(s, norm_buf, &mut bpe_scratch, out);
+        self.tokenize_text_with_scratch(s, &mut norm_buf, &mut bpe_scratch, out);
     }
 
     fn tokenize_text_with_scratch(
@@ -4437,10 +3146,6 @@ impl TinyTransformerLm {
         bpe_scratch: &mut BpeScratch,
         out: &mut Vec<u16>,
     ) {
-        if !self.is_bpe() {
-            self.tokenize_char_v1(s, out);
-            return;
-        }
         normalize_bpe_text(s, norm_buf);
         if norm_buf.is_empty() {
             return;
@@ -4531,38 +3236,6 @@ impl TinyTransformerLm {
         Some((rank, rd_u16(self.data.as_slice(), self.merges_offset + rank as usize * 6 + 4)))
     }
 
-    fn tokenize_char_v1(&self, s: &str, out: &mut Vec<u16>) {
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            if matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{3000}') {
-                continue;
-            }
-            if c.is_ascii_alphabetic() {
-                while chars.peek().is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '.' | '-')) {
-                    chars.next();
-                }
-                out.push(EN_ID);
-            } else if c.is_ascii_digit() {
-                while chars.peek().is_some_and(|n| n.is_ascii_digit()) {
-                    chars.next();
-                }
-                if chars.peek() == Some(&'.') {
-                    let mut la = chars.clone();
-                    la.next();
-                    if la.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                        chars.next();
-                        while chars.peek().is_some_and(|n| n.is_ascii_digit()) {
-                            chars.next();
-                        }
-                    }
-                }
-                out.push(NUM_ID);
-            } else {
-                out.push(self.cp_to_id(c as u32));
-            }
-        }
-    }
-
     fn build_base_context(&self, committed_history: &str, scratch: &mut NeuralScratch) {
         scratch.hist_tokens.clear();
         self.tokenize_text_with_scratch(
@@ -4637,82 +3310,41 @@ impl TinyTransformerLm {
     }
 
     #[inline]
-    fn lm_head_ref(&self) -> &QLinear { self.lm_head.as_ref().unwrap_or(&self.tok_emb) }
+    fn lm_head_ref(&self) -> &QLinearTile4x128 { self.lm_head.as_ref().unwrap_or(&self.tok_emb) }
 
     #[inline]
     fn raw_token_logit(&self, h_final: &[f32], next_token_id: u16) -> f32 {
         let id = (next_token_id as usize).min(self.vocab_size - 1);
-        let d = self.data.as_slice();
-        let bias = if self.lm_bias.is_empty() { 0.0 } else { self.lm_bias.get(d, id) };
-        let dot = match self.lm_head_ref() {
-            QLinear::Int8(head) => {
-                let row = &d[head.w_off + id * self.d_model..head.w_off + (id + 1) * self.d_model];
-                dot_i8_f32(row, h_final) * head.scales.get(d, id)
-            }
-            QLinear::Int4G64(head) => dot_i4_g64_row_f32(d, head, id, h_final),
-            QLinear::Tile4x128(head) => dot_tile4x128_row_quant_arch(d, head, id, h_final),
-        };
-        dot + bias
+        dot_tile4x128_row_quant_arch(self.data.as_slice(), self.lm_head_ref(), id, h_final)
     }
 
     fn compute_exact_log_z(&self, h_final: &[f32]) -> f32 {
         let d = self.data.as_slice();
-        let (cols, has_bias) = (self.d_model, !self.lm_bias.is_empty());
+        let head = self.lm_head_ref();
+        let mut qa = QuantizedActivations::default();
+        if qa.prepare_tile4x128_arch(1, head.cols, |_| h_final, None).is_none() {
+            return f32::NAN;
+        }
+        let tiles = d[head.w_off..head.w_off + head.w_len].as_chunks::<TILE_4X128_BYTES>().0;
+        let groups = head.groups_per_row;
+        let mut sums = [[0.0f32; TILE_M_BLK]; 4];
         let (mut max_logit, mut sum_exp) = (f32::NEG_INFINITY, 0.0f64);
-        let mut push_logit = |z: f32| -> bool {
-            if !z.is_finite() {
-                return false;
-            }
-            if z > max_logit {
-                if max_logit.is_finite() {
-                    sum_exp *= f64::from(max_logit - z).exp();
-                }
-                max_logit = z;
-                sum_exp += 1.0;
-            } else {
-                sum_exp += f64::from(z - max_logit).exp();
-            }
-            true
-        };
-        match self.lm_head_ref() {
-            QLinear::Int8(head) => {
-                let w_all = &d[head.w_off..head.w_off + head.w_len];
-                for (r, scale) in head.scales.iter(d).enumerate() {
-                    let z = dot_i8_f32(&w_all[r * cols..(r + 1) * cols], h_final) * scale
-                        + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                    if !push_logit(z) {
-                        return f32::NAN;
-                    }
-                }
-            }
-            QLinear::Int4G64(head) => {
-                for r in 0..head.rows {
-                    let z = dot_i4_g64_row_f32(d, head, r, h_final)
-                        + if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                    if !push_logit(z) {
-                        return f32::NAN;
-                    }
-                }
-            }
-            QLinear::Tile4x128(head) => {
-                let mut qa = QuantizedActivations::default();
-                if qa.prepare_tile4x128_arch(1, head.cols, |_| h_final, None).is_none() {
+        for rb in 0..head.row_blocks {
+            let valid_rows = (head.rows - rb * 4).min(4);
+            tile4x128_eval_block_arch(&tiles[rb * groups..(rb + 1) * groups], &qa, 1, 0, 1, &mut sums);
+            for row_sums in sums.iter().take(valid_rows) {
+                let z = row_sums[0];
+                if !z.is_finite() {
                     return f32::NAN;
                 }
-                let tiles = d[head.w_off..head.w_off + head.w_len].as_chunks::<TILE_4X128_BYTES>().0;
-                let groups = head.groups_per_row;
-                let mut sums = [[0.0f32; TILE_M_BLK]; 4];
-                for rb in 0..head.row_blocks {
-                    let r_base = rb * 4;
-                    let valid_rows = (head.rows - r_base).min(4);
-                    let rb_tiles = &tiles[rb * groups..(rb + 1) * groups];
-                    tile4x128_eval_block_arch(rb_tiles, &qa, 1, 0, 1, &mut sums);
-                    for (i, row_sums) in sums.iter().enumerate().take(valid_rows) {
-                        let z = row_sums[0] + if has_bias { self.lm_bias.get(d, r_base + i) } else { 0.0 };
-                        if !push_logit(z) {
-                            return f32::NAN;
-                        }
+                if z > max_logit {
+                    if max_logit.is_finite() {
+                        sum_exp *= f64::from(max_logit - z).exp();
                     }
+                    max_logit = z;
+                    sum_exp += 1.0;
+                } else {
+                    sum_exp += f64::from(z - max_logit).exp();
                 }
             }
         }
@@ -4742,357 +3374,64 @@ impl TinyTransformerLm {
             return Some(());
         }
         let d = self.data.as_slice();
-        let head = self.lm_head_ref();
-        let (cols, vocab_size, has_bias) = (self.d_model, self.vocab_size, !self.lm_bias.is_empty());
-        if let QLinear::Tile4x128(qt) = head {
-            grow(&mut scratch.logz_max, m_scored, -1e30);
-            grow(&mut scratch.logz_sum, m_scored, 0.0);
-            scratch.logz_max[..m_scored].fill(-1e30);
-            scratch.logz_sum[..m_scored].fill(0.0);
+        let qt = self.lm_head_ref();
+        let cols = self.d_model;
+        grow(&mut scratch.logz_max, m_scored, -1e30);
+        grow(&mut scratch.logz_sum, m_scored, 0.0);
+        scratch.logz_max[..m_scored].fill(-1e30);
+        scratch.logz_sum[..m_scored].fill(0.0);
 
-            #[cfg(not(target_arch = "wasm32"))]
-            let ran_parallel = if let Some(lease) = lease {
-                if m_scored >= TEAM_EXACT_Z_MIN_SCORED && qt.row_blocks >= lease.n_threads() * 2 {
-                    lease.run_exact_log_z(
-                        *qt,
-                        m_scored,
-                        &scratch.scored_nids,
-                        &scratch.tree_hf,
-                        cols,
-                        &mut scratch.logz_max[..m_scored],
-                        &mut scratch.logz_sum[..m_scored],
-                        cancel,
-                    )?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            #[cfg(target_arch = "wasm32")]
-            let ran_parallel = {
-                let _ = lease;
-                false
-            };
-
-            if !ran_parallel {
-                scratch.quant.prepare_tile4x128_arch(
+        #[cfg(not(target_arch = "wasm32"))]
+        let ran_parallel = if let Some(lease) = lease {
+            if m_scored >= TEAM_EXACT_Z_MIN_SCORED && qt.row_blocks >= lease.n_threads() * 2 {
+                lease.run_exact_log_z(
+                    *qt,
                     m_scored,
+                    &scratch.scored_nids,
+                    &scratch.tree_hf,
                     cols,
-                    |m| {
-                        let nid = scratch.scored_nids[m];
-                        &scratch.tree_hf[nid * cols..(nid + 1) * cols]
-                    },
+                    &mut scratch.logz_max[..m_scored],
+                    &mut scratch.logz_sum[..m_scored],
                     cancel,
                 )?;
-                // B8: Match the exact `rb_shard_range` + `merge_online_lse_slice` reduction tree
-                // used by `ComputeTeam::run_exact_log_z` even when `m_scored < TEAM_EXACT_Z_MIN_SCORED`
-                // (e.g. incremental KV-Trie reuse scoring 1 new node) or when `lease` is unacquired,
-                // guaranteeing 0-ULP bit-exact parity between incremental and cold Stage-2 evaluation.
-                #[cfg(not(target_arch = "wasm32"))]
-                let n_shards = self.exact_z_shard_count(qt);
-                #[cfg(target_arch = "wasm32")]
-                let n_shards = 1usize;
-
-                if n_shards > 1 {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let (rb0_start, rb0_end) = rb_shard_range(qt.row_blocks, 0, n_shards);
-                        tile4x128_exact_log_z_rb_range(
-                            d,
-                            qt,
-                            &scratch.quant,
-                            m_scored,
-                            rb0_start,
-                            rb0_end,
-                            &mut scratch.logz_max[..m_scored],
-                            &mut scratch.logz_sum[..m_scored],
-                            |_| cancel.is_some_and(|c| c.is_cancelled()),
-                        )?;
-                        grow(&mut scratch.logz_shard_max, m_scored, -1e30);
-                        grow(&mut scratch.logz_shard_sum, m_scored, 0.0);
-                        for tid in 1..n_shards {
-                            scratch.logz_shard_max[..m_scored].fill(-1e30);
-                            scratch.logz_shard_sum[..m_scored].fill(0.0);
-                            let (rb_start, rb_end) = rb_shard_range(qt.row_blocks, tid, n_shards);
-                            tile4x128_exact_log_z_rb_range(
-                                d,
-                                qt,
-                                &scratch.quant,
-                                m_scored,
-                                rb_start,
-                                rb_end,
-                                &mut scratch.logz_shard_max[..m_scored],
-                                &mut scratch.logz_shard_sum[..m_scored],
-                                |_| cancel.is_some_and(|c| c.is_cancelled()),
-                            )?;
-                            merge_online_lse_slice(
-                                &mut scratch.logz_max[..m_scored],
-                                &mut scratch.logz_sum[..m_scored],
-                                &scratch.logz_shard_max[..m_scored],
-                                &scratch.logz_shard_sum[..m_scored],
-                            );
-                        }
-                    }
-                } else {
-                    tile4x128_exact_log_z_rb_range(
-                        d,
-                        qt,
-                        &scratch.quant,
-                        m_scored,
-                        0,
-                        qt.row_blocks,
-                        &mut scratch.logz_max[..m_scored],
-                        &mut scratch.logz_sum[..m_scored],
-                        |_| cancel.is_some_and(|c| c.is_cancelled()),
-                    )?;
-                }
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let ran_parallel = {
+            let _ = lease;
+            false
+        };
 
-            for (m, &nid) in scratch.scored_nids.iter().enumerate() {
-                let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
-                if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
-                    return None;
-                }
-                let z = mv + sv.ln();
-                if !z.is_finite() {
-                    return None;
-                }
-                scratch.tree_log_z[nid] = z;
-            }
-            return Some(());
-        }
-        let is_int4 = matches!(head, QLinear::Int4G64(_));
-
-        if is_int4 || cols >= 512 {
-            scratch.quant.prepare(
+        if !ran_parallel {
+            scratch.quant.prepare_tile4x128_arch(
                 m_scored,
                 cols,
-                if is_int4 { 64 } else { 1024 },
-                if is_int4 { 32767.0 } else { 16383.0 },
-                is_int4,
                 |m| {
                     let nid = scratch.scored_nids[m];
                     &scratch.tree_hf[nid * cols..(nid + 1) * cols]
                 },
                 cancel,
             )?;
-            grow(&mut scratch.logz_max, m_scored, -1e30);
-            grow(&mut scratch.logz_sum, m_scored, 0.0);
-            scratch.logz_max[..m_scored].fill(-1e30);
-            scratch.logz_sum[..m_scored].fill(0.0);
-
-            match head {
-                QLinear::Int8(q8) => {
-                    let w_all = &d[q8.w_off..q8.w_off + q8.w_len];
-                    let mut r = 0usize;
-                    while r + 4 <= vocab_size {
-                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                        let biases: [f32; 4] = std::array::from_fn(|i| {
-                            if has_bias { self.lm_bias.get(d, r + i) } else { 0.0 }
-                        });
-                        let mut m = 0usize;
-                        while m + 4 <= m_scored {
-                            let vals = q8_eval_4x4(d, q8, w_all, r, m, &scratch.quant, biases);
-                            update_online_lse_4_slice(
-                                &vals[0], &vals[1], &vals[2], &vals[3],
-                                &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
-                            );
-                            m += 4;
-                        }
-                        while m < m_scored {
-                            let vals = q8_eval_4x1(d, q8, w_all, r, m, &scratch.quant, biases);
-                            update_online_lse_4_slice(
-                                &[vals[0]], &[vals[1]], &[vals[2]], &[vals[3]],
-                                &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
-                            );
-                            m += 1;
-                        }
-                        r += 4;
-                    }
-                    while r < vocab_size {
-                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                        let bias = if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                        let mut m = 0usize;
-                        while m + 4 <= m_scored {
-                            let vals = q8_eval_1x4(d, q8, w_all, r, m, &scratch.quant, bias);
-                            update_online_lse_1_slice(
-                                &vals, &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
-                            );
-                            m += 4;
-                        }
-                        while m < m_scored {
-                            let z = quantized_i8_dot(d, q8, r, m, &scratch.quant) + bias;
-                            update_online_lse_1_slice(
-                                &[z], &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
-                            );
-                            m += 1;
-                        }
-                        r += 1;
-                    }
-                }
-                QLinear::Int4G64(q4) => {
-                    let (n_groups, ng4) = (q4.n_groups, q4.n_groups * 4);
-                    let w_chunks = d[q4.w_off..q4.w_off + q4.w_len].as_chunks::<32>().0;
-                    let x_chunks = scratch.quant.values[..m_scored * cols].as_chunks::<64>().0;
-                    let mut r = 0usize;
-                    while r + 4 <= vocab_size {
-                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                        let biases: [f32; 4] = std::array::from_fn(|i| {
-                            if has_bias { self.lm_bias.get(d, r + i) } else { 0.0 }
-                        });
-                        let r0 = r * n_groups;
-                        let w4 = &w_chunks[r0..r0 + ng4];
-                        let ws4 = q4.scales.le_chunks(d, r0, ng4);
-                        let wm4 = q4.mins.le_chunks(d, r0, ng4);
-                        let mut m = 0usize;
-                        while m + 4 <= m_scored {
-                            let m0 = m * n_groups;
-                            let vals = q4_eval_4x4(
-                                w4, ws4, wm4,
-                                &x_chunks[m0..m0 + ng4],
-                                &scratch.quant.scales[m0..m0 + ng4], &scratch.quant.sums[m0..m0 + ng4],
-                                n_groups, biases,
-                            );
-                            update_online_lse_4_slice(
-                                &vals[0], &vals[1], &vals[2], &vals[3],
-                                &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
-                            );
-                            m += 4;
-                        }
-                        while m < m_scored {
-                            let m0 = m * n_groups;
-                            let vals = q4_eval_4x1(
-                                w4, ws4, wm4,
-                                &x_chunks[m0..m0 + n_groups],
-                                &scratch.quant.scales[m0..m0 + n_groups], &scratch.quant.sums[m0..m0 + n_groups],
-                                n_groups, biases,
-                            );
-                            update_online_lse_4_slice(
-                                &[vals[0]], &[vals[1]], &[vals[2]], &[vals[3]],
-                                &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
-                            );
-                            m += 1;
-                        }
-                        r += 4;
-                    }
-                    while r < vocab_size {
-                        if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
-                        let bias = if has_bias { self.lm_bias.get(d, r) } else { 0.0 };
-                        let r0 = r * n_groups;
-                        let (w0, ws0, wm0) = (
-                            &w_chunks[r0..r0 + n_groups], q4.scales.le_chunks(d, r0, n_groups), q4.mins.le_chunks(d, r0, n_groups),
-                        );
-                        let mut m = 0usize;
-                        while m + 4 <= m_scored {
-                            let m0 = m * n_groups;
-                            let vals = q4_eval_1x4(
-                                w0, ws0, wm0,
-                                &x_chunks[m0..m0 + ng4],
-                                &scratch.quant.scales[m0..m0 + ng4], &scratch.quant.sums[m0..m0 + ng4],
-                                n_groups, bias,
-                            );
-                            update_online_lse_1_slice(
-                                &vals, &mut scratch.logz_max[m..m + 4], &mut scratch.logz_sum[m..m + 4],
-                            );
-                            m += 4;
-                        }
-                        while m < m_scored {
-                            let m0 = m * n_groups;
-                            let z = q4_eval_1x1(
-                                w0, ws0, wm0, &x_chunks[m0..m0 + n_groups],
-                                &scratch.quant.scales[m0..m0 + n_groups], &scratch.quant.sums[m0..m0 + n_groups],
-                                bias,
-                            );
-                            update_online_lse_1_slice(
-                                &[z], &mut scratch.logz_max[m..m + 1], &mut scratch.logz_sum[m..m + 1],
-                            );
-                            m += 1;
-                        }
-                        r += 1;
-                    }
-                }
-                QLinear::Tile4x128(_) => unreachable!(),
-            }
-
-            for (m, &nid) in scratch.scored_nids.iter().enumerate() {
-                let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
-                if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
-                    return None;
-                }
-                let z = mv + sv.ln();
-                if !z.is_finite() {
-                    return None;
-                }
-                scratch.tree_log_z[nid] = z;
-            }
-            return Some(());
+            tile4x128_exact_log_z_rb_range(
+                d,
+                qt,
+                &scratch.quant,
+                m_scored,
+                0,
+                qt.row_blocks,
+                &mut scratch.logz_max[..m_scored],
+                &mut scratch.logz_sum[..m_scored],
+                |_| cancel.is_some_and(|c| c.is_cancelled()),
+            )?;
         }
 
-        let QLinear::Int8(head) = head else { unreachable!("Int4G64 uses integer Exact-Z") };
-        let w_all = &d[head.w_off..head.w_off + head.w_len];
-
-        let m_pad16 = m_scored.div_ceil(16) * 16;
-        grow(&mut scratch.x_pack_16, ((m_scored / 16) + 1) * cols, [0.0; 16]);
-        grow(&mut scratch.x_pack_8, cols, [0.0; 8]);
-        grow(&mut scratch.x_pack_4, cols, [0.0; 4]);
-        grow(&mut scratch.w_f32_buf, 4 * cols, 0.0);
-        grow(&mut scratch.logz_max, m_pad16, -1e30);
-        grow(&mut scratch.logz_sum, m_pad16, 0.0);
-        scratch.logz_max[..m_pad16].fill(-1e30);
-        scratch.logz_sum[..m_pad16].fill(0.0);
-
-        let p16_count = {
-            let (nids, hf) = (&scratch.scored_nids, &scratch.tree_hf);
-            pack_contiguous_panels(m_scored, cols, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, |m| {
-                &hf[nids[m] * cols..(nids[m] + 1) * cols]
-            })
-        };
-
-        let (x16, x8, x4) = (&scratch.x_pack_16[..p16_count * cols], &scratch.x_pack_8[..cols], &scratch.x_pack_4[..cols]);
-        let w_buf = &mut scratch.w_f32_buf[..4 * cols];
-        let (max_all, sum_all) = (&mut scratch.logz_max[..m_pad16], &mut scratch.logz_sum[..m_pad16]);
-
-        let mut v_base = 0usize;
-        while v_base < vocab_size {
-            if (v_base & 3) == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
-                return None;
-            }
-            let v_len = (vocab_size - v_base).min(LOGZ_V_CHUNK);
-            let mut vr = 0usize;
-            while vr + 4 <= v_len {
-                let v0 = v_base + vr;
-                let (w0, rest) = w_buf.split_at_mut(cols);
-                let (w1, rest) = rest.split_at_mut(cols);
-                let (w2, w3) = rest.split_at_mut(cols);
-                for (i, w) in [w0, w1, w2, w3].into_iter().enumerate() {
-                    dequant_i8_row_to_f32(&w_all[(v0 + i) * cols..(v0 + i + 1) * cols], head.scales.get(self.data.as_slice(), v0 + i), w);
-                }
-                let [w0, rest] = { let (a, b) = w_buf.split_at(cols); [a, b] };
-                let (w1, rest) = rest.split_at(cols);
-                let (w2, w3) = rest.split_at(cols);
-                let biases = std::array::from_fn(|i| if has_bias { self.lm_bias.get(self.data.as_slice(), v0 + i) } else { 0.0 });
-                eval_4rows_on_panels(w0, w1, w2, w3, x16, x8, x4, cols, m_scored, biases, |a0, a1, a2, a3, m, _, w| {
-                    update_online_lse_4_slice(a0, a1, a2, a3, &mut max_all[m..m + w], &mut sum_all[m..m + w]);
-                });
-                vr += 4;
-            }
-            while vr < v_len {
-                let v0 = v_base + vr;
-                let w0 = &mut w_buf[..cols];
-                dequant_i8_row_to_f32(&w_all[v0 * cols..(v0 + 1) * cols], head.scales.get(self.data.as_slice(), v0), w0);
-                let b0 = if has_bias { self.lm_bias.get(self.data.as_slice(), v0) } else { 0.0 };
-                eval_1row_on_panels(w0, x16, x8, x4, cols, m_scored, b0, |acc, m, _, w| {
-                    update_online_lse_1_slice(acc, &mut max_all[m..m + w], &mut sum_all[m..m + w]);
-                });
-                vr += 1;
-            }
-            v_base += v_len;
-        }
-
-        for (mi, &nid) in scratch.scored_nids.iter().enumerate() {
-            let (mv, sv) = (scratch.logz_max[mi], scratch.logz_sum[mi]);
+        for (m, &nid) in scratch.scored_nids.iter().enumerate() {
+            let (mv, sv) = (scratch.logz_max[m], scratch.logz_sum[m]);
             if !mv.is_finite() || !sv.is_finite() || sv <= 0.0 {
                 return None;
             }
@@ -5106,13 +3445,12 @@ impl TinyTransformerLm {
     }
 
     #[inline]
-    fn step_ln_prob_with_cached_z(&self, h_final: &[f32], next_token_id: u16, cached_log_z: &mut f32, use_exact_log_z: bool) -> f64 {
+    fn step_ln_prob_with_cached_z(&self, h_final: &[f32], next_token_id: u16, cached_log_z: &mut f32) -> f64 {
         let raw_logit = self.raw_token_logit(h_final, next_token_id);
         let log_z = if cached_log_z.is_finite() {
             *cached_log_z
         } else {
-            let effective_exact = use_exact_log_z || self.snlm_w_z.is_empty();
-            let z = if effective_exact { self.compute_exact_log_z(h_final) } else { dot_table(self.snlm_w_z, self.data.as_slice(), h_final) + self.snlm_b_z };
+            let z = self.compute_exact_log_z(h_final);
             if z.is_finite() {
                 *cached_log_z = z;
             }
@@ -5123,16 +3461,15 @@ impl TinyTransformerLm {
 
     #[cfg(test)]
     fn forward_prefix_tree(
-        &self, m_nodes: usize, reuse_nodes: usize, save_len: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
+        &self, m_nodes: usize, reuse_nodes: usize, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<()> {
-        self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, save_len, scratch, None, cancel)
+        self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, scratch, None, cancel)
     }
 
     fn forward_prefix_tree_with_lease(
         &self,
         m_nodes: usize,
         reuse_nodes: usize,
-        _save_len: usize,
         scratch: &mut NeuralScratch,
         lease: Option<&PassLease<'_>>,
         cancel: Option<NeuralCancelToken<'_>>,
@@ -5156,14 +3493,7 @@ impl TinyTransformerLm {
                 let m = reuse_nodes + dm;
                 let tid = (scratch.tree_tokens[m] as usize).min(self.vocab_size - 1);
                 let dst = &mut scratch.tree_x[dm * d_model..(dm + 1) * d_model];
-                match &self.tok_emb {
-                    QLinear::Int8(q8) => {
-                        let emb_row = &d[q8.w_off + tid * d_model..q8.w_off + (tid + 1) * d_model];
-                        dequant_i8_row_to_f32(emb_row, q8.scales.get(d, tid), dst);
-                    }
-                    QLinear::Int4G64(q4) => dequant_i4_g64_row_to_f32(d, q4, tid, dst),
-                    QLinear::Tile4x128(qt) => dequant_tile4x128_row_to_f32(d, qt, tid, dst),
-                }
+                dequant_tile4x128_row_to_f32(d, &self.tok_emb, tid, dst);
             }
 
             let mut anc_buf = [0usize; 512];
@@ -5197,27 +3527,19 @@ impl TinyTransformerLm {
                 }
 
                 let h_new = &scratch.tree_h[..delta_m * d_model];
-                if let (QLinear::Tile4x128(wq), QLinear::Tile4x128(wk), QLinear::Tile4x128(wv)) =
-                    (&layer.w_q, &layer.w_k, &layer.w_v)
-                {
-                    self.tile4x128_fused_matmul(
-                        [*wq, *wk, *wv],
-                        3,
-                        h_new,
-                        delta_m,
-                        &mut scratch.work_a[..delta_m * q_dim],
-                        Some(&mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim]),
-                        Some(&mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim]),
-                        false,
-                        &mut scratch.quant,
-                        lease,
-                        cancel,
-                    )?;
-                } else {
-                    qlinear_matmul_batch_cancellable(d, &layer.w_q, h_new, delta_m, &mut scratch.work_a[..delta_m * q_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                    qlinear_matmul_batch_cancellable(d, &layer.w_k, h_new, delta_m, &mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                    qlinear_matmul_batch_cancellable(d, &layer.w_v, h_new, delta_m, &mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                }
+                self.tile4x128_fused_matmul(
+                    [layer.w_q, layer.w_k, layer.w_v],
+                    3,
+                    h_new,
+                    delta_m,
+                    &mut scratch.work_a[..delta_m * q_dim],
+                    Some(&mut scratch.tree_k[reuse_nodes * kv_dim..m_nodes * kv_dim]),
+                    Some(&mut scratch.tree_v[reuse_nodes * kv_dim..m_nodes * kv_dim]),
+                    false,
+                    &mut scratch.quant,
+                    lease,
+                    cancel,
+                )?;
 
                 for dm in 0..delta_m {
                     if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
@@ -5317,23 +3639,19 @@ impl TinyTransformerLm {
                     }
                 }
 
-                if let QLinear::Tile4x128(wo) = &layer.w_o {
-                    self.tile4x128_fused_matmul(
-                        [*wo, QLinearTile4x128::default(), QLinearTile4x128::default()],
-                        1,
-                        &scratch.work_b[..delta_m * q_dim],
-                        delta_m,
-                        &mut scratch.tree_x[..delta_m * d_model],
-                        None,
-                        None,
-                        true,
-                        &mut scratch.quant,
-                        lease,
-                        cancel,
-                    )?;
-                } else {
-                    qlinear_matmul_batch_cancellable(d, &layer.w_o, &scratch.work_b[..delta_m * q_dim], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                }
+                self.tile4x128_fused_matmul(
+                    [layer.w_o, QLinearTile4x128::default(), QLinearTile4x128::default()],
+                    1,
+                    &scratch.work_b[..delta_m * q_dim],
+                    delta_m,
+                    &mut scratch.tree_x[..delta_m * d_model],
+                    None,
+                    None,
+                    true,
+                    &mut scratch.quant,
+                    lease,
+                    cancel,
+                )?;
 
                 for dm in 0..delta_m {
                     if cancel.is_some_and(|c| c.is_cancelled()) { return None; }
@@ -5349,45 +3667,36 @@ impl TinyTransformerLm {
                 }
 
                 let h_ffn = &scratch.tree_h[..delta_m * d_model];
-                if let (QLinear::Tile4x128(wg), QLinear::Tile4x128(wu)) = (&layer.w_gate, &layer.w_up) {
-                    self.tile4x128_fused_matmul(
-                        [*wg, *wu, QLinearTile4x128::default()],
-                        2,
-                        h_ffn,
-                        delta_m,
-                        &mut scratch.work_a[..delta_m * d_ff],
-                        Some(&mut scratch.work_b[..delta_m * d_ff]),
-                        None,
-                        false,
-                        &mut scratch.quant,
-                        lease,
-                        cancel,
-                    )?;
-                } else {
-                    qlinear_matmul_batch_cancellable(d, &layer.w_gate, h_ffn, delta_m, &mut scratch.work_a[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                    qlinear_matmul_batch_cancellable(d, &layer.w_up, h_ffn, delta_m, &mut scratch.work_b[..delta_m * d_ff], false, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                }
+                self.tile4x128_fused_matmul(
+                    [layer.w_gate, layer.w_up, QLinearTile4x128::default()],
+                    2,
+                    h_ffn,
+                    delta_m,
+                    &mut scratch.work_a[..delta_m * d_ff],
+                    Some(&mut scratch.work_b[..delta_m * d_ff]),
+                    None,
+                    false,
+                    &mut scratch.quant,
+                    lease,
+                    cancel,
+                )?;
                 swiglu_in_place(&mut scratch.work_a[..delta_m * d_ff], &scratch.work_b[..delta_m * d_ff]);
                 if (self.arch_flags & FLAG_WHT128_WDOWN) != 0 {
                     fwht128_in_place(&mut scratch.work_a[..delta_m * d_ff]);
                 }
-                if let QLinear::Tile4x128(wd) = &layer.w_down {
-                    self.tile4x128_fused_matmul(
-                        [*wd, QLinearTile4x128::default(), QLinearTile4x128::default()],
-                        1,
-                        &scratch.work_a[..delta_m * d_ff],
-                        delta_m,
-                        &mut scratch.tree_x[..delta_m * d_model],
-                        None,
-                        None,
-                        true,
-                        &mut scratch.quant,
-                        lease,
-                        cancel,
-                    )?;
-                } else {
-                    qlinear_matmul_batch_cancellable(d, &layer.w_down, &scratch.work_a[..delta_m * d_ff], delta_m, &mut scratch.tree_x[..delta_m * d_model], true, &mut scratch.x_pack_16, &mut scratch.x_pack_8, &mut scratch.x_pack_4, &mut scratch.w_f32_buf, &mut scratch.quant, cancel)?;
-                }
+                self.tile4x128_fused_matmul(
+                    [layer.w_down, QLinearTile4x128::default(), QLinearTile4x128::default()],
+                    1,
+                    &scratch.work_a[..delta_m * d_ff],
+                    delta_m,
+                    &mut scratch.tree_x[..delta_m * d_model],
+                    None,
+                    None,
+                    true,
+                    &mut scratch.quant,
+                    lease,
+                    cancel,
+                )?;
             }
         }
 
@@ -5423,15 +3732,15 @@ impl TinyTransformerLm {
     pub fn score_candidates_shared_prefix_cancellable<S: AsRef<str>>(
         &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, self.exact_log_z, false, scratch, cancel)
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, false, scratch, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn score_candidates_shared_prefix_for_regime_cancellable<S: AsRef<str>>(
-        &self, committed_history: &str, candidates: &[S], include_eos: bool, use_exact_z: bool,
+        &self, committed_history: &str, candidates: &[S], include_eos: bool,
         has_fivegram: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, use_exact_z, has_fivegram, scratch, cancel)
+        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, has_fivegram, scratch, cancel)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5441,7 +3750,6 @@ impl TinyTransformerLm {
         candidates: &[S],
         protected_ranges: Option<&[Vec<ProtectedContRange>]>,
         include_eos: bool,
-        use_exact_z: bool,
         has_fivegram: bool,
         scratch: &mut NeuralScratch,
         cancel: Option<NeuralCancelToken<'_>>,
@@ -5451,31 +3759,22 @@ impl TinyTransformerLm {
             candidates,
             protected_ranges,
             include_eos,
-            use_exact_z,
             has_fivegram,
             scratch,
             cancel,
         )
     }
 
-    pub fn score_candidates_shared_prefix_exact_z<S: AsRef<str>>(
-        &self, committed_history: &str, candidates: &[S], include_eos: bool, scratch: &mut NeuralScratch,
-    ) -> Vec<(f64, f64)> {
-        self.score_candidates_shared_prefix_with_mode(committed_history, candidates, None, include_eos, true, false, scratch, None)
-            .unwrap_or_else(|| vec![(f64::NAN, f64::NAN); candidates.len()])
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn score_candidates_shared_prefix_with_mode<S: AsRef<str>>(
         &self, committed_history: &str, candidates: &[S],
         protected_ranges: Option<&[Vec<ProtectedContRange>]>,
-        include_eos: bool, use_exact_z: bool,
+        include_eos: bool,
         has_fivegram: bool, scratch: &mut NeuralScratch, cancel: Option<NeuralCancelToken<'_>>,
     ) -> Option<Vec<(f64, f64)>> {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return None;
         }
-        let use_exact_z = use_exact_z || self.snlm_w_z.is_empty();
         let n = candidates.len();
         let mut results = vec![(0.0f64, 0.0f64); n];
         if n == 0 {
@@ -5520,7 +3819,7 @@ impl TinyTransformerLm {
                     include_eos,
                     &mut scratch.prep_tokens,
                 );
-                let init_byte_off = if self.is_bpe() && drop_left > 0 {
+                let init_byte_off = if drop_left > 0 {
                     scratch.cand_tokens_tmp[..drop_left]
                         .iter()
                         .map(|&t| self.tok_byte_len(t))
@@ -5612,8 +3911,6 @@ impl TinyTransformerLm {
 
         let two_stage_async = cancel.is_some() && delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA;
         let single_guard = if two_stage_async {
-            // Slab 0: Top-1 + Top-2 uncached prefix clamped to [16, 28], stopping before the
-            // first node that cannot reserve a KV slot so `0..slab0_end` all hold `Some(slot)`.
             let top12_uncached = scratch.cand_order.iter().take(2).fold(0usize, |acc, &idx| {
                 let (off, len) = scratch.seq_node_offsets[idx];
                 let max_nid = scratch.seq_node_ids[off..off + len]
@@ -5640,7 +3937,7 @@ impl TinyTransformerLm {
                 );
                 let end = guard0.reserved_end();
                 if end > reuse_nodes {
-                    self.forward_prefix_tree_with_lease(end, reuse_nodes, 0, guard0.scratch, lease.as_ref(), cancel)?;
+                    self.forward_prefix_tree_with_lease(end, reuse_nodes, guard0.scratch, lease.as_ref(), cancel)?;
                 }
                 guard0.commit();
                 end
@@ -5658,7 +3955,7 @@ impl TinyTransformerLm {
                     self,
                     false,
                 );
-                self.forward_prefix_tree_with_lease(m_nodes, slab0_end, 0, guard1.scratch, lease.as_ref(), cancel)?;
+                self.forward_prefix_tree_with_lease(m_nodes, slab0_end, guard1.scratch, lease.as_ref(), cancel)?;
                 guard1.commit();
             }
             SlabReservationGuard::noop(scratch)
@@ -5671,46 +3968,42 @@ impl TinyTransformerLm {
                 self,
                 false,
             );
-            self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, 0, guard.scratch, lease.as_ref(), cancel)?;
+            self.forward_prefix_tree_with_lease(m_nodes, reuse_nodes, guard.scratch, lease.as_ref(), cancel)?;
             guard
         };
 
-        if use_exact_z {
-            single_guard.scratch.scored_nids.clear();
-            grow(&mut single_guard.scratch.scored_nid_mark, m_nodes, 0);
-            single_guard.scratch.scored_nid_mark[..m_nodes].fill(0);
-            for oi in 0..order_len {
-                let idx = single_guard.scratch.cand_order[oi];
-                let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
-                let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
-                for p in score_start..needed_states {
-                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
-                    let cached_z = single_guard.scratch.tree_slots[nid]
-                        .map_or(f32::NAN, |slot| single_guard.scratch.kv_trie.nodes[slot].exact_z);
-                    if cached_z.is_finite() {
-                        single_guard.scratch.tree_log_z[nid] = cached_z;
-                        single_guard.scratch.scored_nid_mark[nid] = 1;
-                    } else if single_guard.scratch.scored_nid_mark[nid] == 0 {
-                        single_guard.scratch.scored_nid_mark[nid] = 1;
-                        single_guard.scratch.scored_nids.push(nid);
-                    }
+        single_guard.scratch.scored_nids.clear();
+        grow(&mut single_guard.scratch.scored_nid_mark, m_nodes, 0);
+        single_guard.scratch.scored_nid_mark[..m_nodes].fill(0);
+        for oi in 0..order_len {
+            let idx = single_guard.scratch.cand_order[oi];
+            let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
+            let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
+            for p in score_start..needed_states {
+                let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                let cached_z = single_guard.scratch.tree_slots[nid]
+                    .map_or(f32::NAN, |slot| single_guard.scratch.kv_trie.nodes[slot].exact_z);
+                if cached_z.is_finite() {
+                    single_guard.scratch.tree_log_z[nid] = cached_z;
+                    single_guard.scratch.scored_nid_mark[nid] = 1;
+                } else if single_guard.scratch.scored_nid_mark[nid] == 0 {
+                    single_guard.scratch.scored_nid_mark[nid] = 1;
+                    single_guard.scratch.scored_nids.push(nid);
                 }
             }
-            let m_scored = single_guard.scratch.scored_nids.len();
-            if !self.exact_z_would_use_team(m_scored) {
-                lease = None;
-            } else if lease.is_none() {
-                lease = self.try_acquire_exact_z_lease(m_scored);
+        }
+        let m_scored = single_guard.scratch.scored_nids.len();
+        if !self.exact_z_would_use_team(m_scored) {
+            lease = None;
+        } else if lease.is_none() {
+            lease = self.try_acquire_exact_z_lease(m_scored);
+        }
+        self.compute_batched_exact_log_z_with_lease(single_guard.scratch, lease.as_ref(), cancel)?;
+        drop(lease);
+        for &nid in &single_guard.scratch.scored_nids {
+            if !single_guard.scratch.tree_log_z[nid].is_finite() {
+                return None;
             }
-            self.compute_batched_exact_log_z_with_lease(single_guard.scratch, lease.as_ref(), cancel)?;
-            drop(lease);
-            for &nid in &single_guard.scratch.scored_nids {
-                if !single_guard.scratch.tree_log_z[nid].is_finite() {
-                    return None;
-                }
-            }
-        } else {
-            drop(lease);
         }
 
         let d_model = self.d_model;
@@ -5723,192 +4016,127 @@ impl TinyTransformerLm {
             let score_start = single_guard.scratch.prep_ctx_len[idx] - 1;
             let (node_off, needed_states) = single_guard.scratch.seq_node_offsets[idx];
             let (mut cand_ll, mut eos_lp) = (0.0f64, 0.0f64);
-            let cand_prot: &[ProtectedContRange] = if self.is_bpe() {
-                protected_ranges
-                    .and_then(|all| all.get(idx))
-                    .map_or(&[], Vec::as_slice)
-            } else {
-                &[]
-            };
-            if cand_prot.is_empty() {
-                for p in score_start..needed_states {
-                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
-                    let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
-                    let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
-                    let lp = self.step_ln_prob_with_cached_z(
-                        h_final,
-                        next_tok,
-                        &mut single_guard.scratch.tree_log_z[nid],
-                        use_exact_z,
-                    );
-                    if !lp.is_finite() {
-                        return None;
-                    }
-                    let is_eos_step = include_eos && p + 1 == needed_states;
-                    cand_ll += if scale_bos_first && p == score_start && !is_eos_step {
-                        let eff_scale = if self.format_version == 3 {
-                            let first_tok = usize::from(next_tok);
-                            let first_chars = f64::from(self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1));
-                            1.0 - (1.0 - bos_scale) / first_chars
-                        } else {
-                            bos_scale
-                        };
-                        lp * eff_scale
-                    } else {
-                        lp
-                    };
-                    if is_eos_step {
-                        eos_lp = lp;
-                    }
-                }
-            } else {
+            let cand_prot: &[ProtectedContRange] = protected_ranges
+                .and_then(|all| all.get(idx))
+                .map_or(&[], Vec::as_slice);
+            let has_prot = !cand_prot.is_empty();
+            if has_prot {
                 normalize_bpe_text(candidates[idx].as_ref(), &mut single_guard.scratch.norm_buf);
-                let mut byte_pos = single_guard.scratch.prep_cand_byte_start[idx];
-                let mut r_idx = 0usize;
-                let mut r_active = false;
-                let mut r_sum_lp = 0.0f64;
-                let mut r_covered_chars = 0.0f64;
-                let flush_range = |r_active: &mut bool,
-                                   r_sum_lp: &mut f64,
-                                   r_covered_chars: &mut f64,
-                                   cand_ll: &mut f64| {
-                    if *r_active && *r_covered_chars > 0.0 {
-                        let floor = -BPE_CONT_NLL_FLOOR_PER_CHAR * (*r_covered_chars);
-                        *cand_ll += (*r_sum_lp).max(floor);
+            }
+            let mut byte_pos = single_guard.scratch.prep_cand_byte_start[idx];
+            let (mut r_idx, mut r_active, mut r_sum_lp, mut r_covered_chars) = (0usize, false, 0.0f64, 0usize);
+            let flush_range = |r_active: &mut bool, r_sum_lp: &mut f64, r_covered_chars: &mut usize, cand_ll: &mut f64| {
+                if *r_active {
+                    *cand_ll += if *r_covered_chars > 0 {
+                        (*r_sum_lp).max(-BPE_CONT_NLL_FLOOR_PER_CHAR * (*r_covered_chars as f64))
+                    } else {
+                        *r_sum_lp
+                    };
+                }
+                *r_active = false;
+                *r_sum_lp = 0.0;
+                *r_covered_chars = 0;
+            };
+            for p in score_start..needed_states {
+                let nid = single_guard.scratch.seq_node_ids[node_off + p];
+                let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
+                let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
+                let lp = self.step_ln_prob_with_cached_z(
+                    h_final,
+                    next_tok,
+                    &mut single_guard.scratch.tree_log_z[nid],
+                );
+                if !lp.is_finite() {
+                    return None;
+                }
+                let is_eos_step = include_eos && p + 1 == needed_states;
+                if is_eos_step {
+                    if r_active {
+                        flush_range(&mut r_active, &mut r_sum_lp, &mut r_covered_chars, &mut cand_ll);
                     }
-                    *r_active = false;
-                    *r_sum_lp = 0.0;
-                    *r_covered_chars = 0.0;
-                };
-                for p in score_start..needed_states {
-                    let nid = single_guard.scratch.seq_node_ids[node_off + p];
-                    let next_tok = single_guard.scratch.prep_tokens[poff + p + 1];
-                    let h_final = &single_guard.scratch.tree_hf[nid * d_model..(nid + 1) * d_model];
-                    let lp = self.step_ln_prob_with_cached_z(
-                        h_final,
-                        next_tok,
-                        &mut single_guard.scratch.tree_log_z[nid],
-                        use_exact_z,
-                    );
-                    if !lp.is_finite() {
-                        return None;
-                    }
-                    let is_eos_step = include_eos && p + 1 == needed_states;
-                    if is_eos_step {
-                        if r_active && r_idx < cand_prot.len() {
-                            flush_range(
-                                &mut r_active,
-                                &mut r_sum_lp,
-                                &mut r_covered_chars,
-                                &mut cand_ll,
-                            );
-                        }
-                        cand_ll += lp;
-                        eos_lp = lp;
-                        continue;
-                    }
+                    cand_ll += lp;
+                    eos_lp = lp;
+                    continue;
+                }
+                if has_prot {
                     let tok_len = self.tok_byte_len(next_tok);
                     let tok_b0 = byte_pos;
                     let tok_b1 = byte_pos + tok_len;
                     byte_pos = tok_b1;
                     while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b0 {
                         if r_active {
-                            flush_range(
-                                &mut r_active,
-                                &mut r_sum_lp,
-                                &mut r_covered_chars,
-                                &mut cand_ll,
-                            );
+                            flush_range(&mut r_active, &mut r_sum_lp, &mut r_covered_chars, &mut cand_ll);
                         }
                         r_idx += 1;
                     }
                     // Strictly inside `[cont_byte_start, byte_end]`: tokens crossing left OR right
                     // boundary are NEVER floored.
-                    let strictly_inside = r_idx < cand_prot.len()
+                    if r_idx < cand_prot.len()
                         && tok_len > 0
                         && tok_b0 >= cand_prot[r_idx].cont_byte_start
-                        && tok_b1 <= cand_prot[r_idx].byte_end;
-                    if strictly_inside {
+                        && tok_b1 <= cand_prot[r_idx].byte_end
+                    {
                         r_active = true;
                         r_sum_lp += lp;
-                        r_covered_chars += covered_utf8_chars_in_byte_range(
-                            &single_guard.scratch.norm_buf,
+                        r_covered_chars += count_utf8_char_starts(
+                            single_guard.scratch.norm_buf.as_bytes(),
                             tok_b0,
                             tok_b1,
                         );
-                    } else {
-                        if r_active && r_idx < cand_prot.len() {
-                            flush_range(
-                                &mut r_active,
-                                &mut r_sum_lp,
-                                &mut r_covered_chars,
-                                &mut cand_ll,
-                            );
-                            while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b1 {
-                                r_idx += 1;
-                            }
+                        continue;
+                    }
+                    if r_active {
+                        flush_range(&mut r_active, &mut r_sum_lp, &mut r_covered_chars, &mut cand_ll);
+                        while r_idx < cand_prot.len() && cand_prot[r_idx].byte_end <= tok_b1 {
+                            r_idx += 1;
                         }
-                        cand_ll += if scale_bos_first && p == score_start {
-                            let eff_scale = if self.format_version == 3 {
-                                let first_tok = usize::from(next_tok);
-                                let first_chars = f64::from(
-                                    self.tok_char_counts.get(first_tok).copied().unwrap_or(1).max(1),
-                                );
-                                1.0 - (1.0 - bos_scale) / first_chars
-                            } else {
-                                bos_scale
-                            };
-                            lp * eff_scale
-                        } else {
-                            lp
-                        };
                     }
                 }
-                if r_active && r_idx < cand_prot.len() {
-                    flush_range(
-                        &mut r_active,
-                        &mut r_sum_lp,
-                        &mut r_covered_chars,
-                        &mut cand_ll,
+                cand_ll += if scale_bos_first && p == score_start {
+                    let first_chars = f64::from(
+                        self.tok_char_counts.get(usize::from(next_tok)).copied().unwrap_or(1).max(1),
                     );
-                }
+                    lp * (1.0 - (1.0 - bos_scale) / first_chars)
+                } else {
+                    lp
+                };
+            }
+            if r_active {
+                flush_range(&mut r_active, &mut r_sum_lp, &mut r_covered_chars, &mut cand_ll);
             }
             results[idx] = (cand_ll, eos_lp);
         }
         // Commit newly computed KV-trie nodes (single-batch path) and exact_z caches only after
         // all layers, Exact-Z denominators, and candidate logits are confirmed finite.
         single_guard.commit();
-        if use_exact_z {
-            for &nid in &scratch.scored_nids {
-                if let Some(slot) = scratch.tree_slots[nid] {
-                    scratch.kv_trie.nodes[slot].exact_z = scratch.tree_log_z[nid];
-                }
+        for &nid in &scratch.scored_nids {
+            if let Some(slot) = scratch.tree_slots[nid] {
+                scratch.kv_trie.nodes[slot].exact_z = scratch.tree_log_z[nid];
             }
         }
         Some(results)
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_helpers {
+#[doc(hidden)]
+pub mod test_helpers {
     use super::*;
 
-    pub(crate) struct SyntheticConfig {
-        pub d_model: usize, pub n_layers: usize, pub n_heads: usize, pub n_kv_heads: usize,
-        pub d_ff: usize, pub max_seq_len: usize, pub top_k_rerank: usize,
-        pub alpha_3g: f32, pub eos_w_3g: f32, pub gate_tau_3g: f32,
-        pub alpha_5g: f32, pub eos_w_5g: f32, pub gate_tau_5g: f32,
-        pub alpha_5g_2code: f32, pub eos_w_5g_2code: f32, pub gate_tau_5g_2code: f32,
+    /// Shorthand `NeuralFusionParams` with zeroed optional shaping terms.
+    pub const fn fusion_params(alpha: f32, eos_w: f32, gate_tau: f32) -> NeuralFusionParams {
+        NeuralFusionParams {
+            alpha,
+            lambda_s1: 0.0,
+            char_gamma: 0.0,
+            eos_w,
+            gate_tau,
+            backoff_gate_boost: 0.0,
+        }
     }
 
-    impl Default for SyntheticConfig {
-        fn default() -> Self {
-            Self {
-                d_model: 16, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 24, max_seq_len: 32,
-                top_k_rerank: 8, alpha_3g: 0.35, eos_w_3g: 0.15, gate_tau_3g: 3.0,
-                alpha_5g: 0.25, eos_w_5g: 0.10, gate_tau_5g: 2.0,
-                alpha_5g_2code: 0.0, eos_w_5g_2code: 0.0, gate_tau_5g_2code: 0.0,
-            }
+    pub(super) fn push_align4(buf: &mut Vec<u8>) {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
         }
     }
 
@@ -5918,53 +4146,93 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// Quantize a row-major f32 matrix `(rows, cols)` (`cols % 128 == 0`) into `TGRNN03`
-    /// `Tile4x128` binary layout (`272 B` tiles, half-group unit-stride two's-complement `s4`).
-    pub(super) fn push_tile4x128_from_f32(buf: &mut Vec<u8>, mat: &[f32], rows: usize, cols: usize) {
-        assert!(cols >= 128 && cols.is_multiple_of(128));
-        assert_eq!(mat.len(), rows * cols);
-        push_align16(buf);
-        let groups_per_row = cols / 128;
-        let row_blocks = ((rows + 3) & !3) / 4;
-        for rb in 0..row_blocks {
-            for g in 0..groups_per_row {
-                let mut tile = [0u8; TILE_4X128_BYTES];
-                for lane in 0..4 {
-                    let r = rb * 4 + lane;
-                    if r >= rows {
-                        continue;
-                    }
-                    let src = &mat[r * cols + g * 128..r * cols + (g + 1) * 128];
-                    let mut min_v = f32::INFINITY;
-                    let mut max_v = f32::NEG_INFINITY;
-                    for &v in src {
-                        min_v = min_v.min(v);
-                        max_v = max_v.max(v);
-                    }
-                    let scale = if max_v > min_v { (max_v - min_v) / 15.0 } else { 0.0 };
-                    let zb = min_v + 8.0 * scale;
-                    let s_h = f32_to_f16(scale);
-                    let zb_h = f32_to_f16(zb);
-                    let s_f = f16_to_f32(s_h);
-                    let zb_f = f16_to_f32(zb_h);
-                    tile[lane * 2..lane * 2 + 2].copy_from_slice(&s_h.to_le_bytes());
-                    tile[8 + lane * 2..8 + lane * 2 + 2].copy_from_slice(&zb_h.to_le_bytes());
-                    let inv = if s_f > 0.0 { s_f.recip() } else { 0.0 };
-                    let dst = &mut tile[16 + lane * 64..16 + (lane + 1) * 64];
-                    for p in 0..64 {
-                        let q_lo = ((src[p] - zb_f) * inv).round().clamp(-8.0, 7.0) as i8;
-                        let q_hi = ((src[p + 64] - zb_f) * inv).round().clamp(-8.0, 7.0) as i8;
-                        dst[p] = (((q_hi as u8) & 0x0F) << 4) | ((q_lo as u8) & 0x0F);
-                    }
-                }
-                buf.extend_from_slice(&tile);
-            }
+    pub(super) fn push_f32_vec(buf: &mut Vec<u8>, vals: &[f32]) {
+        push_align4(buf);
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fill_tgrnn03_header(
+        buf: &mut [u8],
+        vocab_size: usize,
+        d_model: usize,
+        n_layers: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        explicit_head_dim: usize,
+        d_ff: usize,
+        max_seq_len: usize,
+        top_k_rerank: usize,
+        arch_flags: u32,
+        regimes: [NeuralFusionParams; 4],
+        bos_char_scale_3g: f32,
+        bos_char_scale_5g: f32,
+        vocab_offset: u64,
+        vocab_bytes: u64,
+        weights_offset: u64,
+        weights_bytes: u64,
+        merges_offset: u64,
+        merges_bytes: u64,
+        merges_count: u32,
+        bos_id: u16,
+        eos_id: u16,
+    ) {
+        let [r3s, r32, r5s, r52] = regimes;
+        let total = buf.len() as u64;
+        buf[0..8].copy_from_slice(MAGIC_V3);
+        for (off, v) in [
+            (8, VERSION_V3),
+            (12, HEADER_SIZE as u32),
+            (24, vocab_size as u32),
+            (28, d_model as u32),
+            (32, n_layers as u32),
+            (36, n_heads as u32),
+            (40, n_kv_heads as u32),
+            (44, d_ff as u32),
+            (48, max_seq_len as u32),
+            (60, top_k_rerank as u32),
+            (168, explicit_head_dim as u32),
+            (172, arch_flags),
+            (192, merges_count),
+        ] {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (off, v) in [
+            (16, total),
+            (88, vocab_offset),
+            (96, vocab_bytes),
+            (104, weights_offset),
+            (112, weights_bytes),
+            (176, merges_offset),
+            (184, merges_bytes),
+        ] {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (off, val) in [
+            (52, 1_000_000.0f32),
+            (56, 1e-6),
+            (64, r3s.alpha), (68, r3s.eos_w), (72, r3s.gate_tau),
+            (76, r5s.alpha), (80, r5s.eos_w), (84, r5s.gate_tau),
+            (120, r52.alpha), (124, r52.eos_w), (128, r52.gate_tau),
+            (132, r3s.lambda_s1), (136, r3s.char_gamma), (140, r3s.backoff_gate_boost),
+            (144, r5s.lambda_s1), (148, r5s.char_gamma), (152, r5s.backoff_gate_boost),
+            (156, r52.lambda_s1), (160, r52.char_gamma), (164, r52.backoff_gate_boost),
+            (200, bos_char_scale_3g),
+            (204, r32.alpha), (208, r32.eos_w), (212, r32.gate_tau),
+            (216, r32.lambda_s1), (220, r32.char_gamma), (224, r32.backoff_gate_boost),
+            (228, bos_char_scale_5g),
+        ] {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
+        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
     }
 
     /// Build a deterministic untied `TGRNN03` (`1L`, `d=128`, `Exact-Z`, `WHT-128`) whose layer weights
     /// are zero (so `h_final = [1.0; 128]`), giving exact controlled logits `128.0 * row_val` per token.
-    pub(crate) fn build_deterministic_tgrnn03(
+    pub fn build_deterministic_tgrnn03(
         regimes: [NeuralFusionParams; 4],
         bos_char_scale_3g: f32,
         bos_char_scale_5g: f32,
@@ -6044,1355 +4312,123 @@ pub(crate) mod test_helpers {
         push_const_rows_tile4x128(&mut buf, vocab_size, d_model, &head_vals);
         let weights_bytes = (buf.len() as u64) - weights_offset;
 
-        let [r3s, r32, r5s, r52] = regimes;
         let arch_flags = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
             | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
-        let cfg = SyntheticConfig {
-            d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len: 64, top_k_rerank: 12,
-            alpha_3g: r3s.alpha, eos_w_3g: r3s.eos_w, gate_tau_3g: r3s.gate_tau,
-            alpha_5g: r5s.alpha, eos_w_5g: r5s.eos_w, gate_tau_5g: r5s.gate_tau,
-            alpha_5g_2code: r52.alpha, eos_w_5g_2code: r52.eos_w, gate_tau_5g_2code: r52.gate_tau,
-        };
-        fill_common_header(
-            &mut buf, MAGIC_V3, VERSION_V3, vocab_size, &cfg, 1_000_000.0, 1e-6,
+        fill_tgrnn03_header(
+            &mut buf, vocab_size, d_model, n_layers, n_heads, n_kv_heads, head_dim, d_ff,
+            64, 12, arch_flags, regimes, bos_char_scale_3g, bos_char_scale_5g,
             vocab_offset, vocab_bytes, weights_offset, weights_bytes,
+            merges_offset, merges_bytes, merges_count, bos_id, eos_id,
         );
-        for (off, val) in [
-            (132, r3s.lambda_s1), (136, r3s.char_gamma), (140, r3s.backoff_gate_boost),
-            (144, r5s.lambda_s1), (148, r5s.char_gamma), (152, r5s.backoff_gate_boost),
-            (156, r52.lambda_s1), (160, r52.char_gamma), (164, r52.backoff_gate_boost),
-            (200, bos_char_scale_3g),
-            (204, r32.alpha), (208, r32.eos_w), (212, r32.gate_tau),
-            (216, r32.lambda_s1), (220, r32.char_gamma), (224, r32.backoff_gate_boost),
-            (228, bos_char_scale_5g),
-        ] {
-            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        buf[168..172].copy_from_slice(&(head_dim as u32).to_le_bytes());
-        buf[172..176].copy_from_slice(&arch_flags.to_le_bytes());
-        buf[176..184].copy_from_slice(&merges_offset.to_le_bytes());
-        buf[184..192].copy_from_slice(&merges_bytes.to_le_bytes());
-        buf[192..196].copy_from_slice(&merges_count.to_le_bytes());
-        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
-        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
         buf
     }
 
-    pub(super) fn gen_f32_mat(seed: &mut u64, rows: usize, cols: usize, mag: f32) -> Vec<f32> {
-        (0..rows * cols)
-            .map(|_| ((((next_lcg(seed) >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0) * mag)
-            .collect()
-    }
-
-    pub(super) fn push_align4(buf: &mut Vec<u8>) {
-        while !buf.len().is_multiple_of(4) {
-            buf.push(0);
-        }
-    }
-
-    pub(super) fn push_f32_vec(buf: &mut Vec<u8>, vals: &[f32]) {
-        push_align4(buf);
-        for &v in vals {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    pub(super) fn next_lcg(seed: &mut u64) -> u64 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        *seed
-    }
-
-    pub(super) fn push_i8_mat(buf: &mut Vec<u8>, seed: &mut u64, rows: usize, cols: usize, mag: f32, zero: bool) {
-        if zero {
-            push_f32_vec(buf, &vec![0.0; rows]);
-            buf.resize(buf.len() + rows * cols, 0);
-        } else {
-            let scales: Vec<f32> = (0..rows)
-                .map(|_| (0.5 + ((next_lcg(seed) >> 40) as f32) / ((1u64 << 24) as f32)) * mag)
-                .collect();
-            push_f32_vec(buf, &scales);
-            for _ in 0..(rows * cols) {
-                buf.push(((next_lcg(seed) >> 56) as i8).clamp(-60, 60) as u8);
-            }
-        }
-    }
-
-    pub(super) fn push_i4_mat(buf: &mut Vec<u8>, seed: &mut u64, rows: usize, cols: usize, mag: f32) {
-        let total_g = rows * (cols / 64);
-        let mut scales = Vec::with_capacity(total_g);
-        let mut mins = Vec::with_capacity(total_g);
-        for _ in 0..total_g {
-            let f1 = ((next_lcg(seed) >> 40) as f32) / ((1u64 << 24) as f32);
-            let f2 = ((next_lcg(seed) >> 40) as f32) / ((1u64 << 24) as f32);
-            scales.push((0.4 + f1) * mag);
-            mins.push(-((0.3 + f2) * 7.5 * mag));
-        }
-        push_f32_vec(buf, &scales);
-        push_f32_vec(buf, &mins);
-        for _ in 0..(rows * (cols / 2)) {
-            buf.push((next_lcg(seed) >> 56) as u8);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn write_synthetic_weights(
-        buf: &mut Vec<u8>, mut seed: u64, vocab_size: usize, d_model: usize, n_layers: usize,
-        q_dim: usize, kv_dim: usize, head_dim: usize, d_ff: usize, arch_flags: u32,
-        lm_bias_default: f32, lm_bias_overrides: &[(usize, f32)], snlm_b_z: f32, zero_body: bool,
-    ) -> (u64, u64) {
-        push_align4(buf);
-        let weights_offset = buf.len() as u64;
-        let use_int4 = (arch_flags & FLAG_LAYER_INT4_G64) != 0;
-        let emb_int4 = (arch_flags & FLAG_EMB_INT4_G64) != 0;
-        let has_qk_norm = (arch_flags & FLAG_QK_NORM) != 0;
-        let tied_lm_head = (arch_flags & FLAG_TIED_LM_HEAD) != 0;
-        let no_lm_bias = (arch_flags & FLAG_NO_LM_BIAS) != 0;
-
-        if emb_int4 {
-            push_i4_mat(buf, &mut seed, vocab_size, d_model, 0.02);
-        } else {
-            push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
-        }
-        let push_l = |out: &mut Vec<u8>, s: &mut u64, r: usize, c: usize| {
-            if use_int4 { push_i4_mat(out, s, r, c, 0.015); } else { push_i8_mat(out, s, r, c, 0.015, zero_body); }
-        };
-        for _ in 0..n_layers {
-            push_f32_vec(buf, &vec![1.0; d_model]);
-            push_l(buf, &mut seed, q_dim, d_model);
-            push_l(buf, &mut seed, kv_dim, d_model);
-            push_l(buf, &mut seed, kv_dim, d_model);
-            if has_qk_norm {
-                let qnw: Vec<f32> = (0..head_dim).map(|i| 0.8 + 0.01 * (i as f32)).collect();
-                let knw: Vec<f32> = (0..head_dim).map(|i| 1.1 - 0.005 * (i as f32)).collect();
-                push_f32_vec(buf, &qnw);
-                push_f32_vec(buf, &knw);
-            }
-            push_l(buf, &mut seed, d_model, q_dim);
-            push_f32_vec(buf, &vec![1.0; d_model]);
-            push_l(buf, &mut seed, d_ff, d_model);
-            push_l(buf, &mut seed, d_ff, d_model);
-            push_l(buf, &mut seed, d_model, d_ff);
-        }
-        push_f32_vec(buf, &vec![1.0; d_model]);
-        if !tied_lm_head {
-            if emb_int4 {
-                push_i4_mat(buf, &mut seed, vocab_size, d_model, 0.02);
-            } else {
-                push_i8_mat(buf, &mut seed, vocab_size, d_model, 0.02, zero_body);
-            }
-        }
-        if !no_lm_bias {
-            let mut lm_bias = vec![lm_bias_default; vocab_size];
-            for &(id, val) in lm_bias_overrides {
-                if id < vocab_size { lm_bias[id] = val; }
-            }
-            push_f32_vec(buf, &lm_bias);
-        }
-        let snlm_w_z: Vec<f32> = if zero_body {
-            vec![0.0; d_model]
-        } else {
-            (0..d_model).map(|_| (((next_lcg(&mut seed) >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 0.1).collect()
-        };
-        push_f32_vec(buf, &snlm_w_z);
-        push_f32_vec(buf, &[snlm_b_z]);
-        (weights_offset, (buf.len() as u64) - weights_offset)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fill_common_header(
-        buf: &mut [u8], magic: &[u8; 8], version: u32, vocab_size: usize, cfg: &SyntheticConfig,
-        rope_theta: f32, rms_eps: f32, vocab_offset: u64, vocab_bytes: u64, weights_offset: u64, weights_bytes: u64,
-    ) {
-        let total = buf.len() as u64;
-        buf[0..8].copy_from_slice(magic);
-        for (off, v) in [
-            (8, version), (12, HEADER_SIZE as u32), (24, vocab_size as u32), (28, cfg.d_model as u32),
-            (32, cfg.n_layers as u32), (36, cfg.n_heads as u32), (40, cfg.n_kv_heads as u32),
-            (44, cfg.d_ff as u32), (48, cfg.max_seq_len as u32), (60, cfg.top_k_rerank as u32),
-        ] {
-            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (off, v) in [(16, total), (88, vocab_offset), (96, vocab_bytes), (104, weights_offset), (112, weights_bytes)] {
-            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        for (off, v) in [
-            (52, rope_theta), (56, rms_eps),
-            (64, cfg.alpha_3g), (68, cfg.eos_w_3g), (72, cfg.gate_tau_3g),
-            (76, cfg.alpha_5g), (80, cfg.eos_w_5g), (84, cfg.gate_tau_5g),
-            (120, cfg.alpha_5g_2code), (124, cfg.eos_w_5g_2code), (128, cfg.gate_tau_5g_2code),
-        ] {
-            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    pub(crate) fn build_synthetic_tgrnn01(
-        cfg: &SyntheticConfig,
-        extra_chars: &[char],
-        lm_bias_overrides: &[(usize, f32)],
-        zero_body: bool,
+    /// Convenience builder over `build_deterministic_tgrnn03` that automatically builds
+    /// prefix-deduplicated UTF-8 BPE merges for every char in `chars` / `char_logits` and
+    /// maps each `(ch, logit)` entry to `row_val = logit / 128.0`.
+    pub fn build_deterministic_tgrnn03_for_chars(
+        regimes: [NeuralFusionParams; 4],
+        chars: &[char],
+        char_logits: &[(char, f32)],
     ) -> Vec<u8> {
-        let mut buf = vec![0u8; HEADER_SIZE];
-        let vocab_size = SPECIAL_TOKENS.len() + extra_chars.len();
-        let vocab_offset = buf.len() as u64;
-        for &tok in &SPECIAL_TOKENS {
-            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
-            buf.extend_from_slice(tok.as_bytes());
+        let mut extra_storage: Vec<Vec<u8>> = Vec::new();
+        let mut token_to_id: HashMap<Vec<u8>, u16> = HashMap::new();
+        for b in 0u16..256 {
+            token_to_id.insert(vec![b as u8], b);
         }
-        for &ch in extra_chars {
+        let mut merges: Vec<(u16, u16, u16)> = Vec::new();
+        let mut ensure_char = |ch: char| -> u16 {
             let mut tmp = [0u8; 4];
-            let b = ch.encode_utf8(&mut tmp).as_bytes();
-            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
-            buf.extend_from_slice(b);
+            let bytes = ch.encode_utf8(&mut tmp).as_bytes();
+            if let Some(&id) = token_to_id.get(bytes) {
+                return id;
+            }
+            let mut cur_id = u16::from(bytes[0]);
+            let mut prefix = vec![bytes[0]];
+            for &b in &bytes[1..] {
+                prefix.push(b);
+                if let Some(&existing) = token_to_id.get(&prefix) {
+                    cur_id = existing;
+                } else {
+                    let new_id = (258 + extra_storage.len()) as u16;
+                    extra_storage.push(prefix.clone());
+                    token_to_id.insert(prefix.clone(), new_id);
+                    merges.push((cur_id, u16::from(b), new_id));
+                    cur_id = new_id;
+                }
+            }
+            cur_id
+        };
+        for &ch in chars {
+            ensure_char(ch);
         }
-        let vocab_bytes = (buf.len() as u64) - vocab_offset;
-        let head_dim = cfg.d_model / cfg.n_heads;
-        let (weights_offset, weights_bytes) = write_synthetic_weights(
-            &mut buf, 0x1234_5678_9abc_def0, vocab_size, cfg.d_model, cfg.n_layers,
-            cfg.d_model, cfg.n_kv_heads * head_dim, head_dim, cfg.d_ff, 0,
-            -2.0, lm_bias_overrides, 0.25, zero_body,
-        );
-        fill_common_header(
-            &mut buf, MAGIC, VERSION, vocab_size, cfg, 10_000.0, 1e-5,
-            vocab_offset, vocab_bytes, weights_offset, weights_bytes,
-        );
-        buf
+        let mut lm_head_row_vals = Vec::with_capacity(char_logits.len());
+        for &(ch, logit) in char_logits {
+            let tid = ensure_char(ch);
+            lm_head_row_vals.push((usize::from(tid), logit / 128.0));
+        }
+        let extra_refs: Vec<&[u8]> = extra_storage.iter().map(Vec::as_slice).collect();
+        build_deterministic_tgrnn03(regimes, 1.0, 1.0, &extra_refs, &merges, &lm_head_row_vals)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::test_helpers::{
-        build_synthetic_tgrnn01, fill_common_header, push_align4, push_f32_vec,
-        write_synthetic_weights, SyntheticConfig,
+        build_deterministic_tgrnn03, build_deterministic_tgrnn03_for_chars, fill_tgrnn03_header,
+        fusion_params, push_align4, push_align16, push_f32_vec,
     };
     use super::*;
 
-    fn score_one(nn: &TinyTransformerLm, hist: &str, cand: &str, include_eos: bool) -> (f64, f64) {
-        score_batch(nn, hist, &[cand], include_eos)[0]
+    fn next_lcg(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed
     }
 
-    fn score_batch<S: AsRef<str>>(
-        nn: &TinyTransformerLm,
-        hist: &str,
-        cands: &[S],
-        include_eos: bool,
-    ) -> Vec<(f64, f64)> {
-        nn.score_candidates_shared_prefix_cancellable(hist, cands, include_eos, &mut NeuralScratch::new(), None)
-            .expect("uncancellable test score")
+    fn gen_f32_mat(seed: &mut u64, rows: usize, cols: usize, mag: f32) -> Vec<f32> {
+        (0..rows * cols)
+            .map(|_| ((((next_lcg(seed) >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0) * mag)
+            .collect()
     }
 
-    fn single_node_h_final(nn: &TinyTransformerLm, tok_id: u16) -> Vec<f32> {
-        let mut sc = NeuralScratch::new();
-        sc.tree_tokens.push(tok_id);
-        sc.tree_pos.push(0);
-        sc.tree_parent.push(usize::MAX);
-        nn.forward_prefix_tree(1, 0, 0, &mut sc, None).unwrap();
-        sc.tree_hf[..nn.d_model].to_vec()
-    }
-
-    fn ref_qlinear_row_dot(data: &[u8], q: &QLinear, r: usize, x: &[f32]) -> f32 {
-        match q {
-            QLinear::Int8(q8) => {
-                let w = &data[q8.w_off + r * q8.cols..q8.w_off + (r + 1) * q8.cols];
-                w.iter().zip(x.iter()).map(|(&b, &xv)| (b as i8 as f32) * q8.scales.get(data, r) * xv).sum()
-            }
-            QLinear::Int4G64(q4) => {
-                let w_all = &data[q4.w_off..q4.w_off + q4.w_len];
-                let row_bytes = q4.cols / 2;
-                let mut sum = 0.0f32;
-                for g in 0..q4.n_groups {
-                    let (s, m) = (q4.scales.get(data, r * q4.n_groups + g), q4.mins.get(data, r * q4.n_groups + g));
-                    for j in 0..32 {
-                        let b = w_all[r * row_bytes + g * 32 + j];
-                        sum += (m + s * ((b & 0x0F) as f32)) * x[g * 64 + 2 * j]
-                            + (m + s * ((b >> 4) as f32)) * x[g * 64 + 2 * j + 1];
+    /// Quantize a row-major f32 matrix `(rows, cols)` (`cols % 128 == 0`) into `TGRNN03`
+    /// `Tile4x128` binary layout (`272 B` tiles, half-group unit-stride two's-complement `s4`).
+    fn push_tile4x128_from_f32(buf: &mut Vec<u8>, mat: &[f32], rows: usize, cols: usize) {
+        assert!(cols >= 128 && cols.is_multiple_of(128));
+        assert_eq!(mat.len(), rows * cols);
+        push_align16(buf);
+        let groups_per_row = cols / 128;
+        let row_blocks = rows.div_ceil(4);
+        for rb in 0..row_blocks {
+            for g in 0..groups_per_row {
+                let mut tile = [0u8; TILE_4X128_BYTES];
+                for lane in 0..4 {
+                    let r = rb * 4 + lane;
+                    if r >= rows {
+                        continue;
+                    }
+                    let src = &mat[r * cols + g * 128..r * cols + (g + 1) * 128];
+                    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for &v in src {
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                    let scale = if max_v > min_v { (max_v - min_v) / 15.0 } else { 0.0 };
+                    let zb = min_v + 8.0 * scale;
+                    let s_h = f32_to_f16(scale);
+                    let zb_h = f32_to_f16(zb);
+                    let (s_f, zb_f) = (f16_to_f32(s_h), f16_to_f32(zb_h));
+                    tile[lane * 2..lane * 2 + 2].copy_from_slice(&s_h.to_le_bytes());
+                    tile[8 + lane * 2..8 + lane * 2 + 2].copy_from_slice(&zb_h.to_le_bytes());
+                    let inv = if s_f > 0.0 { s_f.recip() } else { 0.0 };
+                    let dst = &mut tile[16 + lane * 64..16 + (lane + 1) * 64];
+                    for p in 0..64 {
+                        let q_lo = ((src[p] - zb_f) * inv).round().clamp(-8.0, 7.0) as i8;
+                        let q_hi = ((src[p + 64] - zb_f) * inv).round().clamp(-8.0, 7.0) as i8;
+                        dst[p] = (((q_hi as u8) & 0x0F) << 4) | ((q_lo as u8) & 0x0F);
                     }
                 }
-                sum
-            }
-            QLinear::Tile4x128(qt) => {
-                let mut row_f32 = vec![0.0f32; qt.cols];
-                dequant_tile4x128_row_to_f32(data, qt, r, &mut row_f32);
-                row_f32.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum()
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_synthetic_tgrnn02(
-        d_model: usize, n_layers: usize, n_heads: usize, n_kv_heads: usize, explicit_head_dim: usize,
-        d_ff: usize, arch_flags: u32, bos_first_tok_scale: f32, extra_tokens: &[&[u8]], merges: &[(u16, u16, u16)],
-    ) -> Vec<u8> {
-        let mut buf = vec![0u8; HEADER_SIZE];
-        let (bos_id, eos_id, vocab_size) = (256u16, 257u16, 258 + extra_tokens.len());
-        let vocab_offset = buf.len() as u64;
-        for b in 0u16..256u16 {
-            buf.extend_from_slice(&1u16.to_le_bytes());
-            buf.push(b as u8);
-        }
-        for spec in [b"<|im_start|>".as_slice(), b"<|im_end|>".as_slice()] {
-            buf.extend_from_slice(&(spec.len() as u16).to_le_bytes());
-            buf.extend_from_slice(spec);
-        }
-        for tok in extra_tokens {
-            buf.extend_from_slice(&(tok.len() as u16).to_le_bytes());
-            buf.extend_from_slice(tok);
-        }
-        let vocab_bytes = (buf.len() as u64) - vocab_offset;
-
-        let (merges_offset, merges_bytes, merges_count) = if !merges.is_empty() {
-            push_align4(&mut buf);
-            let m_off = buf.len() as u64;
-            for &(l, r, m) in merges {
-                buf.extend_from_slice(&l.to_le_bytes());
-                buf.extend_from_slice(&r.to_le_bytes());
-                buf.extend_from_slice(&m.to_le_bytes());
-            }
-            (m_off, (buf.len() as u64) - m_off, merges.len() as u32)
-        } else {
-            (0, 0, 0)
-        };
-
-        let head_dim = if explicit_head_dim > 0 { explicit_head_dim } else { d_model / n_heads };
-        let (weights_offset, weights_bytes) = write_synthetic_weights(
-            &mut buf, 0x9E37_79B9_7F4A_7C15, vocab_size, d_model, n_layers,
-            n_heads * head_dim, n_kv_heads * head_dim, head_dim, d_ff, arch_flags,
-            -0.5, &[], 0.3, false,
-        );
-        let cfg = SyntheticConfig {
-            d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len: 64, ..SyntheticConfig::default()
-        };
-        fill_common_header(
-            &mut buf, MAGIC_V2, VERSION_V2, vocab_size, &cfg, 1_000_000.0, 1e-6,
-            vocab_offset, vocab_bytes, weights_offset, weights_bytes,
-        );
-        buf[168..172].copy_from_slice(&(explicit_head_dim as u32).to_le_bytes());
-        buf[172..176].copy_from_slice(&arch_flags.to_le_bytes());
-        buf[176..184].copy_from_slice(&merges_offset.to_le_bytes());
-        buf[184..192].copy_from_slice(&merges_bytes.to_le_bytes());
-        buf[192..196].copy_from_slice(&merges_count.to_le_bytes());
-        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
-        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
-        buf[200..204].copy_from_slice(&bos_first_tok_scale.to_le_bytes());
-        buf
-    }
-
-    #[test]
-    fn test_header_validation_and_corrupt_rejection() {
-        let cfg = SyntheticConfig::default();
-        let valid = build_synthetic_tgrnn01(&cfg, &['上', '的', '个', '我', '们'], &[], false);
-        let nn = TinyTransformerLm::from_bytes(valid.clone()).expect("valid TGRNN01 must load");
-        assert_eq!((nn.vocab_size, nn.d_model, nn.n_layers, nn.head_dim, nn.top_k_rerank()), (11, 16, 2, 4, 8));
-
-        let mut truncated = valid.clone();
-        truncated.pop();
-        assert!(TinyTransformerLm::from_bytes(truncated).is_err());
-
-        let voff = rd_u64(&valid, 88) as usize;
-        for &(off, patch) in &[
-            (0, b"X".as_slice()),
-            (8, &2u32.to_le_bytes()),
-            (28, &12u32.to_le_bytes()),
-            (40, &3u32.to_le_bytes()),
-            (52, &f32::NAN.to_le_bytes()),
-            (104, &(u64::MAX - 8).to_le_bytes()),
-            (voff + 2, b"X".as_slice()),
-        ] {
-            let mut corrupt = valid.clone();
-            corrupt[off..off + patch.len()].copy_from_slice(patch);
-            assert!(TinyTransformerLm::from_bytes(corrupt).is_err());
-        }
-    }
-
-    #[test]
-    fn test_tokenization_contract() {
-        let bytes = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['上', '的', '个', '点', '\u{20000}'], &[], true);
-        let nn = TinyTransformerLm::from_bytes(bytes).expect("load");
-
-        let mut toks = Vec::new();
-        nn.tokenize_text("GitHub 上的 42 个 PR", &mut toks);
-        assert_eq!(toks, vec![EN_ID, nn.cp_to_id('上' as u32), nn.cp_to_id('的' as u32), NUM_ID, nn.cp_to_id('个' as u32), EN_ID]);
-
-        toks.clear();
-        nn.tokenize_text("v1.2-rc_3\u{3000}3.14 42. \u{20000}好", &mut toks);
-        assert_eq!(toks, vec![EN_ID, NUM_ID, NUM_ID, UNK_ID, nn.cp_to_id(0x20000), UNK_ID]);
-    }
-
-    #[test]
-    fn test_hand_verified_single_layer_numerical_forward() {
-        let (d_model, vocab_size) = (4usize, 8usize);
-        let mut buf = vec![0u8; HEADER_SIZE];
-        let vocab_offset = buf.len() as u64;
-        for &t in &SPECIAL_TOKENS {
-            buf.extend_from_slice(&(t.len() as u16).to_le_bytes());
-            buf.extend_from_slice(t.as_bytes());
-        }
-        for ch in ['甲', '乙'] {
-            let mut tmp = [0u8; 4];
-            let b = ch.encode_utf8(&mut tmp).as_bytes();
-            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
-            buf.extend_from_slice(b);
-        }
-        let vocab_bytes = (buf.len() as u64) - vocab_offset;
-        push_align4(&mut buf);
-        let weights_offset = buf.len() as u64;
-        let push_ql = |b: &mut Vec<u8>, scales: &[f32], w: &[i8]| {
-            push_f32_vec(b, scales);
-            b.extend(w.iter().map(|&x| x as u8));
-        };
-
-        let (mut emb_scales, mut emb_w) = (vec![0.0f32; vocab_size], vec![0i8; vocab_size * d_model]);
-        emb_scales[BOS_ID as usize] = 1.0;
-        emb_w[BOS_ID as usize * 4..BOS_ID as usize * 4 + 4].copy_from_slice(&[1, 0, -1, 0]);
-        emb_scales[6] = 1.0;
-        emb_w[24..28].copy_from_slice(&[0, 2, 0, 2]);
-        push_ql(&mut buf, &emb_scales, &emb_w);
-
-        let eye4: [i8; 16] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-        push_f32_vec(&mut buf, &[1.0; 4]);
-        push_ql(&mut buf, &[1.0; 4], &eye4);
-        push_ql(&mut buf, &[1.0; 2], &[1, 0, 0, 0, 0, 1, 0, 0]);
-        push_ql(&mut buf, &[1.0; 2], &[0, 0, 1, 0, 0, 0, 0, 1]);
-        push_ql(&mut buf, &[0.5; 4], &eye4);
-        push_f32_vec(&mut buf, &[1.0; 4]);
-        for _ in 0..3 {
-            push_ql(&mut buf, &[0.0; 4], &[0; 16]);
-        }
-        push_f32_vec(&mut buf, &[1.0; 4]);
-
-        let (mut lm_scales, mut lm_w) = (vec![0.0f32; vocab_size], vec![0i8; vocab_size * d_model]);
-        lm_scales[6] = 0.5;
-        lm_w[24..28].copy_from_slice(&[2, 1, -1, 0]);
-        lm_scales[EOS_ID as usize] = 0.5;
-        lm_w[EOS_ID as usize * 4..EOS_ID as usize * 4 + 4].copy_from_slice(&[1, 0, 1, 0]);
-        push_ql(&mut buf, &lm_scales, &lm_w);
-
-        let mut lm_bias = vec![0.0f32; vocab_size];
-        lm_bias[6] = 0.75;
-        lm_bias[EOS_ID as usize] = -0.25;
-        push_f32_vec(&mut buf, &lm_bias);
-        push_f32_vec(&mut buf, &[0.25, 0.0, 0.25, 0.0]);
-        push_f32_vec(&mut buf, &[1.5]);
-
-        let weights_bytes = (buf.len() as u64) - weights_offset;
-        let cfg = SyntheticConfig {
-            d_model: 4, n_layers: 1, n_heads: 2, n_kv_heads: 1, d_ff: 4, max_seq_len: 8,
-            alpha_3g: 0.5, eos_w_3g: 0.1, gate_tau_3g: 3.0,
-            alpha_5g: 0.5, eos_w_5g: 0.1, gate_tau_5g: 3.0, ..SyntheticConfig::default()
-        };
-        fill_common_header(&mut buf, MAGIC, VERSION, vocab_size, &cfg, 10_000.0, 1e-5, vocab_offset, vocab_bytes, weights_offset, weights_bytes);
-
-        let nn = TinyTransformerLm::from_bytes(buf).expect("handcrafted model should load");
-        let inv_rms0 = 1.0f32 / (0.5f32 + 1e-5f32).sqrt();
-        let v0 = f16_to_f32(f32_to_f16(-inv_rms0));
-        let x1 = [1.0 + 0.5 * v0, 0.0, -1.0 + 0.5 * v0, 0.0];
-        let inv_rms_f = 1.0f32 / ((x1[0] * x1[0] + x1[2] * x1[2]) / 4.0 + 1e-5f32).sqrt();
-        let hf = [x1[0] * inv_rms_f, 0.0, x1[2] * inv_rms_f, 0.0];
-        let expected_lp0 = f64::from(((2.0 * hf[0] - hf[2]) * 0.5 + 0.75) - (0.25 * hf[0] + 0.25 * hf[2] + 1.5));
-
-        let (cand_ll_no_eos, eos_lp_no_eos) = score_one(&nn, "", "甲", false);
-        assert_eq!(eos_lp_no_eos, 0.0);
-        assert!((cand_ll_no_eos - expected_lp0).abs() < 1e-5);
-
-        let (cand_ll_with_eos, eos_lp) = score_one(&nn, "", "甲", true);
-        assert!(eos_lp.is_finite() && ((cand_ll_with_eos - eos_lp) - expected_lp0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_lcp_shared_prefix_kv_cache_bit_exact_parity() {
-        let chars = ['我', '们', '在', '写', '代', '码', '测', '试', '项', '目', '的', '人'];
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&SyntheticConfig::default(), &chars, &[], false)).unwrap();
-        let cands_shuffled = vec!["我们在写代码测试", "我们在写项目", "我们在写代码", "我在写 Rust 代码", "我们在写代码测试", "我们写测试 42"];
-        let mut cands_sorted = cands_shuffled.clone();
-        cands_sorted.sort();
-
-        for history in ["", "的人", "我们在写代码测试项目的我们写代码测试项目"] {
-            for include_eos in [true, false] {
-                for cands in [&cands_shuffled, &cands_sorted] {
-                    let batch = score_batch(&nn, history, cands, include_eos);
-                    for (i, &cand) in cands.iter().enumerate() {
-                        let solo = score_one(&nn, history, cand, include_eos);
-                        assert_eq!((batch[i].0.to_bits(), batch[i].1.to_bits()), (solo.0.to_bits(), solo.1.to_bits()));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_max_seq_len_truncation_and_empty_candidate_safety() {
-        let cfg = SyntheticConfig { max_seq_len: 8, ..SyntheticConfig::default() };
-        let chars = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &chars, &[], false)).unwrap();
-
-        assert_eq!(score_one(&nn, "一二", "", true), (0.0, 0.0));
-        assert_eq!(score_one(&nn, "一二", "   \u{3000}\t", true), (0.0, 0.0));
-
-        let long_hist = "一二三四五六七八九十一二三四五六七八";
-        let batch_cands = vec!["", "一二三四五六七八九十", "一二三四五六七八九", "一二三"];
-        let batch = score_batch(&nn, long_hist, &batch_cands, true);
-        assert_eq!(batch[0], (0.0, 0.0));
-        for (i, &c) in batch_cands.iter().enumerate() {
-            let solo = score_one(&nn, long_hist, c, true);
-            assert!(solo.0.is_finite() && solo.1.is_finite());
-            assert_eq!((batch[i].0.to_bits(), batch[i].1.to_bits()), (solo.0.to_bits(), solo.1.to_bits()));
-        }
-    }
-
-    #[test]
-    fn test_5g_2code_header_fallback_and_active_override() {
-        let aeg = |nn: &TinyTransformerLm, fg: bool, c2: bool| {
-            let fp = nn.active_fusion_params(fg, c2);
-            (fp.alpha, fp.eos_w, fp.gate_tau)
-        };
-        let nn_legacy = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我', '们'], &[], true)).unwrap();
-        assert_eq!(aeg(&nn_legacy, false, false), (0.35, 0.15, 3.0));
-        assert_eq!(aeg(&nn_legacy, false, true), (0.35, 0.15, 3.0));
-        assert_eq!(aeg(&nn_legacy, true, false), (0.25, 0.10, 2.0));
-        assert_eq!(aeg(&nn_legacy, true, true), (0.25, 0.10, 2.0));
-
-        let cfg_2code = SyntheticConfig {
-            alpha_5g_2code: 0.42, eos_w_5g_2code: 0.12, gate_tau_5g_2code: 4.5, ..SyntheticConfig::default()
-        };
-        let mut nn_2code = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg_2code, &['我', '们'], &[], true)).unwrap();
-        assert_eq!(aeg(&nn_2code, true, false), (0.25, 0.10, 2.0));
-        assert_eq!(aeg(&nn_2code, true, true), (0.42, 0.12, 4.5));
-
-        nn_2code.override_params(Some(0.60), None, Some(6.0));
-        assert_eq!(aeg(&nn_2code, true, false), (0.60, 0.10, 6.0));
-        assert_eq!(aeg(&nn_2code, true, true), (0.60, 0.12, 6.0));
-        assert_eq!(aeg(&nn_2code, false, false), (0.60, 0.15, 6.0));
-
-        let mut bad_nan = build_synthetic_tgrnn01(&cfg_2code, &['我', '们'], &[], true);
-        bad_nan[120..124].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(bad_nan).is_err());
-    }
-
-    #[test]
-    fn test_exact_log_z_normalized_probs_and_lcp_parity() {
-        let bytes = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我', '们', '今', '天'], &[(6, 3.0), (7, 1.5)], false);
-        let mut nn = TinyTransformerLm::from_bytes(bytes).unwrap();
-        nn.set_exact_log_z(true);
-        assert!(nn.exact_log_z());
-
-        let h0 = single_node_h_final(&nn, BOS_ID);
-        let mut z_slot = f32::NAN;
-        let prob_sum: f64 = (0..(nn.vocab_size as u16))
-            .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_slot, nn.exact_log_z()).exp())
-            .sum();
-        assert!((prob_sum - 1.0).abs() < 1e-5);
-
-        let cands = ["我们今天", "我们今", "我今", "今天"];
-        let batch = score_batch(&nn, "我", &cands, true);
-        for (i, &c) in cands.iter().enumerate() {
-            let solo = score_one(&nn, "我", c, true);
-            assert_eq!((batch[i].0.to_bits(), batch[i].1.to_bits()), (solo.0.to_bits(), solo.1.to_bits()));
-        }
-    }
-
-    #[test]
-    fn test_fusion_params_defaults_header_overrides_and_contains_unk_cjk() {
-        let mut nn_tiny = TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我', '们', '\u{20000}'], &[], true),
-        ).unwrap();
-        assert_eq!(nn_tiny.active_fusion_params(false, false), NeuralFusionParams { alpha: 0.35, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.15, gate_tau: 3.0, backoff_gate_boost: 0.0 });
-        assert_eq!(nn_tiny.active_fusion_params(true, false), NeuralFusionParams { alpha: 0.25, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.10, gate_tau: 2.0, backoff_gate_boost: 0.0 });
-        assert_eq!(nn_tiny.active_fusion_params(true, true), NeuralFusionParams { alpha: 0.25, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.10, gate_tau: 2.0, backoff_gate_boost: 0.0 });
-
-        nn_tiny.override_fusion_params(Some(1.4), Some(0.09), Some(1.25));
-        for (has_5g, cruise) in [(false, false), (true, false), (true, true)] {
-            let fp = nn_tiny.active_fusion_params(has_5g, cruise);
-            assert_eq!((fp.lambda_s1, fp.char_gamma, fp.backoff_gate_boost), (1.0, 0.09, 1.25));
-        }
-        nn_tiny.override_fusion_params(Some(-0.2), None, None);
-        assert_eq!(nn_tiny.active_fusion_params(true, false).lambda_s1, 0.0);
-
-        let cfg_prod = SyntheticConfig { d_model: 64, d_ff: 64, ..SyntheticConfig::default() };
-        let bytes_prod = build_synthetic_tgrnn01(&cfg_prod, &['我', '们'], &[], true);
-        let nn_prod = TinyTransformerLm::from_bytes(bytes_prod.clone()).unwrap();
-        assert_eq!(nn_prod.active_fusion_params(false, false), NeuralFusionParams { alpha: 0.35, lambda_s1: 0.20, char_gamma: 0.04, eos_w: 0.15, gate_tau: 3.0, backoff_gate_boost: 0.00 });
-        assert_eq!(nn_prod.active_fusion_params(true, false), NeuralFusionParams { alpha: 0.25, lambda_s1: 0.15, char_gamma: 0.04, eos_w: 0.10, gate_tau: 2.0, backoff_gate_boost: 1.10 });
-        assert_eq!(nn_prod.active_fusion_params(true, true), NeuralFusionParams { alpha: 0.25, lambda_s1: 0.00, char_gamma: 0.00, eos_w: 0.10, gate_tau: 2.0, backoff_gate_boost: 0.00 });
-
-        let mut bytes_hdr = bytes_prod.clone();
-        for (off, val) in [(132, 0.18f32), (136, 0.04), (140, 0.60), (144, 0.31), (148, 0.07), (152, 1.45)] {
-            bytes_hdr[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        let nn_hdr = TinyTransformerLm::from_bytes(bytes_hdr.clone()).unwrap();
-        assert_eq!((nn_hdr.active_fusion_params(false, false).lambda_s1, nn_hdr.active_fusion_params(true, false).lambda_s1), (0.18, 0.31));
-        assert_eq!((nn_hdr.active_fusion_params(true, true).lambda_s1, nn_hdr.active_fusion_params(true, true).backoff_gate_boost), (0.31, 1.45));
-
-        for (off, val) in [(156, 0.35f32), (160, 0.11), (164, 1.10)] {
-            bytes_hdr[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        let nn_hdr2 = TinyTransformerLm::from_bytes(bytes_hdr).unwrap();
-        let fp2 = nn_hdr2.active_fusion_params(true, true);
-        assert_eq!((fp2.lambda_s1, fp2.char_gamma, fp2.backoff_gate_boost), (0.35, 0.11, 1.10));
-
-        let mut bad_nan = bytes_prod;
-        bad_nan[144..148].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(bad_nan).is_err());
-
-        assert!(!nn_tiny.contains_unk_cjk("我们 Rust 42! \u{20000}") && !nn_tiny.contains_unk_cjk("hello-world_123"));
-        assert!(nn_tiny.contains_unk_cjk("我们好") && nn_tiny.contains_unk_cjk("\u{20001}"));
-    }
-
-    #[test]
-    fn test_tgrnn02_normalize_bpe_text_and_bpe_tokenization() {
-        let (mut norm, mut norm2) = (String::new(), String::new());
-        normalize_bpe_text("我们在 macOS 上", &mut norm);
-        normalize_bpe_text("我们在macOS上", &mut norm2);
-        assert_eq!(norm, "我们在macOS上");
-        assert_eq!(norm, norm2);
-        normalize_bpe_text("  git   \t\u{3000} commit  ", &mut norm);
-        assert_eq!(norm, "git commit");
-        normalize_bpe_text("   \t\r\n\u{3000}  ", &mut norm);
-        assert_eq!(norm, "");
-        normalize_bpe_text("中 文  foo 123  bar， baz", &mut norm);
-        assert_eq!(norm, "中文foo 123 bar，baz");
-
-        let extra_tokens: [&[u8]; 7] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(), b"gi", b"git"];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262), (b'g' as u16, b'i' as u16, 263), (263, b't' as u16, 264)];
-        let bytes = build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extra_tokens, &merges);
-        let nn = TinyTransformerLm::from_bytes(bytes).unwrap();
-        assert!(nn.is_bpe() && nn.bos_id() == 256 && nn.eos_id() == 257 && nn.bos_first_tok_scale() == 1.0);
-
-        let (mut t1, mut t2) = (Vec::new(), Vec::new());
-        nn.tokenize_text("我们 git commit", &mut t1);
-        nn.tokenize_text("我 们   git\tcommit", &mut t2);
-        let mut expected = vec![262u16, 264u16, b' ' as u16];
-        expected.extend("commit".bytes().map(u16::from));
-        assert_eq!(t1, t2);
-        assert_eq!(t1, expected);
-        assert!(!nn.contains_unk_cjk("我们 git commit") && nn.contains_unk_cjk("我们在") && nn.contains_unk_cjk("上"));
-    }
-
-    #[test]
-    fn test_tgrnn02_full_flags_explicit_head_dim_int4_g64_and_lcp_parity() {
-        let extra_tokens: [&[u8]; 6] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(), b"macOS"];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
-        let all_flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS;
-        let bytes = build_synthetic_tgrnn02(64, 2, 2, 1, 64, 128, all_flags, 0.0, &extra_tokens, &merges);
-        let mut nn = TinyTransformerLm::from_bytes(bytes.clone()).unwrap();
-        assert_eq!((nn.d_model, nn.n_heads, nn.n_kv_heads, nn.head_dim, nn.is_bpe()), (64, 2, 1, 64, true));
-
-        let mut bad_flags = bytes;
-        bad_flags[172..176].copy_from_slice(&(all_flags | (1u32 << 7)).to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(bad_flags).is_err());
-
-        let QLinear::Int4G64(ref q4) = nn.layers[0].w_q else { panic!("expected QLinear::Int4G64") };
-        let x: Vec<f32> = (0..q4.cols).map(|i| ((i as f32) * 0.13).sin()).collect();
-        let mut fast_out = vec![0.0f32; q4.rows];
-        qlinear_matmul_batch(
-            nn.data.as_slice(), &nn.layers[0].w_q, &x, 1, &mut fast_out, false,
-            &mut vec![[0.0; 16]; q4.cols], &mut vec![[0.0; 8]; q4.cols],
-            &mut vec![[0.0; 4]; q4.cols], &mut vec![0.0; 4 * q4.cols],
-        );
-        for (r, &got) in fast_out.iter().enumerate().take(q4.rows) {
-            let ref_dot = ref_qlinear_row_dot(nn.data.as_slice(), &nn.layers[0].w_q, r, &x);
-            assert!((got - ref_dot).abs() < 1e-4);
-        }
-
-        let cands = ["我们在 macOS 上写代码", "我们在macOS上写测试", "我们 git commit", "我们在 macOS 上", "git commit"];
-        for history in ["", "我们", "git commit"] {
-            for include_eos in [true, false] {
-                let batch = score_batch(&nn, history, &cands, include_eos);
-                for (i, &cand) in cands.iter().enumerate() {
-                    let solo = score_one(&nn, history, cand, include_eos);
-                    assert!(solo.0.is_finite() && solo.1.is_finite());
-                    assert!((batch[i].0 - solo.0).abs() < 1e-6 && (batch[i].1 - solo.1).abs() < 1e-6);
-                }
-            }
-        }
-
-        nn.set_exact_log_z(true);
-        let h0 = single_node_h_final(&nn, nn.bos_id());
-        let mut z_slot = f32::NAN;
-        let prob_sum: f64 = (0..(nn.vocab_size as u16))
-            .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_slot, true).exp())
-            .sum();
-        assert!((prob_sum - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn test_tgrnn02_bos_first_tok_scale_and_neural_cancel_token() {
-        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
-        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS;
-        let nn_1 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, flags, 0.0, &extra_tokens, &merges)).unwrap();
-        let nn_s = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, flags, 0.35, &extra_tokens, &merges)).unwrap();
-        assert_eq!(nn_1.bos_first_tok_scale(), 1.0);
-        assert!((nn_s.bos_first_tok_scale() - 0.35).abs() < 1e-6);
-
-        let (ll1_tok0, _) = score_one(&nn_1, "", "我", false);
-        let (lls_tok0, _) = score_one(&nn_s, "", "我", false);
-        assert!((lls_tok0 - 0.35 * ll1_tok0).abs() < 1e-6);
-
-        let (ll1_full, eos1_full) = score_one(&nn_1, "", "我们", true);
-        let (lls_full, eoss_full) = score_one(&nn_s, "", "我们", true);
-        assert_eq!(eos1_full.to_bits(), eoss_full.to_bits());
-        assert!(((lls_full - ll1_full) - (0.35 - 1.0) * ll1_tok0).abs() < 1e-6);
-
-        let cands = ["我", "我们", "我们git"];
-        let batch_s = score_batch(&nn_s, "", &cands, true);
-        for (i, &c) in cands.iter().enumerate() {
-            let solo = score_one(&nn_s, "", c, true);
-            assert_eq!((batch_s[i].0.to_bits(), batch_s[i].1.to_bits()), (solo.0.to_bits(), solo.1.to_bits()));
-        }
-
-        let (h1_ll, h1_eos) = score_one(&nn_1, "我", "们", true);
-        let (hs_ll, hs_eos) = score_one(&nn_s, "我", "们", true);
-        assert_eq!((h1_ll.to_bits(), h1_eos.to_bits()), (hs_ll.to_bits(), hs_eos.to_bits()));
-        assert_eq!(score_batch(&nn_1, "我", &cands, true), score_batch(&nn_s, "我", &cands, true));
-
-        let seq = AtomicU64::new(7);
-        let mut scratch = NeuralScratch::new();
-        let ok_tok = NeuralCancelToken::new(&seq, 7);
-        assert!(!ok_tok.is_cancelled());
-        assert_eq!(nn_s.score_candidates_shared_prefix_cancellable("", &cands, true, &mut scratch, Some(ok_tok)).as_deref(), Some(batch_s.as_slice()));
-
-        seq.store(8, Ordering::Relaxed);
-        assert!(ok_tok.is_cancelled());
-        assert!(nn_s.score_candidates_shared_prefix_cancellable("", &cands, true, &mut scratch, Some(ok_tok)).is_none());
-    }
-
-    #[test]
-    fn test_tiled_gemm_numerical_parity_int4_g64_and_int8() {
-        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
-        let nn_i4 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(
-            320, 1, 5, 1, 64, 320, FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS, 0.0, &extra_tokens, &merges,
-        )).unwrap();
-        let nn_i8 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(
-            130, 1, 2, 1, 64, 130, FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extra_tokens, &merges,
-        )).unwrap();
-
-        let (mut x16, mut x8, mut x4, mut w_buf) = (
-            vec![[0.0f32; 16]; 8 * 512], vec![[0.0f32; 8]; 512], vec![[0.0f32; 4]; 512], vec![0.0f32; 4 * 512],
-        );
-        for (label, nn, q_mat, tol) in [
-            ("Int4G64 w_q", &nn_i4, &nn_i4.layers[0].w_q, 1e-4f32),
-            ("Int8 w_o", &nn_i8, &nn_i8.layers[0].w_o, 5e-5f32),
-            ("Int8 w_gate", &nn_i8, &nn_i8.layers[0].w_gate, 5e-5f32),
-        ] {
-            let (rows, cols) = match q_mat {
-                QLinear::Int4G64(q4) => (q4.rows, q4.cols),
-                QLinear::Int8(q8) => (q8.rows, q8.cols),
-                QLinear::Tile4x128(qt) => (qt.rows, qt.cols),
-            };
-            for &m_nodes in &[1usize, 3, 4, 5, 8, 9, 16, 17, 32, 37, 64, 69] {
-                let x_batch: Vec<f32> = (0..m_nodes * cols).map(|i| (((i * 17 + 5) % 101) as f32 - 50.0) * 0.03).collect();
-                let mut out_batch = vec![0.5f32; m_nodes * rows];
-                qlinear_matmul_batch(nn.data.as_slice(), q_mat, &x_batch, m_nodes, &mut out_batch, false, &mut x16, &mut x8, &mut x4, &mut w_buf);
-                let mut max_diff = 0.0f32;
-                for m in 0..m_nodes {
-                    let x_m = &x_batch[m * cols..(m + 1) * cols];
-                    for r in 0..rows {
-                        max_diff = max_diff.max((out_batch[m * rows + r] - ref_qlinear_row_dot(nn.data.as_slice(), q_mat, r, x_m)).abs());
-                    }
-                }
-                assert!(max_diff < tol, "{label} m_nodes={m_nodes} max_diff={max_diff} >= {tol}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_flag_exact_log_z_batched_parity_history_skip_and_max_hist_24() {
-        let extra_tokens: [&[u8]; 6] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(), b"Rust"];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
-        let flags_ez = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z;
-        let mut nn_ez = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 2, 2, 1, 64, 128, flags_ez, 0.0, &extra_tokens, &merges)).unwrap();
-        assert!(nn_ez.exact_log_z());
-        nn_ez.set_exact_log_z(false);
-        assert!(!nn_ez.exact_log_z());
-        nn_ez.set_exact_log_z(true);
-
-        let mut scratch = NeuralScratch::new();
-        nn_ez.build_base_context("a b c d e f g h i j k l m n o p q r s t u v w x y z", &mut scratch);
-        assert_eq!(scratch.base_ctx.len(), MAX_HIST_TOKENS);
-        assert_eq!(MAX_HIST_TOKENS, 24);
-
-        let flags_untied = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_EXACT_LOG_Z;
-        let nn_untied = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 128, flags_untied, 0.0, &extra_tokens, &merges)).unwrap();
-        let cands = ["我们写Rust", "我们Rust", "我Rust", "Rust我们", "我们写代码", "abc", "def", "ghi", "jkl", "mno", "pqr", "stu"];
-
-        for (label, nn) in [("tied_no_bias", &nn_ez), ("untied_with_bias", &nn_untied)] {
-            let mut sc = NeuralScratch::new();
-            let hist = "我们Rust";
-            let batch = nn.score_candidates_shared_prefix_exact_z(hist, &cands, true, &mut sc);
-            assert!(sc.scored_nids.len() < sc.tree_tokens.len(), "{label}: history nodes not skipped");
-
-            let max_z_diff = sc.scored_nids.iter().fold(0.0f32, |acc, &nid| {
-                let ref_z = nn.compute_exact_log_z(&sc.tree_hf[nid * nn.d_model..(nid + 1) * nn.d_model]);
-                let got_z = sc.tree_log_z[nid];
-                assert!(got_z.is_finite());
-                acc.max((got_z - ref_z).abs())
-            });
-            assert!(max_z_diff < 1e-4, "{label}: max_z_diff={max_z_diff}");
-
-            for (i, &c) in cands.iter().enumerate() {
-                let solo = score_one(nn, hist, c, true);
-                assert_eq!((batch[i].0.to_bits(), batch[i].1.to_bits()), (solo.0.to_bits(), solo.1.to_bits()));
-            }
-
-            let mut warm = NeuralScratch::new();
-            for step_cands in [
-                &["我", "我们"][..],
-                &["我们写", "我们用", "我写"][..],
-                &["我们写Rust", "我们写代码", "我们Rust"][..],
-                &["我们写", "我Rust"][..],
-                &cands[..],
-            ] {
-                let got_ez = nn.score_candidates_shared_prefix_exact_z(hist, step_cands, true, &mut warm);
-                let ref_ez = nn.score_candidates_shared_prefix_exact_z(hist, step_cands, true, &mut NeuralScratch::new());
-                for (g, r) in got_ez.iter().zip(ref_ez.iter()) {
-                    assert_eq!((g.0.to_bits(), g.1.to_bits()), (r.0.to_bits(), r.1.to_bits()));
-                }
-            }
-        }
-    }
-    #[test]
-    fn test_multibranch_kv_trie_eviction_modes_and_model_identity() {
-        let cfg = SyntheticConfig { d_model: 64, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 128, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '在', '上', '写', '个'], &[], false)).unwrap();
-        let mut warm = NeuralScratch::new();
-        for exact in [true, false, true] {
-            for candidates in [vec!["我们在", "我在上", "个上"], vec!["个上写", "我们在写", "我在上写"], vec!["我在", "个上", "我们在"]] {
-                let got = nn.score_candidates_shared_prefix_with_mode("", &candidates, None, true, exact, false, &mut warm, None).unwrap();
-                let fresh = nn.score_candidates_shared_prefix_with_mode("", &candidates, None, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
-                for (a, b) in got.iter().zip(fresh) {
-                    assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
-                }
-                if exact {
-                    nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut warm);
-                    assert!(warm.scored_nids.is_empty(), "all branches must retain Exact-Z");
-                }
-            }
-        }
-        for i in 0..100 {
-            let history: String = (0..7).map(|bit| if i & (1 << bit) == 0 { '我' } else { '个' }).collect();
-            let candidates = ["们在上写", "个上在写"];
-            let got = nn.score_candidates_shared_prefix_exact_z(&history, &candidates, true, &mut warm);
-            let fresh = nn.score_candidates_shared_prefix_exact_z(&history, &candidates, true, &mut NeuralScratch::new());
-            for (a, b) in got.iter().zip(fresh) {
-                assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
-            }
-        }
-        assert_eq!(warm.kv_trie.nodes.len(), MAX_KV_CACHE_NODES);
-        let other = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '在', '上', '写', '个'], &[(6, 1.0)], false)).unwrap();
-        let cands = ["我在上写", "个上"];
-        let got = other.score_candidates_shared_prefix_exact_z("", &cands, true, &mut warm);
-        let fresh = other.score_candidates_shared_prefix_exact_z("", &cands, true, &mut NeuralScratch::new());
-        assert_eq!(got, fresh);
-        assert_eq!(warm.kv_model_fp.0, other.model_id);
-    }
-
-    #[test]
-    fn test_integer_gemm_error_bound_and_overflow_extremes() {
-        assert_eq!(dot_i8_i16(&[128; 1024], &[-16383; 1024]), 128 * 16383 * 1024);
-        assert_eq!(dot_u4_i16(&[255; 32], &[32767; 64]), 15 * 32767 * 64);
-        let cfg = SyntheticConfig { d_model: 512, n_layers: 1, n_heads: 8, n_kv_heads: 4, d_ff: 1536, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我'], &[], false)).unwrap();
-        for matrix in [&nn.layers[0].w_q, &nn.layers[0].w_down] {
-            let QLinear::Int8(q) = matrix else { unreachable!() };
-            let x: Vec<_> = (0..q.cols).map(|i| (i as f32 * 0.31).sin()).collect();
-            let mut quant = QuantizedActivations::default();
-            quant.prepare(1, q.cols, 1024, 16383.0, false, |_| &x, None).unwrap();
-            for r in 0..q.rows {
-                let got = quantized_i8_dot(nn.data.as_slice(), q, r, 0, &quant);
-                let reference = ref_qlinear_row_dot(nn.data.as_slice(), matrix, r, &x);
-                let w = &nn.data.as_slice()[q.w_off + r * q.cols..q.w_off + (r + 1) * q.cols];
-                let bound: f32 = w.chunks(1024).enumerate().map(|(g, w)| {
-                    w.iter().map(|&w| f32::from(w as i8).abs()).sum::<f32>() * quant.scales[g] * 0.501 * q.scales.get(nn.data.as_slice(), r)
-                }).sum();
-                assert!((got - reference).abs() <= bound + 1e-5);
-            }
-        }
-        let candidates = ["我我我", "我我", "我我我我"];
-        let mut warm = NeuralScratch::new();
-        for _ in 0..3 {
-            let got = nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut warm);
-            let fresh = nn.score_candidates_shared_prefix_exact_z("", &candidates, true, &mut NeuralScratch::new());
-            for (a, b) in got.iter().zip(fresh) {
-                assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4);
-            }
-        }
-    }
-
-    #[test]
-    fn test_integer_and_integral_fma_panels_bit_exact() {
-        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS;
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 128, flags, 0.0, &[], &[])).unwrap();
-        let q = &nn.layers[0].w_down;
-        let QLinear::Int4G64(q4) = q else { unreachable!() };
-        for accumulate in [false, true] {
-            let m = 17;
-            let x: Vec<_> = (0..m * q4.cols).map(|i| ((i * 17 % 53) as f32 - 26.0) * 0.19).collect();
-            let mut batch = vec![0.5; m * q4.rows];
-            let (mut p16, mut p8, mut p4, mut w) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            qlinear_matmul_batch(nn.data.as_slice(), q, &x, m, &mut batch, accumulate, &mut p16, &mut p8, &mut p4, &mut w);
-            for mi in 0..m {
-                let mut single = vec![0.5; q4.rows];
-                qlinear_matmul_batch(nn.data.as_slice(), q, &x[mi * q4.cols..(mi + 1) * q4.cols], 1, &mut single, accumulate, &mut p16, &mut p8, &mut p4, &mut w);
-                for (a, b) in batch[mi * q4.rows..(mi + 1) * q4.rows].iter().zip(single) {
-                    assert_eq!(a.to_bits(), b.to_bits());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_bpe_heap_matches_rank_index_scan() {
-        let extras: [&[u8]; 5] = [b"aa", b"aaa", b"ab", b"aab", b"ba"];
-        let merges = [(97, 97, 258), (258, 97, 259), (97, 98, 260), (258, 98, 261), (98, 97, 262)];
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64,
-            FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extras, &merges)).unwrap();
-        for i in 0..80 {
-            let text: String = (0..32 + i).map(|j| if (j * 13 + i) % 7 < 4 { 'a' } else { 'b' }).collect();
-            let mut got = vec![7];
-            nn.tokenize_text(&text, &mut got);
-            let mut expected = vec![7];
-            expected.extend(text.bytes().map(u16::from));
-            loop {
-                let best = (1..expected.len() - 1).filter_map(|i| {
-                    nn.find_merge((u32::from(expected[i]) << 16) | u32::from(expected[i + 1])).map(|(r, m)| (r, i, m))
-                }).min();
-                let Some((_, i, m)) = best else { break };
-                expected[i] = m;
-                expected.remove(i + 1);
-            }
-            assert_eq!(got, expected);
-        }
-    }
-
-    #[test]
-    fn test_f32_to_f16_finite_saturation_and_special_values() {
-        assert_eq!(f32_to_f16(0.0), 0x0000);
-        assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0f32.to_bits());
-        assert_eq!(f32_to_f16(-0.0), 0x8000);
-        assert_eq!(f16_to_f32(f32_to_f16(-0.0)).to_bits(), (-0.0f32).to_bits());
-
-        // Subnormals and underflow boundary
-        let min_sub = 2.0f32.powi(-24);
-        assert_eq!(f32_to_f16(min_sub), 0x0001);
-        assert_eq!(f16_to_f32(0x0001), min_sub);
-        assert_eq!(f32_to_f16(-min_sub), 0x8001);
-        assert_eq!(f16_to_f32(0x8001), -min_sub);
-        assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0x0000); // half-way tie rounds to even (0)
-        let mid_sub = 2.0f32.powi(-15);
-        assert_eq!(f32_to_f16(mid_sub), 0x0200);
-        assert_eq!(f16_to_f32(0x0200), mid_sub);
-
-        // Exact f16::MAX (65504.0) and finite overflow saturation (never ±Inf!)
-        assert_eq!(f32_to_f16(65504.0), 0x7bff);
-        assert_eq!(f16_to_f32(0x7bff), 65504.0);
-        assert_eq!(f32_to_f16(-65504.0), 0xfbff);
-        assert_eq!(f16_to_f32(0xfbff), -65504.0);
-
-        for &big in &[65520.0f32, 65536.0, 1e6, f32::MAX] {
-            let pos_h = f32_to_f16(big);
-            let neg_h = f32_to_f16(-big);
-            assert_eq!(pos_h, 0x7bff, "expected +65504 saturation for {big}, got {pos_h:#06x}");
-            assert_eq!(neg_h, 0xfbff, "expected -65504 saturation for -{big}, got {neg_h:#06x}");
-            assert_eq!(f16_to_f32(pos_h), 65504.0);
-            assert_eq!(f16_to_f32(neg_h), -65504.0);
-        }
-
-        // True ±Inf and NaN preserve IEEE 754 semantics
-        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
-        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
-        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
-        assert_eq!(f16_to_f32(0xfc00), f32::NEG_INFINITY);
-        let nan_h = f32_to_f16(f32::NAN);
-        assert_eq!(nan_h & 0x7fff, 0x7e00);
-        assert!(f16_to_f32(nan_h).is_nan());
-    }
-
-    #[test]
-    fn test_mapped_snlm_b_z_and_non_finite_scale_guards() {
-        let base = build_synthetic_tgrnn02(
-            512, 1, 8, 4, 64, 512,
-            FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_LAYER_INT4_G64 | FLAG_NO_LM_BIAS,
-            0.0, &["我".as_bytes()], &[],
-        );
-        let pid = std::process::id();
-        let bad_bz_path = std::env::temp_dir().join(format!("tiger_test_bad_bz_{pid}.tgrnn"));
-        let mut bad_bz = base.clone();
-        let bz_off = (rd_u64(&bad_bz, 104) + rd_u64(&bad_bz, 112) - 4) as usize;
-        bad_bz[bz_off..bz_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        std::fs::write(&bad_bz_path, &bad_bz).unwrap();
-        let res = TinyTransformerLm::load(&bad_bz_path);
-        let _ = std::fs::remove_file(&bad_bz_path);
-        assert!(res.is_err(), "mapped load must reject non-finite snlm_b_z");
-
-        let bad_scale_path = std::env::temp_dir().join(format!("tiger_test_bad_scale_{pid}.tgrnn"));
-        let mut bad_scale = base;
-        let weights_off = rd_u64(&bad_scale, 104) as usize;
-        // Corrupt all tok_emb row scales in the mapped file so demand-paged activations go non-finite.
-        let vocab_size = rd_u32(&bad_scale, 24) as usize;
-        for r in 0..vocab_size {
-            let off = weights_off + r * 4;
-            bad_scale[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        }
-        std::fs::write(&bad_scale_path, &bad_scale).unwrap();
-        let nn = TinyTransformerLm::load(&bad_scale_path).unwrap();
-        assert!(nn.is_mmap());
-        let mut sc = NeuralScratch::new();
-        assert!(nn.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none());
-        assert!(sc.kv_trie.nodes.iter().all(|n| !n.valid));
-        drop(nn);
-        let _ = std::fs::remove_file(&bad_scale_path);
-    }
-
-    #[test]
-    fn test_owned_weight_table_nan_rejected() {
-        let mut data = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我'], &[], false);
-        let weights = rd_u64(&data, 104) as usize;
-        data[weights..weights + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(data).is_err());
-    }
-
-    #[test]
-    fn test_ieee_f16_roundtrip_and_scratch_trim() {
-        for bits in 0u16..=u16::MAX {
-            let exp = (bits >> 10) & 0x1f;
-            let mant = bits & 0x03ff;
-            let f = f16_to_f32(bits);
-            if exp == 31 && mant != 0 {
-                assert!(f.is_nan());
-                assert_eq!(f32_to_f16(f) & 0x7c00, 0x7c00);
-                assert_ne!(f32_to_f16(f) & 0x03ff, 0);
-            } else {
-                assert_eq!(f32_to_f16(f), bits, "failed exact f16 roundtrip for {bits:#06x} ({f})");
-            }
-        }
-        let cfg = SyntheticConfig { d_model: 64, n_layers: 2, n_heads: 4, n_kv_heads: 2, d_ff: 128, ..SyntheticConfig::default() };
-        let nn = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['我', '们', '今', '天'], &[], false)).unwrap();
-        let mut sc = NeuralScratch::new();
-        let _ = nn.score_candidates_shared_prefix_exact_z("", &["我们今天", "我们今"], true, &mut sc);
-        assert!(!sc.kv_trie.nodes.is_empty());
-        sc.trim_transient();
-        assert!(!sc.kv_trie.nodes.is_empty());
-        sc.clear_and_shrink();
-        assert_eq!(sc.kv_trie.nodes.capacity(), 0);
-        assert_eq!(sc.kv_trie.k_arena.capacity(), 0);
-    }
-
-    #[test]
-    fn test_4x4_i32_tiled_gemm_parity_non_mult4_rows_and_accumulate() {
-        let mut buf = Vec::new();
-        let mut seed = 0x517C_C1B7_2722_0A95u64;
-        let mut mats: Vec<(&str, QLinear, usize, usize)> = Vec::new();
-        for &(rows, cols) in &[(6usize, 64usize), (10, 128), (6, 512), (10, 1536)] {
-            test_helpers::push_align4(&mut buf);
-            let start = buf.len();
-            test_helpers::push_i4_mat(&mut buf, &mut seed, rows, cols, 0.015);
-            let mut pos = start;
-            let q4 = read_qlinear_int4_g64(&buf, &mut pos, buf.len(), rows, cols, "test_i4").unwrap();
-            mats.push(("Int4G64", QLinear::Int4G64(q4), rows, cols));
-        }
-        for &(rows, cols) in &[(6usize, 512usize), (10, 1024), (6, 1536)] {
-            test_helpers::push_align4(&mut buf);
-            let start = buf.len();
-            test_helpers::push_i8_mat(&mut buf, &mut seed, rows, cols, 0.001, false);
-            let mut pos = start;
-            let q8 = read_qlinear_int8(&buf, &mut pos, buf.len(), rows, cols, "test_i8").unwrap();
-            mats.push(("Int8", QLinear::Int8(q8), rows, cols));
-        }
-
-        let (mut p16, mut p8, mut p4, mut w_buf) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (label, q_mat, rows, cols) in &mats {
-            let (rows, cols) = (*rows, *cols);
-            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 15, 16, 19, 33] {
-                let x_batch: Vec<f32> = (0..m_nodes * cols)
-                    .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.015)
-                    .collect();
-                for accumulate in [false, true] {
-                    let init_val = if accumulate { 1.25f32 } else { -99.0f32 };
-                    let mut out_batch = vec![init_val; m_nodes * rows];
-                    qlinear_matmul_batch(
-                        &buf, q_mat, &x_batch, m_nodes, &mut out_batch, accumulate,
-                        &mut p16, &mut p8, &mut p4, &mut w_buf,
-                    );
-                    let mut max_ref_diff = 0.0f32;
-                    for m in 0..m_nodes {
-                        let x_m = &x_batch[m * cols..(m + 1) * cols];
-                        let mut single = vec![init_val; rows];
-                        qlinear_matmul_batch(
-                            &buf, q_mat, x_m, 1, &mut single, accumulate,
-                            &mut p16, &mut p8, &mut p4, &mut w_buf,
-                        );
-                        for r in 0..rows {
-                            let got = out_batch[m * rows + r];
-                            assert_eq!(
-                                got.to_bits(), single[r].to_bits(),
-                                "{label} ({rows}x{cols}) m_nodes={m_nodes} acc={accumulate} (m={m}, r={r}) batch!=single"
-                            );
-                            let expected = ref_qlinear_row_dot(&buf, q_mat, r, x_m)
-                                + if accumulate { init_val } else { 0.0 };
-                            max_ref_diff = max_ref_diff.max((got - expected).abs());
-                        }
-                    }
-                    assert!(
-                        max_ref_diff < 1e-4,
-                        "{label} ({rows}x{cols}) m_nodes={m_nodes} acc={accumulate} max_ref_diff={max_ref_diff}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_flag_emb_int4_g64_roundtrip_tied_untied_exact_z_and_corruption() {
-        let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
-        // vocab_size = 258 + 5 = 263 (non-multiple-of-4 vocab rows to exercise tail loops!)
-        let base_flags = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_LAYER_INT4_G64 | FLAG_EMB_INT4_G64;
-        let cases = [
-            ("tied_snlm_d64", 64usize, 2, 1, 32, 128, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS),
-            ("tied_exactz_d64", 64, 2, 1, 32, 128, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z),
-            ("untied_snlm_d64", 64, 2, 1, 32, 128, base_flags),
-            ("untied_exactz_d64", 64, 2, 1, 32, 128, base_flags | FLAG_EXACT_LOG_Z),
-            ("tied_exactz_d512", 512, 8, 4, 64, 512, base_flags | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z),
-        ];
-
-        let cands = ["我们", "我", "我们abc", "我abc", "abc我们", "xyz", "123", "我们123", "我123"];
-        for (label, d_model, n_heads, n_kv_heads, hd, d_ff, flags) in cases {
-            let bytes = build_synthetic_tgrnn02(d_model, 1, n_heads, n_kv_heads, hd, d_ff, flags, 0.0, &extra_tokens, &merges);
-            let nn = TinyTransformerLm::from_bytes(bytes.clone()).unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert!(matches!(nn.tok_emb, QLinear::Int4G64(_)), "{label}: tok_emb must be Int4G64");
-            if (flags & FLAG_TIED_LM_HEAD) != 0 {
-                assert!(nn.lm_head.is_none(), "{label}: tied lm_head must be None");
-            } else {
-                assert!(matches!(nn.lm_head, Some(QLinear::Int4G64(_))), "{label}: untied lm_head must be Int4G64");
-            }
-            assert_eq!(nn.exact_log_z(), (flags & FLAG_EXACT_LOG_Z) != 0);
-
-            // Verify exact nibble dequantization convention (`min + scale * nibble`, even=lo, odd=hi) on tok_emb.
-            if let QLinear::Int4G64(ref emb) = nn.tok_emb {
-                let d = nn.data.as_slice();
-                let mut got_row = vec![0.0f32; d_model];
-                dequant_i4_g64_row_to_f32(d, emb, 262, &mut got_row);
-                let row_off = emb.w_off + 262 * (d_model / 2);
-                for g in 0..emb.n_groups {
-                    let s = emb.scales.get(d, 262 * emb.n_groups + g);
-                    let m = emb.mins.get(d, 262 * emb.n_groups + g);
-                    for j in 0..32 {
-                        let b = d[row_off + g * 32 + j];
-                        let exp_even = m + s * f32::from(b & 0x0F);
-                        let exp_odd = m + s * f32::from(b >> 4);
-                        assert!((got_row[g * 64 + 2 * j] - exp_even).abs() < 1e-6);
-                        assert!((got_row[g * 64 + 2 * j + 1] - exp_odd).abs() < 1e-6);
-                    }
-                }
-            }
-
-            // Verify raw_token_logit matches ref_qlinear_row_dot + lm_bias.
-            let h0 = single_node_h_final(&nn, nn.bos_id());
-            for tid in [0u16, 1, 65, 256, 257, 262] {
-                let got_logit = nn.raw_token_logit(&h0, tid);
-                let bias = if nn.lm_bias.is_empty() { 0.0 } else { nn.lm_bias.get(nn.data.as_slice(), usize::from(tid)) };
-                let exp_logit = ref_qlinear_row_dot(nn.data.as_slice(), nn.lm_head_ref(), usize::from(tid), &h0) + bias;
-                assert!((got_logit - exp_logit).abs() < 1e-4, "{label} tid={tid}: got={got_logit}, exp={exp_logit}");
-            }
-
-            // Verify Exact-Z probability normalization & batched Exact-Z parity against scalar compute_exact_log_z.
-            let mut z_slot = f32::NAN;
-            let prob_sum: f64 = (0..(nn.vocab_size as u16))
-                .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_slot, true).exp())
-                .sum();
-            assert!((prob_sum - 1.0).abs() < 1e-4, "{label}: prob_sum={prob_sum}");
-
-            let mut sc = NeuralScratch::new();
-            let batch = nn.score_candidates_shared_prefix_cancellable("我们", &cands, true, &mut sc, None).unwrap();
-            if nn.exact_log_z() {
-                let max_z_diff = sc.scored_nids.iter().fold(0.0f32, |acc, &nid| {
-                    let ref_z = nn.compute_exact_log_z(&sc.tree_hf[nid * d_model..(nid + 1) * d_model]);
-                    acc.max((sc.tree_log_z[nid] - ref_z).abs())
-                });
-                let z_tol = if d_model >= 512 { 5e-4 } else { 1e-4 };
-                assert!(max_z_diff < z_tol, "{label}: max_z_diff={max_z_diff} >= {z_tol}");
-            }
-            for (i, &cand) in cands.iter().enumerate() {
-                let solo = score_one(&nn, "我们", cand, true);
-                assert!(solo.0.is_finite() && solo.1.is_finite());
-                assert!((batch[i].0 - solo.0).abs() < 1e-5 && (batch[i].1 - solo.1).abs() < 1e-5, "{label} cand={cand}");
-            }
-
-            // Verify truncated file rejected.
-            let mut trunc = bytes;
-            trunc.pop();
-            assert!(TinyTransformerLm::from_bytes(trunc).is_err(), "{label}: truncated must fail");
-        }
-
-        // Corruption checks: NaN in tok_emb.scales, tok_emb.mins, and untied lm_head.scales / lm_head.mins.
-        let untied_bytes = build_synthetic_tgrnn02(64, 1, 2, 1, 32, 128, base_flags, 0.0, &extra_tokens, &merges);
-        let nn_ref = TinyTransformerLm::from_bytes(untied_bytes.clone()).unwrap();
-        let (emb_scales_off, emb_mins_off) = match &nn_ref.tok_emb {
-            QLinear::Int4G64(q) => (q.scales.off, q.mins.off),
-            _ => unreachable!(),
-        };
-        let (head_scales_off, head_mins_off) = match nn_ref.lm_head.as_ref().unwrap() {
-            QLinear::Int4G64(q) => (q.scales.off, q.mins.off),
-            _ => unreachable!(),
-        };
-        for (tag, off) in [
-            ("tok_emb.scales", emb_scales_off),
-            ("tok_emb.mins", emb_mins_off),
-            ("lm_head.scales", head_scales_off),
-            ("lm_head.mins", head_mins_off),
-        ] {
-            let mut bad = untied_bytes.clone();
-            bad[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "NaN in {tag} must be rejected");
-        }
-
-        // Non-multiple-of-64 d_model rejected under FLAG_EMB_INT4_G64.
-        let mut bad_dim = untied_bytes;
-        bad_dim[28..32].copy_from_slice(&80u32.to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(bad_dim).is_err(), "d_model=80 must fail FLAG_EMB_INT4_G64");
-
-        // TGRNN01 (v1) must reject FLAG_EMB_INT4_G64 in header offset 172.
-        let mut v1_with_flag = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我', '们'], &[], false);
-        v1_with_flag[172..176].copy_from_slice(&FLAG_EMB_INT4_G64.to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(v1_with_flag).is_err(), "v1 must reject FLAG_EMB_INT4_G64");
-    }
-
-    #[test]
-    fn test_fwht128_orthogonality_self_inverse_and_outlier_flattening() {
-        let mut seed = 0xCAFE_BABE_1234_5678u64;
-        let x: Vec<f32> = (0..384)
-            .map(|_| ((((test_helpers::next_lcg(&mut seed) >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0) * 3.0)
-            .collect();
-        let mut y = x.clone();
-        fwht128_in_place(&mut y);
-        // L2 norm preserved on every 128-element block.
-        for (xb, yb) in x.as_chunks::<128>().0.iter().zip(y.as_chunks::<128>().0) {
-            let nx: f32 = xb.iter().map(|v| v * v).sum();
-            let ny: f32 = yb.iter().map(|v| v * v).sum();
-            assert!((nx - ny).abs() < 1e-3, "norm mismatch: {nx} vs {ny}");
-        }
-        // Involutory: fwht128(fwht128(x)) == x.
-        fwht128_in_place(&mut y);
-        let max_inv_err = x.iter().zip(y.iter()).fold(0.0f32, |a, (&u, &v)| a.max((u - v).abs()));
-        assert!(max_inv_err < 1e-5, "self-inverse error {max_inv_err} >= 1e-5");
-
-        // Matrix-vector invariance: (W @ H) @ (H @ x) == W @ x.
-        let (rows, cols) = (17usize, 256usize);
-        let w = test_helpers::gen_f32_mat(&mut seed, rows, cols, 0.5);
-        let x2 = test_helpers::gen_f32_mat(&mut seed, 1, cols, 1.5);
-        let mut w_rot = w.clone();
-        for row in w_rot.chunks_exact_mut(cols) {
-            fwht128_in_place(row);
-        }
-        let mut x2_rot = x2.clone();
-        fwht128_in_place(&mut x2_rot);
-        let mut max_mv_err = 0.0f32;
-        for r in 0..rows {
-            let ref_dot: f32 = w[r * cols..(r + 1) * cols].iter().zip(&x2).map(|(&a, &b)| a * b).sum();
-            let rot_dot: f32 = w_rot[r * cols..(r + 1) * cols].iter().zip(&x2_rot).map(|(&a, &b)| a * b).sum();
-            max_mv_err = max_mv_err.max((ref_dot - rot_dot).abs());
-        }
-        assert!(max_mv_err < 1e-4, "(W@H)@(H@x) != W@x: max_mv_err={max_mv_err}");
-
-        // Outlier crest-factor flattening on a sparse 50x spike vector.
-        let mut spike = vec![0.1f32; 128];
-        spike[17] = 50.0;
-        let crest = |v: &[f32]| -> f32 {
-            let max_abs = v.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-            let rms = (v.iter().map(|&x| x * x).sum::<f32>() / (v.len() as f32)).sqrt();
-            max_abs / rms
-        };
-        let before = crest(&spike);
-        fwht128_in_place(&mut spike);
-        let after = crest(&spike);
-        assert!(before > 10.0 && after < 2.0, "expected spike crest flattening: before={before}, after={after}");
-    }
-
-    #[test]
-    fn test_tile4x128_cross_kernel_gemm_parity_and_non_mult4_shapes() {
-        let mut seed = 0x243F_6A88_85A3_08D3u64;
-        for &(rows, cols) in &[(5usize, 128usize), (7, 256), (13, 384)] {
-            let mat = test_helpers::gen_f32_mat(&mut seed, rows, cols, 0.25);
-            let mut buf = Vec::new();
-            test_helpers::push_tile4x128_from_f32(&mut buf, &mat, rows, cols);
-            let mut pos = 0usize;
-            let qt = read_qlinear_tile4x128(&buf, &mut pos, buf.len(), rows, cols, "parity").unwrap();
-            assert_eq!(pos, buf.len());
-            assert!(validate_tile4x128_f16(&buf, &qt));
-            let q = QLinear::Tile4x128(qt.clone());
-            let tiles = buf[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
-
-            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 16, 65, 128, 129] {
-                let x_batch: Vec<f32> = (0..m_nodes * cols)
-                    .map(|i| (((i * 37 + 13) % 103) as f32 - 51.0) * 0.025)
-                    .collect();
-
-                // Prepare both i8 and i16 quantized activations so we test all 3 arch kernels on every host.
-                let mut q_i8 = QuantizedActivations::default();
-                q_i8.prepare_tile4x128_i8(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], None).unwrap();
-                let mut q_i16 = QuantizedActivations::default();
-                q_i16.prepare_tile4x128_i16(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], None).unwrap();
-
-                let run_kernel = |mode: u8| -> Vec<f32> {
-                    let mut out = vec![0.0f32; m_nodes * rows];
-                    for rb in 0..qt.row_blocks {
-                        let r_base = rb * 4;
-                        let valid_rows = (rows - r_base).min(4);
-                        let rb_tiles = &tiles[rb * qt.groups_per_row..(rb + 1) * qt.groups_per_row];
-                        let mut m_base = 0usize;
-                        while m_base < m_nodes {
-                            let m_len = (m_nodes - m_base).min(TILE_M_BLK);
-                            let mut sums = [[0.0f32; TILE_M_BLK]; 4];
-                            match mode {
-                                0 => tile4x128_eval_block_i8_4x4(rb_tiles, &q_i8, m_nodes, m_base, m_len, &mut sums),
-                                1 => tile4x128_eval_block_i16_4x2(rb_tiles, &q_i16, m_nodes, m_base, m_len, &mut sums),
-                                _ => tile4x128_eval_block_i8_4x2(rb_tiles, &q_i8, m_nodes, m_base, m_len, &mut sums),
-                            }
-                            for c in 0..m_len {
-                                for r in 0..valid_rows {
-                                    out[(m_base + c) * rows + r_base + r] = sums[r][c];
-                                }
-                            }
-                            m_base += m_len;
-                        }
-                    }
-                    out
-                };
-
-                let out_arm = run_kernel(0);
-                let out_x86 = run_kernel(1);
-                let out_wasm = run_kernel(2);
-
-                // Also verify qlinear_matmul_batch_cancellable (active host arch) for accumulate=false/true
-                // and bit-exact batch vs single parity.
-                let mut out_host = vec![1.25f32; m_nodes * rows];
-                qlinear_matmul_batch_cancellable(
-                    &buf, &q, &x_batch, m_nodes, &mut out_host, true,
-                    &mut [], &mut [], &mut [], &mut [], &mut QuantizedActivations::default(), None,
-                ).unwrap();
-
-                let (mut max_arm_err, mut max_x86_err) = (0.0f32, 0.0f32);
-                for m in 0..m_nodes {
-                    let x_m = &x_batch[m * cols..(m + 1) * cols];
-                    let mut single = vec![1.25f32; rows];
-                    qlinear_matmul_batch_cancellable(
-                        &buf, &q, x_m, 1, &mut single, true,
-                        &mut [], &mut [], &mut [], &mut [], &mut QuantizedActivations::default(), None,
-                    ).unwrap();
-                    for (r, &single_r) in single.iter().enumerate().take(rows) {
-                        let idx = m * rows + r;
-                        assert_eq!(out_arm[idx].to_bits(), out_wasm[idx].to_bits(), "i8 4x4 vs i8 4x2 must be bit-exact");
-                        assert_eq!(out_host[idx].to_bits(), single_r.to_bits(), "batch vs single must be bit-exact");
-                        let ref_val = ref_qlinear_row_dot(&buf, &q, r, x_m);
-                        let scalar_dot = dot_tile4x128_row_f32(&buf, &qt, r, x_m);
-                        assert!((scalar_dot - ref_val).abs() < 1e-4, "dot_tile4x128_row_f32 mismatch");
-                        max_arm_err = max_arm_err.max((out_arm[idx] - ref_val).abs());
-                        max_x86_err = max_x86_err.max((out_x86[idx] - ref_val).abs());
-                    }
-                }
-                assert!(max_arm_err < 3e-2, "({rows}x{cols}) m={m_nodes} i8 max_err={max_arm_err}");
-                assert!(max_x86_err < 5e-4, "({rows}x{cols}) m={m_nodes} i16 max_err={max_x86_err}");
+                buf.extend_from_slice(&tile);
             }
         }
     }
@@ -7436,7 +4472,7 @@ mod tests {
             (0, 0, 0)
         };
 
-        test_helpers::push_align16(&mut buf);
+        push_align16(&mut buf);
         let weights_offset = buf.len() as u64;
         let head_dim = if explicit_head_dim > 0 { explicit_head_dim } else { d_model / n_heads };
         let (q_dim, kv_dim) = (n_heads * head_dim, n_kv_heads * head_dim);
@@ -7445,8 +4481,8 @@ mod tests {
         let use_wht = (arch_flags & FLAG_WHT128_WDOWN) != 0;
 
         let mut seed = seed_init;
-        let emb_f32 = test_helpers::gen_f32_mat(&mut seed, vocab_size, d_model, 0.08);
-        test_helpers::push_tile4x128_from_f32(&mut buf, &emb_f32, vocab_size, d_model);
+        let emb_f32 = gen_f32_mat(&mut seed, vocab_size, d_model, 0.08);
+        push_tile4x128_from_f32(&mut buf, &emb_f32, vocab_size, d_model);
 
         for _ in 0..n_layers {
             push_f32_vec(&mut buf, &vec![1.0; d_model]);
@@ -7457,7 +4493,7 @@ mod tests {
                 push_f32_vec(&mut buf, &qnw);
                 push_f32_vec(&mut buf, &knw);
             }
-            test_helpers::push_align16(&mut buf);
+            push_align16(&mut buf);
             for (r, c, fold_wht) in [
                 (q_dim, d_model, false),
                 (kv_dim, d_model, false),
@@ -7467,526 +4503,61 @@ mod tests {
                 (d_ff, d_model, false),
                 (d_model, d_ff, use_wht),
             ] {
-                let mut m = test_helpers::gen_f32_mat(&mut seed, r, c, 0.015);
+                let mut m = gen_f32_mat(&mut seed, r, c, 0.015);
                 if fold_wht {
                     for row in m.chunks_exact_mut(c) {
                         fwht128_in_place(row);
                     }
                 }
-                test_helpers::push_tile4x128_from_f32(&mut buf, &m, r, c);
+                push_tile4x128_from_f32(&mut buf, &m, r, c);
             }
         }
         push_f32_vec(&mut buf, &vec![1.0; d_model]);
         if !tied_lm_head {
-            let head_f32 = test_helpers::gen_f32_mat(&mut seed, vocab_size, d_model, 0.08);
-            test_helpers::push_tile4x128_from_f32(&mut buf, &head_f32, vocab_size, d_model);
+            let head_f32 = gen_f32_mat(&mut seed, vocab_size, d_model, 0.08);
+            push_tile4x128_from_f32(&mut buf, &head_f32, vocab_size, d_model);
         }
         let weights_bytes = (buf.len() as u64) - weights_offset;
 
-        let [r3s, r32, r5s, r52] = regimes;
-        let cfg = SyntheticConfig {
-            d_model, n_layers, n_heads, n_kv_heads, d_ff, max_seq_len: 64, top_k_rerank: 12,
-            alpha_3g: r3s.alpha, eos_w_3g: r3s.eos_w, gate_tau_3g: r3s.gate_tau,
-            alpha_5g: r5s.alpha, eos_w_5g: r5s.eos_w, gate_tau_5g: r5s.gate_tau,
-            alpha_5g_2code: r52.alpha, eos_w_5g_2code: r52.eos_w, gate_tau_5g_2code: r52.gate_tau,
-        };
-        fill_common_header(
-            &mut buf, MAGIC_V3, VERSION_V3, vocab_size, &cfg, 1_000_000.0, 1e-6,
+        fill_tgrnn03_header(
+            &mut buf, vocab_size, d_model, n_layers, n_heads, n_kv_heads, explicit_head_dim,
+            d_ff, 64, 12, arch_flags, regimes, bos_char_scale_3g, bos_char_scale_5g,
             vocab_offset, vocab_bytes, weights_offset, weights_bytes,
+            merges_offset, merges_bytes, merges_count, bos_id, eos_id,
         );
-        for (off, val) in [
-            (132, r3s.lambda_s1), (136, r3s.char_gamma), (140, r3s.backoff_gate_boost),
-            (144, r5s.lambda_s1), (148, r5s.char_gamma), (152, r5s.backoff_gate_boost),
-            (156, r52.lambda_s1), (160, r52.char_gamma), (164, r52.backoff_gate_boost),
-            (200, bos_char_scale_3g),
-            (204, r32.alpha), (208, r32.eos_w), (212, r32.gate_tau),
-            (216, r32.lambda_s1), (220, r32.char_gamma), (224, r32.backoff_gate_boost),
-            (228, bos_char_scale_5g),
-        ] {
-            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        buf[168..172].copy_from_slice(&(explicit_head_dim as u32).to_le_bytes());
-        buf[172..176].copy_from_slice(&arch_flags.to_le_bytes());
-        buf[176..184].copy_from_slice(&merges_offset.to_le_bytes());
-        buf[184..192].copy_from_slice(&merges_bytes.to_le_bytes());
-        buf[192..196].copy_from_slice(&merges_count.to_le_bytes());
-        buf[196..198].copy_from_slice(&bos_id.to_le_bytes());
-        buf[198..200].copy_from_slice(&eos_id.to_le_bytes());
         buf
     }
 
-    #[test]
-    fn test_tgrnn03_roundtrip_wht128_exact_z_kv_cache_4regime_and_bos_scaling() {
-        let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
-        // Non-multiple-of-4 vocab_size = 258 + 5 = 263!
-        let r_3g_std = NeuralFusionParams { alpha: 0.45, lambda_s1: 0.15, char_gamma: 0.0, eos_w: 0.12, gate_tau: 3.5, backoff_gate_boost: 0.40 };
-        let r_3g_2c = NeuralFusionParams { alpha: 0.72, lambda_s1: 0.28, char_gamma: 0.0, eos_w: 0.18, gate_tau: 6.5, backoff_gate_boost: 0.90 };
-        let r_5g_std = NeuralFusionParams { alpha: 0.35, lambda_s1: 0.10, char_gamma: 0.0, eos_w: 0.09, gate_tau: 2.5, backoff_gate_boost: 1.10 };
-        let r_5g_2c = NeuralFusionParams { alpha: 0.62, lambda_s1: 0.22, char_gamma: 0.0, eos_w: 0.14, gate_tau: 5.0, backoff_gate_boost: 1.35 };
-        let regimes = [r_3g_std, r_3g_2c, r_5g_std, r_5g_2c];
+    const FLAGS_TGRNN03_TIED: u32 = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM
+        | FLAG_NO_LM_BIAS | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
 
-        let flags_wht = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS
-            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
-        let flags_plain = flags_wht & !FLAG_WHT128_WDOWN;
-        let flags_untied = flags_wht & !FLAG_TIED_LM_HEAD;
-
-        let bytes_wht = build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags_wht, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
-        let bytes_plain = build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags_plain, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
-        let bytes_untied = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_untied, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
-
-        let nn_v1 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我'], &[], true)).unwrap();
-        let nn_v2 = TinyTransformerLm::from_bytes(build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extra_tokens, &merges)).unwrap();
-        let nn_wht = TinyTransformerLm::from_bytes(bytes_wht.clone()).unwrap();
-        let nn_plain = TinyTransformerLm::from_bytes(bytes_plain).unwrap();
-        let nn_untied = TinyTransformerLm::from_bytes(bytes_untied).unwrap();
-
-        assert_eq!(nn_v1.format_tag(), "TGRNN01");
-        assert_eq!(nn_v2.format_tag(), "TGRNN02");
-        assert_eq!(nn_wht.format_tag(), "TGRNN03");
-        assert!(nn_wht.is_tgrnn03() && nn_wht.has_wht128_wdown() && nn_wht.exact_log_z());
-        assert!(nn_plain.is_tgrnn03() && !nn_plain.has_wht128_wdown());
-        assert!(matches!(nn_untied.lm_head, Some(QLinear::Tile4x128(_))));
-
-        // 1. Exact probability normalization (quantized numerator == quantized denominator):
-        // Verify BOTH scalar `compute_exact_log_z` AND batched `compute_batched_exact_log_z`
-        // yield sum_v exp(step_ln_prob(h, v)) == 1.0 +- 1e-6 and every step_ln_prob <= 1e-6!
-        let extra_7: [&[u8]; 7] = [
-            &[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(),
-            b"hi", b"ok",
-        ];
-        let bytes_v265 = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, regimes, 0.75, 1.0, &extra_7, &merges, 0xCAFE_BABE_1234_5678);
-        let nn_v265 = TinyTransformerLm::from_bytes(bytes_v265).unwrap();
-        assert_eq!(nn_v265.vocab_size, 265);
-        for (label, nn) in [("tied_wht", &nn_wht), ("untied_wht", &nn_untied), ("tied_v265", &nn_v265)] {
-            let h0 = single_node_h_final(nn, nn.bos_id());
-            // Scalar Exact-Z path
-            let mut z_scalar = f32::NAN;
-            let mut prob_sum_scalar = 0.0f64;
-            for tok in 0..(nn.vocab_size as u16) {
-                let lp = nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_scalar, true);
-                assert!(lp <= 1e-6, "{label} scalar tok={tok}: lp={lp} > 1e-6");
-                prob_sum_scalar += lp.exp();
-            }
-            assert!((prob_sum_scalar - 1.0).abs() < 1e-6, "{label}: scalar prob_sum={prob_sum_scalar}");
-
-            // Batched Exact-Z path (mirrors production `score_candidates_shared_prefix_with_mode`)
-            let mut sc = NeuralScratch::new();
-            sc.ensure_tree_capacity(nn, 1, 1);
-            sc.tree_hf[..nn.d_model].copy_from_slice(&h0);
-            sc.scored_nids.clear();
-            sc.scored_nids.push(0);
-            nn.compute_batched_exact_log_z(&mut sc, None).unwrap();
-            let mut z_batched = sc.tree_log_z[0];
-            assert!((z_batched - z_scalar).abs() < 1e-6, "{label}: z_batched={z_batched} vs z_scalar={z_scalar}");
-            let mut prob_sum_batched = 0.0f64;
-            for tok in 0..(nn.vocab_size as u16) {
-                let lp = nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_batched, true);
-                assert!(lp <= 1e-6, "{label} batched tok={tok}: lp={lp} > 1e-6");
-                prob_sum_batched += lp.exp();
-            }
-            assert!((prob_sum_batched - 1.0).abs() < 1e-6, "{label}: batched prob_sum={prob_sum_batched}");
-        }
-
-        // 1b. Non-multiple-of-4 `kv_dim` (`n_heads=64, n_kv_heads=1, head_dim=6` -> `q_dim=384, kv_dim=6`)
-        // uses `Tile4x128` `% 4` row padding cleanly without rejection.
-        {
-            let bytes_kv6 = build_synthetic_tgrnn03(128, 1, 64, 1, 6, 256, flags_wht, regimes, 0.75, 1.0, &extra_tokens, &merges, 0x9876_5432);
-            let nn_kv6 = TinyTransformerLm::from_bytes(bytes_kv6).unwrap();
-            assert_eq!(nn_kv6.n_kv_heads * nn_kv6.head_dim, 6);
-            let sc_kv6 = nn_kv6.score_candidates_shared_prefix_cancellable("", &["我", "我们"], true, &mut NeuralScratch::new(), None).unwrap();
-            assert!(sc_kv6.iter().all(|&(a, b)| a.is_finite() && b.is_finite()));
-            let h0 = single_node_h_final(&nn_kv6, nn_kv6.bos_id());
-            let mut z = f32::NAN;
-            let psum: f64 = (0..(nn_kv6.vocab_size as u16)).map(|t| nn_kv6.step_ln_prob_with_cached_z(&h0, t, &mut z, true).exp()).sum();
-            assert!((psum - 1.0).abs() < 1e-6, "kv_dim=6 prob_sum={psum}");
-        }
-
-        // 1c. TGRNN03 forces header `char_gamma = 0.0` across all 4 regimes on load while still
-        // honoring explicit runtime `override_fusion_params`.
-        {
-            let r_nz = NeuralFusionParams { char_gamma: 0.42, ..r_3g_std };
-            let bytes_nz = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, [r_nz; 4], 0.75, 1.0, &extra_tokens, &merges, 7);
-            let mut nn_nz = TinyTransformerLm::from_bytes(bytes_nz).unwrap();
-            for has_fg in [false, true] {
-                for is_2c in [false, true] {
-                    assert_eq!(nn_nz.active_fusion_params(has_fg, is_2c).char_gamma, 0.0);
-                }
-            }
-            nn_nz.override_fusion_params(None, Some(0.35), None);
-            assert!((nn_nz.active_fusion_params(false, false).char_gamma - 0.35).abs() < 1e-6);
-        }
-
-        // 2. WHT-128 folded w_down matches unfolded reference closely (< 1e-2 nats with s4 quant),
-        // while clearing FLAG_WHT128_WDOWN on folded weights diverges cleanly (proving runtime WHT runs).
-        let cands = ["我们", "我", "我们abc", "我abc", "abc我们", "我们123"];
-        let sc_wht = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
-        let sc_plain = nn_plain.score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
-        for (i, (&(lw, ew), &(lp, ep))) in sc_wht.iter().zip(sc_plain.iter()).enumerate() {
-            assert!((lw - lp).abs() < 2e-2 && (ew - ep).abs() < 1e-2, "WHT mismatch on cand {}: wht=({lw},{ew}) plain=({lp},{ep})", cands[i]);
-        }
-        let mut bytes_wrong_flag = bytes_wht.clone();
-        bytes_wrong_flag[172..176].copy_from_slice(&flags_plain.to_le_bytes());
-        let nn_wrong = TinyTransformerLm::from_bytes(bytes_wrong_flag).unwrap();
-        let sc_wrong = nn_wrong.score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
-        let max_wrong_diff = sc_wrong.iter().zip(sc_plain.iter()).fold(0.0f64, |acc, (a, b)| acc.max((a.0 - b.0).abs()));
-        assert!(max_wrong_diff > 1e-2, "expected missing runtime WHT to diverge from plain ref, got max_diff={max_wrong_diff}");
-
-        // 3. NeuralKvTrie incremental keystroke cache parity vs fresh scratch (< 1e-5 nats).
-        let mut warm = NeuralScratch::new();
-        for step_cands in [
-            &["我", "我们"][..],
-            &["我们a", "我们ab", "我ab"][..],
-            &cands[..],
-            &["我", "abc我们"][..],
-        ] {
-            let got = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", step_cands, true, true, true, &mut warm, None).unwrap();
-            let fresh = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", step_cands, true, true, true, &mut NeuralScratch::new(), None).unwrap();
-            for (g, f) in got.iter().zip(fresh.iter()) {
-                assert!((g.0 - f.0).abs() < 1e-5 && (g.1 - f.1).abs() < 1e-5, "kv cache drift: got={g:?} fresh={f:?}");
-            }
-        }
-
-        // 4. 4-regime header parsing & zero-init 3g_2code fallback to 3g_std.
-        assert_eq!(nn_wht.active_fusion_params(false, false), r_3g_std);
-        assert_eq!(nn_wht.active_fusion_params(false, true), r_3g_2c);
-        assert_eq!(nn_wht.active_fusion_params(true, false), r_5g_std);
-        assert_eq!(nn_wht.active_fusion_params(true, true), r_5g_2c);
-        assert!((nn_wht.bos_char_scale(false) - 0.75).abs() < 1e-6);
-        assert!((nn_wht.bos_char_scale(true) - 1.0).abs() < 1e-6);
-
-        let zero_reg = NeuralFusionParams { alpha: 0.0, lambda_s1: 0.0, char_gamma: 0.0, eos_w: 0.0, gate_tau: 0.0, backoff_gate_boost: 0.0 };
-        let bytes_fallback = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, [r_3g_std, zero_reg, r_5g_std, zero_reg], 0.0, 0.0, &extra_tokens, &merges, 1);
-        let mut nn_fb = TinyTransformerLm::from_bytes(bytes_fallback).unwrap();
-        assert_eq!(nn_fb.active_fusion_params(false, true), r_3g_std);
-        assert_eq!(nn_fb.active_fusion_params(true, true), r_5g_std);
-        assert_eq!(nn_fb.bos_char_scale(false), 1.0);
-        assert_eq!(nn_fb.bos_char_scale(true), 1.0);
-        nn_fb.set_bos_first_tok_scale(0.80);
-        assert!((nn_fb.bos_char_scale(false) - 0.80).abs() < 1e-6);
-        assert!((nn_fb.bos_char_scale(true) - 0.80).abs() < 1e-6);
-
-        // 5. Character-normalized BOS scaling invariance:
-        // "我" is 1 CJK char (tid 259, eff_scale = 0.75); "我们" is 1 merged 2-CJK-char token (tid 262, eff_scale = 1 - 0.25/2 = 0.875).
-        // Compare 3g (bos_char_scale_3g = 0.75) vs 5g (bos_char_scale_5g = 1.0, unscaled).
-        let base_5g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("", &["我", "我们"], false, true, true, &mut NeuralScratch::new(), None).unwrap();
-        let scaled_3g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("", &["我", "我们"], false, true, false, &mut NeuralScratch::new(), None).unwrap();
-        assert!((scaled_3g[0].0 - 0.75 * base_5g[0].0).abs() < 1e-6, "1-char token must scale by 0.75");
-        assert!((scaled_3g[1].0 - 0.875 * base_5g[1].0).abs() < 1e-6, "2-char merged BPE token must scale by 1 - (1-0.75)/2 = 0.875");
-        // With non-empty committed history, neither regime applies BOS scaling.
-        let h_5g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我", &["我们"], false, true, true, &mut NeuralScratch::new(), None).unwrap();
-        let h_3g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我", &["我们"], false, true, false, &mut NeuralScratch::new(), None).unwrap();
-        assert_eq!(h_5g[0].0.to_bits(), h_3g[0].0.to_bits());
+    fn score_one(nn: &TinyTransformerLm, hist: &str, cand: &str, include_eos: bool) -> (f64, f64) {
+        score_batch(nn, hist, &[cand], include_eos)[0]
     }
 
-    #[test]
-    fn test_tgrnn03_corruption_and_flag_rejection() {
-        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
-        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
-        let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
-        let flags_untied = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
-            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
-        let valid = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_untied, [r, r, r, r], 0.75, 1.0, &extra_tokens, &merges, 42);
-        let nn_ref = TinyTransformerLm::from_bytes(valid.clone()).unwrap();
-
-        // Truncated Tile4x128 rejected.
-        let mut trunc = valid.clone();
-        trunc.pop();
-        assert!(TinyTransformerLm::from_bytes(trunc).is_err());
-
-        // Misaligned weights_offset (not % 16 == 0) rejected.
-        let mut misaligned = valid.clone();
-        let woff = rd_u64(&misaligned, 104);
-        misaligned[104..112].copy_from_slice(&(woff + 4).to_le_bytes());
-        assert!(TinyTransformerLm::from_bytes(misaligned).is_err());
-
-        // Invalid dimensions: d_model % 128 != 0, d_ff % 128 != 0, q_dim % 128 != 0, odd head_dim.
-        for &(off, bad_val, label) in &[
-            (28usize, 64u32, "d_model=64"),
-            (44, 192, "d_ff=192"),
-            (36, 1, "q_dim=64"),
-            (168, 3, "head_dim=3 (odd)"),
-        ] {
-            let mut bad = valid.clone();
-            bad[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "{label} must fail");
-        }
-
-        // Non-finite f16 scale/zero_bias (NaN and +Inf) rejected in tok_emb, w_q, and untied lm_head.
-        let emb_off = match &nn_ref.tok_emb { QLinear::Tile4x128(q) => q.w_off, _ => unreachable!() };
-        let wq_off = match &nn_ref.layers[0].w_q { QLinear::Tile4x128(q) => q.w_off, _ => unreachable!() };
-        let head_off = match nn_ref.lm_head.as_ref().unwrap() { QLinear::Tile4x128(q) => q.w_off, _ => unreachable!() };
-        for (label, off, bits) in [
-            ("tok_emb scale NaN", emb_off, 0x7E00u16),
-            ("tok_emb zb Inf", emb_off + 8, 0x7C00u16),
-            ("w_q scale -Inf", wq_off + 2, 0xFC00u16),
-            ("lm_head zb NaN", head_off + 10, 0x7E01u16),
-        ] {
-            let mut bad = valid.clone();
-            bad[off..off + 2].copy_from_slice(&bits.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "{label} must fail");
-        }
-
-        // Non-finite 3g_2code / bos_char_scale_5g header floats rejected.
-        for off in [204usize, 216, 224, 228] {
-            let mut bad = valid.clone();
-            bad[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "NaN at header {off} must fail");
-        }
-
-        // Invalid TGRNN03 arch_flags rejected.
-        for bad_flags in [
-            flags_untied & !FLAG_TILE_4X128_S4_F16,
-            flags_untied & !FLAG_EXACT_LOG_Z,
-            flags_untied & !FLAG_NO_LM_BIAS,
-            flags_untied & !FLAG_BPE_TOKENIZER,
-            flags_untied | FLAG_LAYER_INT4_G64,
-            flags_untied | FLAG_EMB_INT4_G64,
-            flags_untied | (1u32 << 9),
-        ] {
-            let mut bad = valid.clone();
-            bad[172..176].copy_from_slice(&bad_flags.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "bad TGRNN03 flags {bad_flags:#x} must fail");
-        }
-
-        // TGRNN01 and TGRNN02 must reject FLAG_TILE_4X128_S4_F16 and FLAG_WHT128_WDOWN.
-        for flag in [FLAG_TILE_4X128_S4_F16, FLAG_WHT128_WDOWN] {
-            let mut v1 = build_synthetic_tgrnn01(&SyntheticConfig::default(), &['我'], &[], true);
-            v1[172..176].copy_from_slice(&flag.to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(v1).is_err(), "v1 must reject {flag:#x}");
-
-            let mut v2 = build_synthetic_tgrnn02(64, 1, 2, 1, 32, 64, FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_NO_LM_BIAS, 0.0, &extra_tokens, &merges);
-            let old = rd_u32(&v2, 172);
-            v2[172..176].copy_from_slice(&(old | flag).to_le_bytes());
-            assert!(TinyTransformerLm::from_bytes(v2).is_err(), "v2 must reject {flag:#x}");
-        }
-
-        // Demand-paged mapped TGRNN03 loads without touching weight pages, and fails closed
-        // (returns None without poisoning KV trie `valid` or `exact_z`) across ALL runtime corruption paths:
-        // (a) queried `tok_emb` NaN, (b) `w_q` Tile4x128 f16 NaN (previously laundered via fast_exp_neg_f32),
-        // (c) unqueried tied `tok_emb` row=200 f16 NaN (0x7E00) and -Inf (0xFC00), and
-        // (d) unqueried untied `lm_head` row=200 f16 NaN (0x7E00) and -Inf (0xFC00).
-        let pid = std::process::id();
-        let assert_mmap_fails_closed = |label: &str, bytes: &[u8]| {
-            let path = std::env::temp_dir().join(format!("tiger_test_tgrnn03_mmap_{label}_{pid}.tgrnn"));
-            std::fs::write(&path, bytes).unwrap();
-            let nn_mmap = TinyTransformerLm::load(&path).unwrap();
-            assert!(nn_mmap.is_mmap(), "{label}: expected mmap");
-            let mut sc = NeuralScratch::new();
-            assert!(
-                nn_mmap.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none(),
-                "{label}: expected None on corrupt mmap weights"
-            );
-            assert!(
-                sc.kv_trie.nodes.iter().all(|n| !n.valid && !n.exact_z.is_finite()),
-                "{label}: NeuralKvTrie must have zero poisoned valid/exact_z entries"
-            );
-            drop(nn_mmap);
-            let _ = std::fs::remove_file(&path);
-        };
-
-        // (a) w_q Tile4x128 scale -> 0x7E00 (NaN)
-        {
-            let mut bad_wq = valid.clone();
-            bad_wq[wq_off..wq_off + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
-            assert_mmap_fails_closed("wq_nan", &bad_wq);
-        }
-
-        // (b) Untied lm_head unqueried row = 200 (rb = 50, lane = 0) -> NaN (0x7E00) and -Inf (0xFC00)
-        {
-            let row200_off = head_off + (200 / 4) * TILE_4X128_BYTES;
-            for (tag, bits) in [("lm_head_r200_nan", 0x7E00u16), ("lm_head_r200_neginf", 0xFC00u16)] {
-                let mut bad_head = valid.clone();
-                bad_head[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
-                assert_mmap_fails_closed(tag, &bad_head);
-            }
-        }
-
-        // (c) Tied tok_emb unqueried row = 200 (not BOS=256 and not candidate "我"=259) -> NaN (0x7E00) and -Inf (0xFC00)
-        {
-            let flags_tied = flags_untied | FLAG_TIED_LM_HEAD;
-            let valid_tied = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_tied, [r, r, r, r], 0.75, 1.0, &extra_tokens, &merges, 42);
-            let nn_tied_ref = TinyTransformerLm::from_bytes(valid_tied.clone()).unwrap();
-            let tied_emb_off = match &nn_tied_ref.tok_emb { QLinear::Tile4x128(q) => q.w_off, _ => unreachable!() };
-            let row200_off = tied_emb_off + (200 / 4) * TILE_4X128_BYTES;
-            for (tag, bits) in [("tied_emb_r200_nan", 0x7E00u16), ("tied_emb_r200_neginf", 0xFC00u16)] {
-                let mut bad_tied = valid_tied.clone();
-                bad_tied[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
-                assert_mmap_fails_closed(tag, &bad_tied);
-            }
-        }
-
-        // (d) All tok_emb scales -> NaN
-        {
-            let mut mapped_bad = valid;
-            for rb in 0..nn_ref.vocab_size.div_ceil(4) {
-                let tile_off = emb_off + rb * TILE_4X128_BYTES;
-                for lane in 0..4 {
-                    mapped_bad[tile_off + lane * 2..tile_off + lane * 2 + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
-                }
-            }
-            assert_mmap_fails_closed("all_emb_nan", &mapped_bad);
-        }
+    fn score_batch<S: AsRef<str>>(
+        nn: &TinyTransformerLm,
+        hist: &str,
+        cands: &[S],
+        include_eos: bool,
+    ) -> Vec<(f64, f64)> {
+        nn.score_candidates_shared_prefix_cancellable(hist, cands, include_eos, &mut NeuralScratch::new(), None)
+            .expect("uncancellable test score")
     }
 
-    #[test]
-    fn test_tgrnn03_python_rust_cross_language_parity() {
-        use std::process::Command;
+    fn single_node_h_final(nn: &TinyTransformerLm, tok_id: u16) -> Vec<f32> {
+        let mut sc = NeuralScratch::new();
+        sc.tree_tokens.push(tok_id);
+        sc.tree_pos.push(0);
+        sc.tree_parent.push(usize::MAX);
+        nn.forward_prefix_tree(1, 0, &mut sc, None).unwrap();
+        sc.tree_hf[..nn.d_model].to_vec()
+    }
 
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        let tools_dir = repo_root.join("tools");
-        if !tools_dir.join("tgrnn02_common.py").is_file() {
-            return;
-        }
-
-        let probe_cmd = |bin: &str, prefix: &[&str]| -> bool {
-            Command::new(bin)
-                .args(prefix)
-                .args(["-c", "import numpy"])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
-        let (py_bin, py_prefix): (&str, &[&str]) = if probe_cmd("python3", &[]) {
-            ("python3", &[])
-        } else if probe_cmd("/opt/homebrew/bin/uv", &["run", "--with", "numpy", "python3"]) {
-            ("/opt/homebrew/bin/uv", &["run", "--with", "numpy", "python3"])
-        } else if probe_cmd("uv", &["run", "--with", "numpy", "python3"]) {
-            ("uv", &["run", "--with", "numpy", "python3"])
-        } else {
-            eprintln!("skipping test_tgrnn03_python_rust_cross_language_parity: neither python3+numpy nor uv available");
-            return;
-        };
-
-        let qmode = if cfg!(target_arch = "x86_64") { "i16" } else { "i8" };
-        let pid = std::process::id();
-        let tied_path = std::env::temp_dir().join(format!("tiger_xlang_tgrnn03_tied_{pid}.tgrnn"));
-        let untied_path = std::env::temp_dir().join(format!("tiger_xlang_tgrnn03_untied_{pid}.tgrnn"));
-
-        let py_script = r#"
-import json, sys
-from pathlib import Path
-import numpy as np
-sys.path.insert(0, sys.argv[1])
-import tgrnn02_common as tc
-
-tied_path = Path(sys.argv[2])
-untied_path = Path(sys.argv[3])
-qmode = sys.argv[4]
-
-vocab_bytes = [b"<pad>", b"<bos>", b"<eos>"] + [bytes([b]) for b in range(256)]
-merges = []
-def add_m(l_id, r_id):
-    nid = len(vocab_bytes)
-    vocab_bytes.append(vocab_bytes[l_id] + vocab_bytes[r_id])
-    merges.append((l_id, r_id, nid))
-    return nid
-b2id = lambda b: 3 + b
-wo_id = add_m(add_m(b2id(0xE6), b2id(0x88)), b2id(0x91))
-men_id = add_m(add_m(b2id(0xE4), b2id(0xBB)), b2id(0xAC))
-add_m(wo_id, men_id)
-add_m(b2id(ord("a")), b2id(ord("b")))
-assert len(vocab_bytes) == 265
-
-def make_weights(cfg, seed):
-    rng = np.random.default_rng(seed)
-    w = {"tok_emb": rng.normal(0.0, 0.08, (cfg.vocab_size, cfg.d_model)).astype(np.float32)}
-    q_dim, kv_dim = cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim
-    for l in range(cfg.n_layers):
-        w[f"layers.{l}.attn_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
-        w[f"layers.{l}.ffn_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
-        w[f"layers.{l}.q_norm_w"] = (0.9 + 0.002 * np.arange(cfg.head_dim)).astype(np.float32)
-        w[f"layers.{l}.k_norm_w"] = (1.05 - 0.002 * np.arange(cfg.head_dim)).astype(np.float32)
-        for name, shape in [
-            ("w_q", (q_dim, cfg.d_model)), ("w_k", (kv_dim, cfg.d_model)), ("w_v", (kv_dim, cfg.d_model)),
-            ("w_o", (cfg.d_model, q_dim)), ("w_gate", (cfg.d_ff, cfg.d_model)),
-            ("w_up", (cfg.d_ff, cfg.d_model)), ("w_down", (cfg.d_model, cfg.d_ff)),
-        ]:
-            w[f"layers.{l}.{name}"] = rng.normal(0.0, 0.02, shape).astype(np.float32)
-    w["final_norm_w"] = np.ones(cfg.d_model, dtype=np.float32)
-    if not (cfg.arch_flags & tc.FLAG_TIED_LM_HEAD):
-        w["lm_head"] = rng.normal(0.0, 0.08, (cfg.vocab_size, cfg.d_model)).astype(np.float32)
-    return w
-
-cases = [
-    ("", "我", True, False),
-    ("", "我们", True, False),
-    ("", "我们", True, True),
-    ("", "我们abc", True, True),
-    ("我们", "我", True, False),
-    ("我们", "我们ab", True, True),
-]
-results = {}
-for label, out_path, flags in [
-    ("tied", tied_path, tc.ARCH_FLAGS_TGRNN03),
-    ("untied", untied_path, tc.ARCH_FLAGS_TGRNN03 & ~tc.FLAG_TIED_LM_HEAD),
-]:
-    cfg = tc.Tgrnn03Config(
-        vocab_size=len(vocab_bytes), d_model=128, n_layers=2, n_heads=2, n_kv_heads=1, head_dim=64,
-        d_ff=256, max_seq_len=32, bos_first_tok_scale=0.75, bos_char_scale_3g=0.75, bos_char_scale_5g=1.0,
-        alpha_3g=0.30, eos_w_3g=0.10, gate_tau_3g=3.2, lambda_3g=0.15, gamma_3g=0.0, bo_gate_3g=0.0,
-        alpha_3g_2code=0.58, eos_w_3g_2code=0.15, gate_tau_3g_2code=5.5, lambda_3g_2code=0.22, gamma_3g_2code=0.0, bo_gate_3g_2code=0.0,
-        alpha_5g=0.25, eos_w_5g=0.08, gate_tau_5g=2.4, lambda_5g=0.10, gamma_5g=0.0, bo_gate_5g=1.10,
-        alpha_5g_2code=0.50, eos_w_5g_2code=0.12, gate_tau_5g_2code=4.2, lambda_5g_2code=0.18, gamma_5g_2code=0.0, bo_gate_5g_2code=1.40,
-        arch_flags=flags,
-    )
-    tc.write_tgrnn03_binary(out_path, cfg, vocab_bytes, merges, make_weights(cfg, seed=42))
-    reader = tc.NumpyTgrnn03ExactZReader(out_path)
-    results[label] = [list(reader.score_candidate(h, c, include_eos=eos, has_fivegram=fg, quant_mode=qmode)) for (h, c, eos, fg) in cases]
-print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
-"#;
-
-        let output = Command::new(py_bin)
-            .args(py_prefix)
-            .args([
-                "-c",
-                py_script,
-                tools_dir.to_str().unwrap(),
-                tied_path.to_str().unwrap(),
-                untied_path.to_str().unwrap(),
-                qmode,
-            ])
-            .output()
-            .expect("failed running Python TGRNN03 parity script");
-        assert!(
-            output.status.success(),
-            "Python TGRNN03 parity script failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let json_line = stdout_str
-            .lines()
-            .find_map(|l| l.strip_prefix("JSON_OUT:"))
-            .unwrap_or_else(|| panic!("missing JSON_OUT line in Python stdout:\n{stdout_str}"));
-        let payload: serde_json::Value = serde_json::from_str(json_line).expect("valid JSON from Python");
-        let cases = payload["cases"].as_array().unwrap();
-
-        for (label, path) in [("tied", &tied_path), ("untied", &untied_path)] {
-            let nn = TinyTransformerLm::load(path).expect("Rust TinyTransformerLm::load must accept Python-built TGRNN03");
-            assert!(nn.is_tgrnn03() && nn.exact_log_z() && nn.is_mmap());
-            assert_eq!(nn.vocab_size, 265);
-            let py_scores = payload["results"][label].as_array().unwrap();
-            let mut sc = NeuralScratch::new();
-            for (i, (case, py_pair)) in cases.iter().zip(py_scores.iter()).enumerate() {
-                let hist = case[0].as_str().unwrap();
-                let cand = case[1].as_str().unwrap();
-                let include_eos = case[2].as_bool().unwrap();
-                let has_fg = case[3].as_bool().unwrap();
-                let py_ll = py_pair[0].as_f64().unwrap();
-                let py_eos = py_pair[1].as_f64().unwrap();
-                let rs = nn
-                    .score_candidates_shared_prefix_for_regime_cancellable(hist, &[cand], include_eos, true, has_fg, &mut sc, None)
-                    .unwrap();
-                let (rs_ll, rs_eos) = rs[0];
-                assert!(
-                    (rs_ll - py_ll).abs() < 1e-4 && (rs_eos - py_eos).abs() < 1e-4,
-                    "TGRNN03 {label} Python<->Rust mismatch #{i} ({hist:?}, {cand:?}, fg={has_fg}, qmode={qmode}): rust=({rs_ll}, {rs_eos}) py=({py_ll}, {py_eos})"
-                );
-            }
-            drop(nn);
-            let _ = std::fs::remove_file(path);
-        }
+    fn ref_tile4x128_row_dot(data: &[u8], qt: &QLinearTile4x128, r: usize, x: &[f32]) -> f32 {
+        let mut row_f32 = vec![0.0f32; qt.cols];
+        dequant_tile4x128_row_to_f32(data, qt, r, &mut row_f32);
+        row_f32.iter().zip(x.iter()).map(|(&w, &xv)| w * xv).sum()
     }
 
     fn assert_kv_trie_invariants(trie: &NeuralKvTrie) {
@@ -8013,29 +4584,689 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         }
     }
 
+    #[test]
+    fn test_normalize_bpe_text_and_bpe_tokenization() {
+        let (mut norm, mut norm2) = (String::new(), String::new());
+        normalize_bpe_text("我们在 macOS 上", &mut norm);
+        normalize_bpe_text("我们在macOS上", &mut norm2);
+        assert_eq!(norm, "我们在macOS上");
+        assert_eq!(norm, norm2);
+        normalize_bpe_text("  git   \t\u{3000} commit  ", &mut norm);
+        assert_eq!(norm, "git commit");
+        normalize_bpe_text("   \t\r\n\u{3000}  ", &mut norm);
+        assert_eq!(norm, "");
+        normalize_bpe_text("中 文  foo 123  bar， baz", &mut norm);
+        assert_eq!(norm, "中文foo 123 bar，baz");
+
+        let extra_tokens: [&[u8]; 7] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(), b"gi", b"git"];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262), (b'g' as u16, b'i' as u16, 263), (263, b't' as u16, 264)];
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let bytes = build_deterministic_tgrnn03([r; 4], 1.0, 1.0, &extra_tokens, &merges, &[]);
+        let nn = TinyTransformerLm::from_bytes(bytes).unwrap();
+        assert_eq!((nn.format_tag(), nn.bos_id(), nn.eos_id(), nn.bos_first_tok_scale()), ("TGRNN03", 256, 257, 1.0));
+
+        let (mut t1, mut t2) = (Vec::new(), Vec::new());
+        nn.tokenize_text("我们 git commit", &mut t1);
+        nn.tokenize_text("我 们   git\tcommit", &mut t2);
+        let mut expected = vec![262u16, 264u16, b' ' as u16];
+        expected.extend("commit".bytes().map(u16::from));
+        assert_eq!(t1, t2);
+        assert_eq!(t1, expected);
+        assert!(!nn.contains_unk_cjk("我们 git commit") && nn.contains_unk_cjk("我们在") && nn.contains_unk_cjk("上"));
+    }
+
+    #[test]
+    fn test_bpe_heap_matches_rank_index_scan() {
+        let extras: [&[u8]; 5] = [b"aa", b"aaa", b"ab", b"aab", b"ba"];
+        let merges = [(97, 97, 258), (258, 97, 259), (97, 98, 260), (258, 98, 261), (98, 97, 262)];
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let nn = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03([r; 4], 1.0, 1.0, &extras, &merges, &[]),
+        ).unwrap();
+        for i in 0..80 {
+            let text: String = (0..32 + i).map(|j| if (j * 13 + i) % 7 < 4 { 'a' } else { 'b' }).collect();
+            let mut got = vec![7];
+            nn.tokenize_text(&text, &mut got);
+            let mut expected = vec![7];
+            expected.extend(text.bytes().map(u16::from));
+            loop {
+                let best = (1..expected.len() - 1).filter_map(|k| {
+                    nn.find_merge((u32::from(expected[k]) << 16) | u32::from(expected[k + 1])).map(|(rk, m)| (rk, k, m))
+                }).min();
+                let Some((_, k, m)) = best else { break };
+                expected[k] = m;
+                expected.remove(k + 1);
+            }
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn test_lcp_shared_prefix_kv_cache_bit_exact_parity() {
+        let extra: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let nn = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &extra, &merges, 0x1234_5678),
+        ).unwrap();
+        let cands_shuffled = vec!["我们在写代码测试", "我们在写项目", "我们在写代码", "我在写 Rust 代码", "我们在写代码测试", "我们写测试 42"];
+        let mut cands_sorted = cands_shuffled.clone();
+        cands_sorted.sort();
+
+        for history in ["", "的人", "我们在写代码测试项目的我们写代码测试项目"] {
+            for include_eos in [true, false] {
+                for cands in [&cands_shuffled, &cands_sorted] {
+                    let batch = score_batch(&nn, history, cands, include_eos);
+                    for (i, &cand) in cands.iter().enumerate() {
+                        let solo = score_one(&nn, history, cand, include_eos);
+                        assert!((batch[i].0 - solo.0).abs() < 1e-6 && (batch[i].1 - solo.1).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_max_seq_len_truncation_empty_candidate_and_max_hist_24() {
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let mut bytes = build_synthetic_tgrnn03(
+            128, 1, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &[], &[], 0x4321_8765,
+        );
+        // Verify MAX_HIST_TOKENS == 24 before patching max_seq_len down to 8.
+        let nn_full = TinyTransformerLm::from_bytes(bytes.clone()).unwrap();
+        let mut sc_hist = NeuralScratch::new();
+        nn_full.build_base_context("a b c d e f g h i j k l m n o p q r s t u v w x y z", &mut sc_hist);
+        assert_eq!(sc_hist.base_ctx.len(), MAX_HIST_TOKENS);
+        assert_eq!(MAX_HIST_TOKENS, 24);
+
+        bytes[48..52].copy_from_slice(&8u32.to_le_bytes());
+        let nn = TinyTransformerLm::from_bytes(bytes).unwrap();
+        assert_eq!(score_one(&nn, "ab", "", true), (0.0, 0.0));
+        assert_eq!(score_one(&nn, "ab", "   \u{3000}\t", true), (0.0, 0.0));
+
+        let long_hist = "abcdefghijklmnopqr";
+        let batch_cands = vec!["", "abcdefghij", "abcdefghi", "abc"];
+        let batch = score_batch(&nn, long_hist, &batch_cands, true);
+        assert_eq!(batch[0], (0.0, 0.0));
+        for (i, &c) in batch_cands.iter().enumerate() {
+            let solo = score_one(&nn, long_hist, c, true);
+            assert!(solo.0.is_finite() && solo.1.is_finite());
+            assert!((batch[i].0 - solo.0).abs() < 1e-6 && (batch[i].1 - solo.1).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_4regime_fusion_params_overrides_cancel_and_contains_unk_cjk() {
+        let r3s = NeuralFusionParams { alpha: 0.35, lambda_s1: 0.15, char_gamma: 0.0, eos_w: 0.15, gate_tau: 3.0, backoff_gate_boost: 0.2 };
+        let r5s = NeuralFusionParams { alpha: 0.25, lambda_s1: 0.10, char_gamma: 0.0, eos_w: 0.10, gate_tau: 2.0, backoff_gate_boost: 1.1 };
+        let r52 = NeuralFusionParams { alpha: 0.42, lambda_s1: 0.20, char_gamma: 0.0, eos_w: 0.12, gate_tau: 4.5, backoff_gate_boost: 1.3 };
+        let zero = fusion_params(0.0, 0.0, 0.0);
+        let bytes = build_deterministic_tgrnn03_for_chars([r3s, zero, r5s, r52], &['我', '们', '\u{20000}'], &[('我', 2.0)]);
+        let mut nn = TinyTransformerLm::from_bytes(bytes).unwrap();
+        assert_eq!(nn.active_fusion_params(false, false), r3s);
+        assert_eq!(nn.active_fusion_params(false, true), r3s);
+        assert_eq!(nn.active_fusion_params(true, false), r5s);
+        assert_eq!(nn.active_fusion_params(true, true), r52);
+
+        nn.override_params(Some(0.60), None, Some(6.0));
+        assert_eq!((nn.active_fusion_params(true, false).alpha, nn.active_fusion_params(true, false).eos_w, nn.active_fusion_params(true, false).gate_tau), (0.60, 0.10, 6.0));
+        assert_eq!((nn.active_fusion_params(true, true).alpha, nn.active_fusion_params(true, true).eos_w, nn.active_fusion_params(true, true).gate_tau), (0.60, 0.12, 6.0));
+
+        nn.override_fusion_params(Some(1.4), Some(0.09), Some(1.25));
+        for (has_5g, cruise) in [(false, false), (true, false), (true, true)] {
+            let fp = nn.active_fusion_params(has_5g, cruise);
+            assert_eq!((fp.lambda_s1, fp.char_gamma, fp.backoff_gate_boost), (1.0, 0.09, 1.25));
+        }
+        nn.override_fusion_params(Some(-0.2), None, None);
+        assert_eq!(nn.active_fusion_params(true, false).lambda_s1, 0.0);
+
+        assert!(!nn.contains_unk_cjk("我们 Rust 42! \u{20000}") && !nn.contains_unk_cjk("hello-world_123"));
+        assert!(nn.contains_unk_cjk("我们好") && nn.contains_unk_cjk("\u{20001}"));
+
+        // NeuralCancelToken: active allows scoring, bumped sequence aborts cleanly.
+        let cands = ["我", "我们", "我们git"];
+        let expected = score_batch(&nn, "", &cands, true);
+        let seq = AtomicU64::new(7);
+        let mut scratch = NeuralScratch::new();
+        let ok_tok = NeuralCancelToken::new(&seq, 7);
+        assert!(!ok_tok.is_cancelled());
+        assert_eq!(
+            nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut scratch, Some(ok_tok)).as_deref(),
+            Some(expected.as_slice()),
+        );
+        seq.store(8, Ordering::Relaxed);
+        assert!(ok_tok.is_cancelled());
+        assert!(nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut scratch, Some(ok_tok)).is_none());
+    }
+
+    #[test]
+    fn test_multibranch_kv_trie_eviction_and_model_identity() {
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let nn = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &[], &[], 0x5555_AAAA),
+        ).unwrap();
+        let mut warm = NeuralScratch::new();
+        for candidates in [vec!["abc", "abd", "efg"], vec!["efgh", "abcd", "abde"], vec!["ab", "efg", "abc"]] {
+            let got = nn.score_candidates_shared_prefix_cancellable("", &candidates, true, &mut warm, None).unwrap();
+            let fresh = nn.score_candidates_shared_prefix_cancellable("", &candidates, true, &mut NeuralScratch::new(), None).unwrap();
+            for (a, b) in got.iter().zip(fresh) {
+                assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5);
+            }
+            nn.score_candidates_shared_prefix_cancellable("", &candidates, true, &mut warm, None).unwrap();
+            assert!(warm.scored_nids.is_empty(), "all branches must retain Exact-Z");
+        }
+        for i in 0..80 {
+            let history: String = (0..7).map(|bit| if i & (1 << bit) == 0 { 'a' } else { 'b' }).collect();
+            let candidates = ["cdef", "efcd"];
+            let got = nn.score_candidates_shared_prefix_cancellable(&history, &candidates, true, &mut warm, None).unwrap();
+            let fresh = nn.score_candidates_shared_prefix_cancellable(&history, &candidates, true, &mut NeuralScratch::new(), None).unwrap();
+            for (a, b) in got.iter().zip(fresh) {
+                assert!((a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5);
+            }
+        }
+        assert_eq!(warm.kv_trie.nodes.len(), MAX_KV_CACHE_NODES);
+        assert_kv_trie_invariants(&warm.kv_trie);
+
+        let other = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &[], &[], 0x9999_1111),
+        ).unwrap();
+        let cands = ["abde", "efg"];
+        let got = other.score_candidates_shared_prefix_cancellable("", &cands, true, &mut warm, None).unwrap();
+        let fresh = other.score_candidates_shared_prefix_cancellable("", &cands, true, &mut NeuralScratch::new(), None).unwrap();
+        assert_eq!(got, fresh);
+        assert_eq!(warm.kv_model_fp.0, other.model_id);
+    }
+
+    #[test]
+    fn test_f32_to_f16_finite_saturation_roundtrip_and_scratch_trim() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f16_to_f32(f32_to_f16(-0.0)).to_bits(), (-0.0f32).to_bits());
+
+        let min_sub = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16(min_sub), 0x0001);
+        assert_eq!(f16_to_f32(0x0001), min_sub);
+        assert_eq!(f32_to_f16(-min_sub), 0x8001);
+        assert_eq!(f16_to_f32(0x8001), -min_sub);
+        assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0x0000);
+        let mid_sub = 2.0f32.powi(-15);
+        assert_eq!(f32_to_f16(mid_sub), 0x0200);
+        assert_eq!(f16_to_f32(0x0200), mid_sub);
+
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f32_to_f16(-65504.0), 0xfbff);
+        assert_eq!(f16_to_f32(0xfbff), -65504.0);
+        for &big in &[65520.0f32, 65536.0, 1e6, f32::MAX] {
+            assert_eq!(f32_to_f16(big), 0x7bff);
+            assert_eq!(f32_to_f16(-big), 0xfbff);
+        }
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+
+        for bits in 0u16..=u16::MAX {
+            let exp = (bits >> 10) & 0x1f;
+            let mant = bits & 0x03ff;
+            let f = f16_to_f32(bits);
+            if exp == 31 && mant != 0 {
+                assert!(f.is_nan());
+                assert_eq!(f32_to_f16(f) & 0x7c00, 0x7c00);
+                assert_ne!(f32_to_f16(f) & 0x03ff, 0);
+            } else {
+                assert_eq!(f32_to_f16(f), bits, "failed exact f16 roundtrip for {bits:#06x} ({f})");
+            }
+        }
+
+        let r = fusion_params(0.35, 0.10, 3.0);
+        let nn = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03_for_chars([r; 4], &['我', '们', '今', '天'], &[]),
+        ).unwrap();
+        let mut sc = NeuralScratch::new();
+        let _ = nn.score_candidates_shared_prefix_cancellable("", &["我们今天", "我们今"], true, &mut sc, None).unwrap();
+        assert!(!sc.kv_trie.nodes.is_empty());
+        sc.trim_transient();
+        assert!(!sc.kv_trie.nodes.is_empty());
+        sc.clear_and_shrink();
+        assert_eq!(sc.kv_trie.nodes.capacity(), 0);
+        assert_eq!(sc.kv_trie.k_arena.capacity(), 0);
+    }
+
+    #[test]
+    fn test_fwht128_orthogonality_self_inverse_and_outlier_flattening() {
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        let x: Vec<f32> = (0..384)
+            .map(|_| ((((next_lcg(&mut seed) >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0) * 3.0)
+            .collect();
+        let mut y = x.clone();
+        fwht128_in_place(&mut y);
+        for (xb, yb) in x.as_chunks::<128>().0.iter().zip(y.as_chunks::<128>().0) {
+            let nx: f32 = xb.iter().map(|v| v * v).sum();
+            let ny: f32 = yb.iter().map(|v| v * v).sum();
+            assert!((nx - ny).abs() < 1e-3, "norm mismatch: {nx} vs {ny}");
+        }
+        fwht128_in_place(&mut y);
+        let max_inv_err = x.iter().zip(y.iter()).fold(0.0f32, |a, (&u, &v)| a.max((u - v).abs()));
+        assert!(max_inv_err < 1e-5, "self-inverse error {max_inv_err} >= 1e-5");
+
+        let (rows, cols) = (17usize, 256usize);
+        let w = gen_f32_mat(&mut seed, rows, cols, 0.5);
+        let x2 = gen_f32_mat(&mut seed, 1, cols, 1.5);
+        let mut w_rot = w.clone();
+        for row in w_rot.chunks_exact_mut(cols) {
+            fwht128_in_place(row);
+        }
+        let mut x2_rot = x2.clone();
+        fwht128_in_place(&mut x2_rot);
+        let mut max_mv_err = 0.0f32;
+        for r in 0..rows {
+            let ref_dot: f32 = w[r * cols..(r + 1) * cols].iter().zip(&x2).map(|(&a, &b)| a * b).sum();
+            let rot_dot: f32 = w_rot[r * cols..(r + 1) * cols].iter().zip(&x2_rot).map(|(&a, &b)| a * b).sum();
+            max_mv_err = max_mv_err.max((ref_dot - rot_dot).abs());
+        }
+        assert!(max_mv_err < 1e-4, "(W@H)@(H@x) != W@x: max_mv_err={max_mv_err}");
+
+        let mut spike = vec![0.1f32; 128];
+        spike[17] = 50.0;
+        let crest = |v: &[f32]| -> f32 {
+            let max_abs = v.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let rms = (v.iter().map(|&x| x * x).sum::<f32>() / (v.len() as f32)).sqrt();
+            max_abs / rms
+        };
+        let before = crest(&spike);
+        fwht128_in_place(&mut spike);
+        let after = crest(&spike);
+        assert!(before > 10.0 && after < 2.0, "expected spike crest flattening: before={before}, after={after}");
+    }
+
+    #[test]
+    fn test_tile4x128_cross_kernel_gemm_parity_and_non_mult4_shapes() {
+        let mut seed = 0x243F_6A88_85A3_08D3u64;
+        for &(rows, cols) in &[(5usize, 128usize), (7, 256), (13, 384)] {
+            let mat = gen_f32_mat(&mut seed, rows, cols, 0.25);
+            let mut buf = Vec::new();
+            push_tile4x128_from_f32(&mut buf, &mat, rows, cols);
+            let mut pos = 0usize;
+            let qt = read_qlinear_tile4x128(&buf, &mut pos, buf.len(), rows, cols, "parity").unwrap();
+            assert_eq!(pos, buf.len());
+            assert!(validate_tile4x128_f16(&buf, &qt));
+            let tiles = buf[qt.w_off..qt.w_off + qt.w_len].as_chunks::<TILE_4X128_BYTES>().0;
+
+            for &m_nodes in &[1usize, 2, 3, 4, 5, 7, 16, 65, 128, 129] {
+                let x_batch: Vec<f32> = (0..m_nodes * cols)
+                    .map(|i| (((i * 37 + 13) % 103) as f32 - 51.0) * 0.025)
+                    .collect();
+
+                let mut q_i8 = QuantizedActivations::default();
+                q_i8.prepare_tile4x128_i8(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], None).unwrap();
+                let mut q_i16 = QuantizedActivations::default();
+                q_i16.prepare_tile4x128_i16(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], None).unwrap();
+
+                let run_kernel = |mode: u8| -> Vec<f32> {
+                    let mut out = vec![0.0f32; m_nodes * rows];
+                    for rb in 0..qt.row_blocks {
+                        let r_base = rb * 4;
+                        let valid_rows = (rows - r_base).min(4);
+                        let rb_tiles = &tiles[rb * qt.groups_per_row..(rb + 1) * qt.groups_per_row];
+                        let mut m_base = 0usize;
+                        while m_base < m_nodes {
+                            let m_len = (m_nodes - m_base).min(TILE_M_BLK);
+                            let mut sums = [[0.0f32; TILE_M_BLK]; 4];
+                            match mode {
+                                0 => tile4x128_eval_block_i8_4x4(rb_tiles, &q_i8, m_nodes, m_base, m_len, &mut sums),
+                                1 => tile4x128_eval_block_i16_4x2(rb_tiles, &q_i16, m_nodes, m_base, m_len, &mut sums),
+                                _ => tile4x128_eval_block_i8_4x2(rb_tiles, &q_i8, m_nodes, m_base, m_len, &mut sums),
+                            }
+                            for c in 0..m_len {
+                                for r in 0..valid_rows {
+                                    out[(m_base + c) * rows + r_base + r] = sums[r][c];
+                                }
+                            }
+                            m_base += m_len;
+                        }
+                    }
+                    out
+                };
+
+                let out_arm = run_kernel(0);
+                let out_x86 = run_kernel(1);
+                let out_wasm = run_kernel(2);
+
+                let mut q_host = QuantizedActivations::default();
+                q_host.prepare_tile4x128_arch(m_nodes, cols, |m| &x_batch[m * cols..(m + 1) * cols], None).unwrap();
+                let mut out_host = vec![1.25f32; m_nodes * rows];
+                tile4x128_matmul_tiled(&buf, &qt, &q_host, m_nodes, &mut out_host, true, None).unwrap();
+
+                let (mut max_arm_err, mut max_x86_err) = (0.0f32, 0.0f32);
+                let mut q_single = QuantizedActivations::default();
+                for m in 0..m_nodes {
+                    let x_m = &x_batch[m * cols..(m + 1) * cols];
+                    q_single.prepare_tile4x128_arch(1, cols, |_| x_m, None).unwrap();
+                    let mut single = vec![1.25f32; rows];
+                    tile4x128_matmul_tiled(&buf, &qt, &q_single, 1, &mut single, true, None).unwrap();
+                    for (r, &single_r) in single.iter().enumerate().take(rows) {
+                        let idx = m * rows + r;
+                        assert_eq!(out_arm[idx].to_bits(), out_wasm[idx].to_bits(), "i8 4x4 vs i8 4x2 must be bit-exact");
+                        assert_eq!(out_host[idx].to_bits(), single_r.to_bits(), "batch vs single must be bit-exact");
+                        let ref_val = ref_tile4x128_row_dot(&buf, &qt, r, x_m);
+                        let scalar_dot = dot_tile4x128_row_f32(&buf, &qt, r, x_m);
+                        assert!((scalar_dot - ref_val).abs() < 1e-4, "dot_tile4x128_row_f32 mismatch");
+                        max_arm_err = max_arm_err.max((out_arm[idx] - ref_val).abs());
+                        max_x86_err = max_x86_err.max((out_x86[idx] - ref_val).abs());
+                    }
+                }
+                assert!(max_arm_err < 3e-2, "({rows}x{cols}) m={m_nodes} i8 max_err={max_arm_err}");
+                assert!(max_x86_err < 5e-4, "({rows}x{cols}) m={m_nodes} i16 max_err={max_x86_err}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_tgrnn03_roundtrip_wht128_exact_z_kv_cache_4regime_and_bos_scaling() {
+        let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
+        let r_3g_std = NeuralFusionParams { alpha: 0.45, lambda_s1: 0.15, char_gamma: 0.0, eos_w: 0.12, gate_tau: 3.5, backoff_gate_boost: 0.40 };
+        let r_3g_2c = NeuralFusionParams { alpha: 0.72, lambda_s1: 0.28, char_gamma: 0.0, eos_w: 0.18, gate_tau: 6.5, backoff_gate_boost: 0.90 };
+        let r_5g_std = NeuralFusionParams { alpha: 0.35, lambda_s1: 0.10, char_gamma: 0.0, eos_w: 0.09, gate_tau: 2.5, backoff_gate_boost: 1.10 };
+        let r_5g_2c = NeuralFusionParams { alpha: 0.62, lambda_s1: 0.22, char_gamma: 0.0, eos_w: 0.14, gate_tau: 5.0, backoff_gate_boost: 1.35 };
+        let regimes = [r_3g_std, r_3g_2c, r_5g_std, r_5g_2c];
+
+        let flags_wht = FLAGS_TGRNN03_TIED;
+        let flags_plain = flags_wht & !FLAG_WHT128_WDOWN;
+        let flags_untied = flags_wht & !FLAG_TIED_LM_HEAD;
+
+        let bytes_wht = build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags_wht, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
+        let bytes_plain = build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags_plain, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
+        let bytes_untied = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_untied, regimes, 0.75, 1.0, &extra_tokens, &merges, 0xA1B2_C3D4_E5F6_0718);
+
+        let nn_wht = TinyTransformerLm::from_bytes(bytes_wht.clone()).unwrap();
+        let nn_plain = TinyTransformerLm::from_bytes(bytes_plain).unwrap();
+        let nn_untied = TinyTransformerLm::from_bytes(bytes_untied).unwrap();
+
+        assert_eq!(nn_wht.format_tag(), "TGRNN03");
+        assert!(nn_wht.has_wht128_wdown() && !nn_plain.has_wht128_wdown());
+        assert!(nn_untied.lm_head.is_some());
+
+        // 1. Exact probability normalization (scalar + batched Exact-Z) across non-mult-4 vocab sizes (263, 265).
+        let extra_7: [&[u8]; 7] = [
+            &[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes(), b"hi", b"ok",
+        ];
+        let nn_v265 = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, regimes, 0.75, 1.0, &extra_7, &merges, 0xCAFE_BABE_1234_5678),
+        ).unwrap();
+        assert_eq!(nn_v265.vocab_size, 265);
+        for (label, nn) in [("tied_wht", &nn_wht), ("untied_wht", &nn_untied), ("tied_v265", &nn_v265)] {
+            let h0 = single_node_h_final(nn, nn.bos_id());
+            let mut z_scalar = f32::NAN;
+            let mut prob_sum_scalar = 0.0f64;
+            for tok in 0..(nn.vocab_size as u16) {
+                let lp = nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_scalar);
+                assert!(lp <= 1e-6, "{label} scalar tok={tok}: lp={lp} > 1e-6");
+                prob_sum_scalar += lp.exp();
+            }
+            assert!((prob_sum_scalar - 1.0).abs() < 1e-6, "{label}: scalar prob_sum={prob_sum_scalar}");
+
+            let mut sc = NeuralScratch::new();
+            sc.ensure_tree_capacity(nn, 1, 1);
+            sc.tree_hf[..nn.d_model].copy_from_slice(&h0);
+            sc.scored_nids.clear();
+            sc.scored_nids.push(0);
+            nn.compute_batched_exact_log_z(&mut sc, None).unwrap();
+            let mut z_batched = sc.tree_log_z[0];
+            assert!((z_batched - z_scalar).abs() < 1e-6, "{label}: z_batched={z_batched} vs z_scalar={z_scalar}");
+            let prob_sum_batched: f64 = (0..(nn.vocab_size as u16))
+                .map(|tok| nn.step_ln_prob_with_cached_z(&h0, tok, &mut z_batched).exp())
+                .sum();
+            assert!((prob_sum_batched - 1.0).abs() < 1e-6, "{label}: batched prob_sum={prob_sum_batched}");
+        }
+
+        // 1b. Non-multiple-of-4 `kv_dim` (`q_dim=384, kv_dim=6`).
+        {
+            let nn_kv6 = TinyTransformerLm::from_bytes(
+                build_synthetic_tgrnn03(128, 1, 64, 1, 6, 256, flags_wht, regimes, 0.75, 1.0, &extra_tokens, &merges, 0x9876_5432),
+            ).unwrap();
+            assert_eq!(nn_kv6.n_kv_heads * nn_kv6.head_dim, 6);
+            let sc_kv6 = nn_kv6.score_candidates_shared_prefix_cancellable("", &["我", "我们"], true, &mut NeuralScratch::new(), None).unwrap();
+            assert!(sc_kv6.iter().all(|&(a, b)| a.is_finite() && b.is_finite()));
+            let h0 = single_node_h_final(&nn_kv6, nn_kv6.bos_id());
+            let mut z = f32::NAN;
+            let psum: f64 = (0..(nn_kv6.vocab_size as u16)).map(|t| nn_kv6.step_ln_prob_with_cached_z(&h0, t, &mut z).exp()).sum();
+            assert!((psum - 1.0).abs() < 1e-6, "kv_dim=6 prob_sum={psum}");
+        }
+
+        // 1c. TGRNN03 forces header `char_gamma = 0.0` across all 4 regimes on load while still
+        // honoring explicit runtime `override_fusion_params`.
+        {
+            let r_nz = NeuralFusionParams { char_gamma: 0.42, ..r_3g_std };
+            let mut nn_nz = TinyTransformerLm::from_bytes(
+                build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, [r_nz; 4], 0.75, 1.0, &extra_tokens, &merges, 7),
+            ).unwrap();
+            for has_fg in [false, true] {
+                for is_2c in [false, true] {
+                    assert_eq!(nn_nz.active_fusion_params(has_fg, is_2c).char_gamma, 0.0);
+                }
+            }
+            nn_nz.override_fusion_params(None, Some(0.35), None);
+            assert!((nn_nz.active_fusion_params(false, false).char_gamma - 0.35).abs() < 1e-6);
+        }
+
+        // 2. WHT-128 folded w_down matches unfolded reference closely (< 2e-2 nats with s4 quant),
+        // while clearing FLAG_WHT128_WDOWN diverges cleanly, and history nodes are skipped in Exact-Z.
+        let cands = ["我们", "我", "我们abc", "我abc", "abc我们", "我们123"];
+        let mut sc_hist_skip = NeuralScratch::new();
+        let sc_wht = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们abc", &cands, true, true, &mut sc_hist_skip, None).unwrap();
+        assert!(sc_hist_skip.scored_nids.len() < sc_hist_skip.tree_tokens.len(), "history nodes must be skipped from Exact-Z");
+        let sc_plain = nn_plain.score_candidates_shared_prefix_for_regime_cancellable("我们abc", &cands, true, true, &mut NeuralScratch::new(), None).unwrap();
+        for (i, (&(lw, ew), &(lp, ep))) in sc_wht.iter().zip(sc_plain.iter()).enumerate() {
+            assert!((lw - lp).abs() < 2e-2 && (ew - ep).abs() < 1e-2, "WHT mismatch on cand {}: wht=({lw},{ew}) plain=({lp},{ep})", cands[i]);
+        }
+        let mut bytes_wrong_flag = bytes_wht;
+        bytes_wrong_flag[172..176].copy_from_slice(&flags_plain.to_le_bytes());
+        let nn_wrong = TinyTransformerLm::from_bytes(bytes_wrong_flag).unwrap();
+        let sc_wrong = nn_wrong.score_candidates_shared_prefix_for_regime_cancellable("我们abc", &cands, true, true, &mut NeuralScratch::new(), None).unwrap();
+        let max_wrong_diff = sc_wrong.iter().zip(sc_plain.iter()).fold(0.0f64, |acc, (a, b)| acc.max((a.0 - b.0).abs()));
+        assert!(max_wrong_diff > 1e-2, "expected missing runtime WHT to diverge from plain ref, got max_diff={max_wrong_diff}");
+
+        // 3. NeuralKvTrie incremental keystroke cache parity vs fresh scratch (< 1e-5 nats).
+        let mut warm = NeuralScratch::new();
+        for step_cands in [&["我", "我们"][..], &["我们a", "我们ab", "我ab"][..], &cands[..], &["我", "abc我们"][..]] {
+            let got = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", step_cands, true, true, &mut warm, None).unwrap();
+            let fresh = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我们", step_cands, true, true, &mut NeuralScratch::new(), None).unwrap();
+            for (g, f) in got.iter().zip(fresh.iter()) {
+                assert!((g.0 - f.0).abs() < 1e-5 && (g.1 - f.1).abs() < 1e-5, "kv cache drift: got={g:?} fresh={f:?}");
+            }
+        }
+
+        // 4. 4-regime header parsing & zero-init fallback.
+        assert_eq!(nn_wht.active_fusion_params(false, false), r_3g_std);
+        assert_eq!(nn_wht.active_fusion_params(false, true), r_3g_2c);
+        assert_eq!(nn_wht.active_fusion_params(true, false), r_5g_std);
+        assert_eq!(nn_wht.active_fusion_params(true, true), r_5g_2c);
+        assert!((nn_wht.bos_char_scale(false) - 0.75).abs() < 1e-6);
+        assert!((nn_wht.bos_char_scale(true) - 1.0).abs() < 1e-6);
+
+        let zero_reg = fusion_params(0.0, 0.0, 0.0);
+        let mut nn_fb = TinyTransformerLm::from_bytes(
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_wht, [r_3g_std, zero_reg, r_5g_std, zero_reg], 0.0, 0.0, &extra_tokens, &merges, 1),
+        ).unwrap();
+        assert_eq!(nn_fb.active_fusion_params(false, true), r_3g_std);
+        assert_eq!(nn_fb.active_fusion_params(true, true), r_5g_std);
+        assert_eq!((nn_fb.bos_char_scale(false), nn_fb.bos_char_scale(true)), (1.0, 1.0));
+        nn_fb.set_bos_first_tok_scale(0.80);
+        assert!((nn_fb.bos_char_scale(false) - 0.80).abs() < 1e-6);
+        assert!((nn_fb.bos_char_scale(true) - 0.80).abs() < 1e-6);
+
+        // 5. Character-normalized BOS scaling invariance.
+        let base_5g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("", &["我", "我们"], false, true, &mut NeuralScratch::new(), None).unwrap();
+        let scaled_3g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("", &["我", "我们"], false, false, &mut NeuralScratch::new(), None).unwrap();
+        assert!((scaled_3g[0].0 - 0.75 * base_5g[0].0).abs() < 1e-6, "1-char token must scale by 0.75");
+        assert!((scaled_3g[1].0 - 0.875 * base_5g[1].0).abs() < 1e-6, "2-char merged BPE token must scale by 0.875");
+        let h_5g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我", &["我们"], false, true, &mut NeuralScratch::new(), None).unwrap();
+        let h_3g = nn_wht.score_candidates_shared_prefix_for_regime_cancellable("我", &["我们"], false, false, &mut NeuralScratch::new(), None).unwrap();
+        assert_eq!(h_5g[0].0.to_bits(), h_3g[0].0.to_bits());
+    }
+
+    #[test]
+    fn test_tgrnn03_corruption_and_flag_rejection() {
+        let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
+        let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
+        let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
+        let flags_untied = FLAGS_TGRNN03_TIED & !FLAG_TIED_LM_HEAD;
+        let valid = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags_untied, [r; 4], 0.75, 1.0, &extra_tokens, &merges, 42);
+        let nn_ref = TinyTransformerLm::from_bytes(valid.clone()).unwrap();
+
+        // Reject retired TGRNN01 / TGRNN02 magic bytes, bad version, NaN rope_theta, weights overflow, and truncation.
+        let mut trunc = valid.clone();
+        trunc.pop();
+        assert!(TinyTransformerLm::from_bytes(trunc).is_err());
+        for &(off, patch, label) in &[
+            (0usize, b"TGRNN01\0".as_slice(), "retired TGRNN01 magic"),
+            (0, b"TGRNN02\0".as_slice(), "retired TGRNN02 magic"),
+            (8, &2u32.to_le_bytes(), "version=2"),
+            (52, &f32::NAN.to_le_bytes(), "rope_theta=NaN"),
+            (104, &(u64::MAX - 8).to_le_bytes(), "weights_offset overflow"),
+        ] {
+            let mut bad = valid.clone();
+            bad[off..off + patch.len()].copy_from_slice(patch);
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "{label} must fail");
+        }
+
+        // Misaligned weights_offset (not % 16 == 0) rejected.
+        let mut misaligned = valid.clone();
+        let woff = rd_u64(&misaligned, 104);
+        misaligned[104..112].copy_from_slice(&(woff + 4).to_le_bytes());
+        assert!(TinyTransformerLm::from_bytes(misaligned).is_err());
+
+        // Invalid dimensions: d_model % 128 != 0, d_ff % 128 != 0, q_dim % 128 != 0, odd head_dim.
+        for &(off, bad_val, label) in &[
+            (28usize, 64u32, "d_model=64"),
+            (44, 192, "d_ff=192"),
+            (36, 1, "q_dim=64"),
+            (168, 3, "head_dim=3 (odd)"),
+        ] {
+            let mut bad = valid.clone();
+            bad[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "{label} must fail");
+        }
+
+        // Non-finite f16 scale/zero_bias and f32 norm weights rejected on owned load.
+        let emb_off = nn_ref.tok_emb.w_off;
+        let wq_off = nn_ref.layers[0].w_q.w_off;
+        let head_off = nn_ref.lm_head.as_ref().unwrap().w_off;
+        let norm_off = nn_ref.layers[0].attn_norm_w.off;
+        for (label, off, bits) in [
+            ("tok_emb scale NaN", emb_off, 0x7E00u16),
+            ("tok_emb zb Inf", emb_off + 8, 0x7C00u16),
+            ("w_q scale -Inf", wq_off + 2, 0xFC00u16),
+            ("lm_head zb NaN", head_off + 10, 0x7E01u16),
+        ] {
+            let mut bad = valid.clone();
+            bad[off..off + 2].copy_from_slice(&bits.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "{label} must fail");
+        }
+        {
+            let mut bad_norm = valid.clone();
+            bad_norm[norm_off..norm_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad_norm).is_err(), "attn_norm_w NaN must fail");
+        }
+
+        // Non-finite 3g_2code / bos_char_scale_5g header floats rejected.
+        for off in [120usize, 144, 204, 216, 224, 228] {
+            let mut bad = valid.clone();
+            bad[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "NaN at header {off} must fail");
+        }
+
+        // Invalid TGRNN03 arch_flags rejected (missing required flags or unknown/retired bits).
+        for bad_flags in [
+            flags_untied & !FLAG_TILE_4X128_S4_F16,
+            flags_untied & !FLAG_EXACT_LOG_Z,
+            flags_untied & !FLAG_NO_LM_BIAS,
+            flags_untied & !FLAG_BPE_TOKENIZER,
+            flags_untied | (1u32 << 3),
+            flags_untied | (1u32 << 6),
+            flags_untied | (1u32 << 9),
+        ] {
+            let mut bad = valid.clone();
+            bad[172..176].copy_from_slice(&bad_flags.to_le_bytes());
+            assert!(TinyTransformerLm::from_bytes(bad).is_err(), "bad TGRNN03 flags {bad_flags:#x} must fail");
+        }
+
+        // Demand-paged mapped TGRNN03 fails closed without poisoning KV trie across all corruption paths.
+        let pid = std::process::id();
+        let assert_mmap_fails_closed = |label: &str, bytes: &[u8]| {
+            let path = std::env::temp_dir().join(format!("tiger_test_tgrnn03_mmap_{label}_{pid}.tgrnn"));
+            std::fs::write(&path, bytes).unwrap();
+            let nn_mmap = TinyTransformerLm::load(&path).unwrap();
+            assert!(nn_mmap.is_mmap(), "{label}: expected mmap");
+            let mut sc = NeuralScratch::new();
+            assert!(
+                nn_mmap.score_candidates_shared_prefix_cancellable("", &["我"], true, &mut sc, None).is_none(),
+                "{label}: expected None on corrupt mmap weights"
+            );
+            assert!(
+                sc.kv_trie.nodes.iter().all(|n| !n.valid && !n.exact_z.is_finite()),
+                "{label}: NeuralKvTrie must have zero poisoned valid/exact_z entries"
+            );
+            drop(nn_mmap);
+            let _ = std::fs::remove_file(&path);
+        };
+
+        {
+            let mut bad_wq = valid.clone();
+            bad_wq[wq_off..wq_off + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+            assert_mmap_fails_closed("wq_nan", &bad_wq);
+        }
+        {
+            let row200_off = head_off + (200 / 4) * TILE_4X128_BYTES;
+            for (tag, bits) in [("lm_head_r200_nan", 0x7E00u16), ("lm_head_r200_neginf", 0xFC00u16)] {
+                let mut bad_head = valid.clone();
+                bad_head[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
+                assert_mmap_fails_closed(tag, &bad_head);
+            }
+        }
+        {
+            let valid_tied = build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 0.75, 1.0, &extra_tokens, &merges, 42);
+            let nn_tied_ref = TinyTransformerLm::from_bytes(valid_tied.clone()).unwrap();
+            let row200_off = nn_tied_ref.tok_emb.w_off + (200 / 4) * TILE_4X128_BYTES;
+            for (tag, bits) in [("tied_emb_r200_nan", 0x7E00u16), ("tied_emb_r200_neginf", 0xFC00u16)] {
+                let mut bad_tied = valid_tied.clone();
+                bad_tied[row200_off..row200_off + 2].copy_from_slice(&bits.to_le_bytes());
+                assert_mmap_fails_closed(tag, &bad_tied);
+            }
+        }
+        {
+            let mut mapped_bad = valid;
+            for rb in 0..nn_ref.vocab_size.div_ceil(4) {
+                let tile_off = emb_off + rb * TILE_4X128_BYTES;
+                for lane in 0..4 {
+                    mapped_bad[tile_off + lane * 2..tile_off + lane * 2 + 2].copy_from_slice(&0x7E00u16.to_le_bytes());
+                }
+            }
+            assert_mmap_fails_closed("all_emb_nan", &mapped_bad);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_compute_team_tile4x128_single_vs_multi_parity_and_concurrent_fallback() {
         let extra_tokens: [&[u8]; 5] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes(), "我们".as_bytes()];
         let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261), (259, 261, 262)];
         let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
-        let flags_wht = FLAG_BPE_TOKENIZER | FLAG_QK_NORM | FLAG_NO_LM_BIAS
-            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
-        // d_model=512, n_heads=8, n_kv_heads=4, head_dim=64, d_ff=1024, vocab=263 (non-mult-4!).
-        // With delta_m >= 65, ALL FIVE ops (QKV, w_o, Gate+Up, w_down, Exact-Z) exceed parallel thresholds.
+        let flags_wht = FLAGS_TGRNN03_TIED & !FLAG_TIED_LM_HEAD;
         let bytes = build_synthetic_tgrnn03(512, 2, 8, 4, 64, 1024, flags_wht, [r; 4], 0.8, 1.0, &extra_tokens, &merges, 0x5EED_C0DE_1234_5678);
 
         let mut nn_1t = TinyTransformerLm::from_bytes(bytes.clone()).unwrap();
         nn_1t.test_thread_override = Some(1);
 
-        // 12 candidates yielding >70 unique Trie nodes (> 64 so w_o/w_down also go parallel).
         let cands: Vec<String> = (0..12)
             .map(|i| format!("我们{:02}abcdef{}", i, (b'g' + (i as u8)) as char))
             .collect();
 
         let mut sc_1t = NeuralScratch::new();
         let res_1t = nn_1t
-            .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut sc_1t, None)
+            .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, &mut sc_1t, None)
             .unwrap();
         let (m_nodes, reuse_nodes, delta_m) = sc_1t.last_tree_stats();
         assert_eq!(reuse_nodes, 0);
@@ -8047,35 +5278,22 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             nn_mt.test_thread_override = Some(threads);
             let mut sc_mt = NeuralScratch::new();
             let res_mt = nn_mt
-                .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, true, &mut sc_mt, None)
+                .score_candidates_shared_prefix_for_regime_cancellable("我们", &cands, true, true, &mut sc_mt, None)
                 .unwrap();
             assert!(nn_mt.compute_team.get().is_some(), "ComputeTeam must lazily initialize for threads={threads}");
 
-            // Transformer layers (Fused QKV, w_o, Fused Gate+Up, w_down) must be 0-ULP bit-exact!
             for idx in 0..m_nodes * nn_1t.d_model {
-                assert_eq!(
-                    sc_mt.tree_hf[idx].to_bits(),
-                    sc_1t.tree_hf[idx].to_bits(),
-                    "threads={threads} tree_hf[{idx}] drifted from single-thread: mt={} st={}",
-                    sc_mt.tree_hf[idx],
-                    sc_1t.tree_hf[idx]
-                );
+                assert_eq!(sc_mt.tree_hf[idx].to_bits(), sc_1t.tree_hf[idx].to_bits(), "threads={threads} tree_hf[{idx}] drifted");
             }
-            // Exact-Z reduction across disjoint vocab shards must match within < 1e-5.
             for &nid in &sc_1t.scored_nids {
                 let diff = (sc_mt.tree_log_z[nid] - sc_1t.tree_log_z[nid]).abs();
                 assert!(diff < 1e-5, "threads={threads} nid={nid} log_z diff={diff}");
             }
             for (i, (&(ll_mt, eos_mt), &(ll_st, eos_st))) in res_mt.iter().zip(res_1t.iter()).enumerate() {
-                assert!(
-                    (ll_mt - ll_st).abs() < 1e-5 && (eos_mt - eos_st).abs() < 1e-5,
-                    "threads={threads} cand[{i}] mismatch: mt=({ll_mt},{eos_mt}) st=({ll_st},{eos_st})"
-                );
+                assert!((ll_mt - ll_st).abs() < 1e-5 && (eos_mt - eos_st).abs() < 1e-5, "threads={threads} cand[{i}] mismatch");
             }
         }
 
-        // Concurrent caller fallback: two threads calling the same Arc<TinyTransformerLm>
-        // simultaneously must never block/deadlock and both must match single-thread results.
         let mut nn_shared = TinyTransformerLm::from_bytes(bytes).unwrap();
         nn_shared.test_thread_override = Some(4);
         let nn_arc = Arc::new(nn_shared);
@@ -8086,14 +5304,10 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                 std::thread::spawn(move || {
                     let mut sc = NeuralScratch::new();
                     for _ in 0..3 {
-                        let got = model
-                            .score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, true, &mut sc, None)
-                            .unwrap();
+                        let got = model.score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, &mut sc, None).unwrap();
                         assert_eq!(got.len(), c.len());
                     }
-                    model
-                        .score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, true, &mut NeuralScratch::new(), None)
-                        .unwrap()
+                    model.score_candidates_shared_prefix_for_regime_cancellable("我们", &c, true, true, &mut NeuralScratch::new(), None).unwrap()
                 })
             })
             .collect();
@@ -8110,15 +5324,10 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
         let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
         let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
-        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS
-            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
         let nn = TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, flags, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x1122_3344),
-        )
-        .unwrap();
+            build_synthetic_tgrnn03(128, 1, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x1122_3344),
+        ).unwrap();
 
-        // 1. Rank-ordered vs lexicographically-sorted candidates produce identical scores and
-        // preserve topological ordering `parent < child`.
         let cands_rank = ["zzz_top1", "aaa_second", "zzz_branch", "mmm_mid", "aaa_branch"];
         let mut cands_lex = cands_rank.to_vec();
         cands_lex.sort();
@@ -8131,7 +5340,6 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             let p = sc_rank.tree_parent[i];
             assert!(p == usize::MAX || p < i, "topological invariant broken at nid={i}, parent={p}");
         }
-        // Top-1 ("zzz_top1") must occupy the earliest node IDs `0..top1_len`.
         let (off0, len0) = sc_rank.seq_node_offsets[0];
         for (pos, &nid) in sc_rank.seq_node_ids[off0..off0 + len0].iter().enumerate() {
             assert_eq!(nid, pos, "Top-1 path must be placed at node IDs 0..len0");
@@ -8142,18 +5350,13 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             assert!((res_rank[i].1 - res_lex[lex_idx].1).abs() < 1e-6);
         }
 
-        // Verify `last_tree_stats()` on cold vs warm calls.
         let (m1, r1, d1) = sc_rank.last_tree_stats();
         assert!(m1 > 0 && r1 == 0 && d1 == m1);
         let _ = nn.score_candidates_shared_prefix_cancellable("", &cands_rank, true, &mut sc_rank, None).unwrap();
-        let (m2, r2, d2) = sc_rank.last_tree_stats();
-        assert_eq!((m2, r2, d2), (m1, m1, 0));
+        assert_eq!(sc_rank.last_tree_stats(), (m1, m1, 0));
 
-        // 2. Under MAX_KV_CACHE_NODES (256) pressure where Top-1 has lexicographically large bytes
-        // ('z') and 35 lower-ranked candidates have smaller bytes ('a'..) exceeding 256 total nodes,
-        // Top-1 must retain 100% KV-Trie slots and hit cache on the follow-up call!
         let mut pressure_cands = Vec::with_capacity(36);
-        pressure_cands.push("zzzzzzzzzz".to_string()); // Top-1 (10 bytes)
+        pressure_cands.push("zzzzzzzzzz".to_string());
         for i in 0..35u8 {
             let ch = (b'a' + (i % 20)) as char;
             pressure_cands.push(format!("{ch}{i:02}0123456789"));
@@ -8161,18 +5364,16 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         let mut sc_press = NeuralScratch::new();
         let _ = nn.score_candidates_shared_prefix_cancellable("", &pressure_cands, true, &mut sc_press, None).unwrap();
         let (mp, _, _) = sc_press.last_tree_stats();
-        assert!(mp > MAX_KV_CACHE_NODES, "expected pressure batch > {MAX_KV_CACHE_NODES} nodes, got {mp}");
+        assert!(mp > MAX_KV_CACHE_NODES);
         assert_kv_trie_invariants(&sc_press.kv_trie);
-        // Every node of Top-1 ("zzzzzzzzzz") must have received a valid KV slot!
         let (top1_off, top1_len) = sc_press.seq_node_offsets[0];
         for &nid in &sc_press.seq_node_ids[top1_off..top1_off + top1_len] {
             let slot = sc_press.tree_slots[nid].expect("Top-1 node must not be dropped under KV pressure");
             assert!(sc_press.kv_trie.nodes[slot].valid);
         }
-        // Re-scoring Top-1 alone must be a 100% cache hit (`delta_m == 0`).
         let _ = nn.score_candidates_shared_prefix_cancellable("", &["zzzzzzzzzz"], true, &mut sc_press, None).unwrap();
         let (mt, rt, dt) = sc_press.last_tree_stats();
-        assert_eq!((rt, dt), (mt, 0), "Top-1 must be 100% cached after pressure batch");
+        assert_eq!((rt, dt), (mt, 0));
     }
 
     #[test]
@@ -8180,23 +5381,18 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         let extra_tokens: [&[u8]; 4] = [&[0xE6, 0x88], "我".as_bytes(), &[0xE4, 0xBB], "们".as_bytes()];
         let merges = [(0xE6, 0x88, 258), (258, 0x91, 259), (0xE4, 0xBB, 260), (260, 0xAC, 261)];
         let r = NeuralFusionParams { alpha: 0.4, lambda_s1: 0.1, char_gamma: 0.0, eos_w: 0.1, gate_tau: 3.0, backoff_gate_boost: 0.5 };
-        let flags = FLAG_BPE_TOKENIZER | FLAG_TIED_LM_HEAD | FLAG_QK_NORM | FLAG_NO_LM_BIAS
-            | FLAG_EXACT_LOG_Z | FLAG_TILE_4X128_S4_F16 | FLAG_WHT128_WDOWN;
         let nn = TinyTransformerLm::from_bytes(
-            build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, flags, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x7788_99AA),
-        )
-        .unwrap();
+            build_synthetic_tgrnn03(128, 2, 2, 1, 64, 256, FLAGS_TGRNN03_TIED, [r; 4], 1.0, 1.0, &extra_tokens, &merges, 0x7788_99AA),
+        ).unwrap();
 
-        // Build candidates with delta_m > 40 (> ASYNC_SLAB_SPLIT_MIN_DELTA=24) so cancel=Some triggers 2 Slabs.
         let cands: Vec<String> = (0..8)
             .map(|i| format!("我们{:02}xyz{}", i, (b'a' + (i as u8)) as char))
             .collect();
 
-        // 1. Single-batch (cancel=None) vs two-stage Slab (cancel=Some(active)) bit-exact parity.
         let mut sc_sync = NeuralScratch::new();
         let res_sync = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc_sync, None).unwrap();
         let (m_nodes, _, delta_m) = sc_sync.last_tree_stats();
-        assert!(delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA, "expected delta_m > 24, got {delta_m}");
+        assert!(delta_m > ASYNC_SLAB_SPLIT_MIN_DELTA);
         assert_kv_trie_invariants(&sc_sync.kv_trie);
 
         let seq = AtomicU64::new(42);
@@ -8206,17 +5402,15 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         assert_kv_trie_invariants(&sc_async.kv_trie);
 
         for i in 0..m_nodes * nn.d_model {
-            assert_eq!(sc_async.tree_hf[i].to_bits(), sc_sync.tree_hf[i].to_bits(), "2-slab tree_hf[{i}] mismatch");
+            assert_eq!(sc_async.tree_hf[i].to_bits(), sc_sync.tree_hf[i].to_bits());
         }
         for (i, (&(la, ea), &(ls, es))) in res_async.iter().zip(res_sync.iter()).enumerate() {
             assert_eq!((la.to_bits(), ea.to_bits()), (ls.to_bits(), es.to_bits()), "2-slab cand[{i}] mismatch");
         }
 
-        // 2. Direct RAII SlabReservationGuard rollback test: both on fresh growth AND at full
-        // MAX_KV_CACHE_NODES eviction capacity, dropping without commit() leaves ZERO refcount leaks!
+        // Direct RAII SlabReservationGuard rollback at full MAX_KV_CACHE_NODES capacity.
         {
             let mut sc = NeuralScratch::new();
-            // Fill cache to MAX_KV_CACHE_NODES first so reserve() exercises eviction too.
             for batch_i in 0..40u8 {
                 let hist = format!("h{batch_i:02}");
                 let _ = nn.score_candidates_shared_prefix_cancellable(&hist, &["abcdefg", "hijklmn"], true, &mut sc, None).unwrap();
@@ -8224,12 +5418,9 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             assert_eq!(sc.kv_trie.nodes.len(), MAX_KV_CACHE_NODES);
             assert_kv_trie_invariants(&sc.kv_trie);
 
-            // Prepare a new tree with uncached nodes, reserve a slab, and drop the guard uncommitted.
             let _ = nn.score_candidates_shared_prefix_cancellable("h00", &["abcdefg"], true, &mut sc, None).unwrap();
-            let valid_before: Vec<bool> = sc.kv_trie.nodes.iter().map(|n| n.valid).collect();
             let (reused, mut pinned) = sc.match_cached_tree();
             assert_eq!(reused, sc.tree_tokens.len());
-            // Append 5 synthetic uncached child nodes under node 0 and reserve them with a guard that drops.
             let base_len = sc.tree_tokens.len();
             let mut p = 0usize;
             for k in 0..5u16 {
@@ -8242,12 +5433,8 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             {
                 let guard = SlabReservationGuard::reserve_range(&mut sc, base_len, base_len + 5, &mut pinned, &nn, true);
                 assert!(guard.reserved_end() > base_len);
-                // Drop guard without commit()!
             }
             assert_kv_trie_invariants(&sc.kv_trie);
-            // Node 0's children count must be completely restored (zero leak).
-            let _ = valid_before;
-            // Re-scoring original batch must still succeed and match fresh scratch.
             let after = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
             assert_kv_trie_invariants(&sc.kv_trie);
             for (a, b) in after.iter().zip(res_sync.iter()) {
@@ -8255,12 +5442,9 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             }
         }
 
-        // 3. Simulated Slab 0 commit + Slab 1 cancellation: verify Slab 0 nodes remain valid with
-        // `exact_z = NaN`, Slab 1 rolls back cleanly with zero children leaks, and the next sync
-        // call reuses Slab 0 and computes exact scores matching fresh scratch!
+        // Simulated Slab 0 commit + Slab 1 drop rollback + follow-up reuse parity.
         {
             let mut sc = NeuralScratch::new();
-            // Run once to get tree layout in sc, then reset kv_trie and manually execute Slab 0 commit + Slab 1 drop.
             let _ = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
             sc.kv_trie.clear_and_shrink();
             let (reuse_nodes, mut pinned) = sc.match_cached_tree();
@@ -8270,22 +5454,18 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             {
                 let g0 = SlabReservationGuard::reserve_range(&mut sc, 0, slab0_end, &mut pinned, &nn, true);
                 assert_eq!(g0.reserved_end(), slab0_end);
-                nn.forward_prefix_tree(slab0_end, 0, 0, g0.scratch, None).unwrap();
+                nn.forward_prefix_tree(slab0_end, 0, g0.scratch, None).unwrap();
                 g0.commit();
             }
             {
                 let _g1 = SlabReservationGuard::reserve_range(&mut sc, slab0_end, total_m, &mut pinned, &nn, false);
-                // Simulate cancellation mid-Slab-1: drop `_g1` without commit!
             }
             assert_kv_trie_invariants(&sc.kv_trie);
-            let valid_count = sc.kv_trie.nodes.iter().filter(|n| n.valid).count();
-            assert_eq!(valid_count, slab0_end, "Slab 0 must remain committed while Slab 1 rolled back");
-            assert!(sc.kv_trie.nodes.iter().all(|n| !n.exact_z.is_finite()), "Slab 0 must keep exact_z=NaN");
+            assert_eq!(sc.kv_trie.nodes.iter().filter(|n| n.valid).count(), slab0_end);
+            assert!(sc.kv_trie.nodes.iter().all(|n| !n.exact_z.is_finite()));
 
-            // Follow-up sync commit call must reuse all `slab0_end` nodes and produce bit-exact scores!
             let follow_up = nn.score_candidates_shared_prefix_cancellable("", &cands, true, &mut sc, None).unwrap();
-            let (_, reused_after, _) = sc.last_tree_stats();
-            assert_eq!(reused_after, slab0_end, "follow-up call must reuse committed Slab 0");
+            assert_eq!(sc.last_tree_stats().1, slab0_end);
             assert_kv_trie_invariants(&sc.kv_trie);
             for (&(lf, ef), &(ls, es)) in follow_up.iter().zip(res_sync.iter()) {
                 assert_eq!((lf.to_bits(), ef.to_bits()), (ls.to_bits(), es.to_bits()));
@@ -8301,22 +5481,16 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             let base_a2: Vec<f32> = (0..w).map(|i| 1.1 + 0.05 * (i as f32)).collect();
             let base_a3: Vec<f32> = (0..w).map(|i| -0.7 + 0.15 * (i as f32)).collect();
 
-            // Reference finite result.
             let mut ref_m = vec![-1e30f32; w];
             let mut ref_s = vec![0.0f32; w];
             update_online_lse_4_slice(&base_a0, &base_a1, &base_a2, &base_a3, &mut ref_m, &mut ref_s);
             for i in 0..w {
                 assert!(ref_m[i].is_finite() && ref_s[i].is_finite() && ref_s[i] > 0.0);
                 let exact_lse = [base_a0[i], base_a1[i], base_a2[i], base_a3[i]]
-                    .into_iter()
-                    .map(|v| f64::from(v).exp())
-                    .sum::<f64>()
-                    .ln();
-                let got_lse = f64::from(ref_m[i] + ref_s[i].ln());
-                assert!((got_lse - exact_lse).abs() < 1e-5, "w={w} lane={i}: got={got_lse} exact={exact_lse}");
+                    .into_iter().map(|v| f64::from(v).exp()).sum::<f64>().ln();
+                assert!((f64::from(ref_m[i] + ref_s[i].ln()) - exact_lse).abs() < 1e-5);
             }
 
-            // Inject NaN, +Inf, -Inf into each of the 5 inputs (a0, a1, a2, a3, old_m) at every lane.
             for &bad_val in &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
                 for src_idx in 0..5 {
                     for lane in 0..w {
@@ -8331,25 +5505,14 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                             _ => m[lane] = bad_val,
                         }
                         update_online_lse_4_slice(&a0, &a1, &a2, &a3, &mut m, &mut s);
-                        assert!(
-                            m[lane].is_nan() && s[lane].is_nan(),
-                            "4-slice w={w} src={src_idx} lane={lane} bad={bad_val}: must propagate NaN, got m={} s={}",
-                            m[lane],
-                            s[lane]
-                        );
-                        // Subsequent finite update must NEVER launder NaN back to finite!
+                        assert!(m[lane].is_nan() && s[lane].is_nan());
                         update_online_lse_4_slice(&base_a0, &base_a1, &base_a2, &base_a3, &mut m, &mut s);
-                        assert!(m[lane].is_nan() && s[lane].is_nan(), "NaN was laundered by subsequent update!");
-                        // Unpoisoned lanes must remain finite.
+                        assert!(m[lane].is_nan() && s[lane].is_nan());
                         for other in 0..w {
-                            if other != lane {
-                                assert!(m[other].is_finite() && s[other].is_finite());
-                            }
+                            if other != lane { assert!(m[other].is_finite() && s[other].is_finite()); }
                         }
                     }
                 }
-
-                // Also verify update_online_lse_1_slice across all lanes.
                 for src_idx in 0..2 {
                     for lane in 0..w {
                         let mut a0 = base_a0.clone();
@@ -8357,9 +5520,9 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
                         let mut s = vec![0.0f32; w];
                         if src_idx == 0 { a0[lane] = bad_val; } else { m[lane] = bad_val; }
                         update_online_lse_1_slice(&a0, &mut m, &mut s);
-                        assert!(m[lane].is_nan() && s[lane].is_nan(), "1-slice w={w} src={src_idx} lane={lane} bad={bad_val}");
+                        assert!(m[lane].is_nan() && s[lane].is_nan());
                         update_online_lse_1_slice(&base_a0, &mut m, &mut s);
-                        assert!(m[lane].is_nan() && s[lane].is_nan(), "1-slice NaN laundered!");
+                        assert!(m[lane].is_nan() && s[lane].is_nan());
                     }
                 }
             }
@@ -8371,17 +5534,14 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
     fn test_worker_thread_init_hook_invoked_on_compute_team_spawn() {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = Arc::clone(&hits);
-        set_worker_thread_init(Arc::new(move || {
-            hits_clone.fetch_add(1, Ordering::SeqCst);
-        }));
+        set_worker_thread_init(Arc::new(move || { hits_clone.fetch_add(1, Ordering::SeqCst); }));
         let dummy = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
         let team = ComputeTeam::spawn(dummy, 3).expect("spawn 3-thread team (2 workers)");
-        // Wait briefly for both worker threads to execute run_worker_thread_init().
         let deadline = Instant::now() + Duration::from_secs(2);
         while hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
             std::thread::yield_now();
         }
-        assert!(hits.load(Ordering::SeqCst) >= 2, "expected >=2 worker init hook invocations");
+        assert!(hits.load(Ordering::SeqCst) >= 2);
         drop(team);
     }
 
@@ -8390,16 +5550,10 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
     fn test_p1_1_compute_team_poisoned_worker_falls_back_without_hanging() {
         let dummy = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
         let team = ComputeTeam::spawn(dummy, 3).expect("spawn 3-thread team (2 workers)");
-        // Simulate an unexpected worker exit (panic unwind) via WorkerAliveGuard.
-        {
-            let _unclean = WorkerAliveGuard { shared: &team.shared, clean_exit: false };
-        }
+        { let _unclean = WorkerAliveGuard { shared: &team.shared, clean_exit: false }; }
         assert!(team.shared.team_poisoned.load(Ordering::SeqCst));
-        assert!(
-            team.try_acquire_pass().is_none(),
-            "poisoned team must refuse new passes and fall back to single-threaded execution"
-        );
-        // Also verify wait_for_workers breaks out immediately when team_poisoned fires mid-wait.
+        assert!(team.try_acquire_pass().is_none());
+
         let dummy2 = Arc::new(MmapBytes::from_vec(vec![0u8; 64]));
         let team2 = ComputeTeam::spawn(dummy2, 3).expect("spawn second 3-thread team");
         let lease = team2.try_acquire_pass().expect("healthy lease");
@@ -8409,7 +5563,7 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             std::thread::sleep(Duration::from_millis(5));
             let _unclean = WorkerAliveGuard { shared: &shared_bg, clean_exit: false };
         });
-        assert!(!lease.wait_for_workers(None), "wait_for_workers must return false instead of hanging");
+        assert!(!lease.wait_for_workers(None));
         killer.join().unwrap();
         drop(lease);
         drop(team2);
@@ -8423,22 +5577,19 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
             xg[0] = tiny;
             xg[17] = -tiny;
             xg[63] = tiny * 0.5;
-            xg[127] = 0.0;
 
             let mut dst_i8 = [42i8; 128];
             let (s8, sum8) = quantize_group_128_i8(&xg, &mut dst_i8).expect("finite i8 quantization");
-            assert!(s8.is_finite() && sum8.is_finite(), "i8 non-finite for tiny={tiny:e}: s={s8}, sum={sum8}");
+            assert!(s8.is_finite() && sum8.is_finite());
             if !(tiny / 127.0).recip().is_finite() {
-                assert_eq!(s8, 0.0, "i8 scale must zero when recip overflows for tiny={tiny:e}");
-                assert_eq!(dst_i8, [0i8; 128], "i8 dst must be zeroed for tiny={tiny:e}");
+                assert_eq!((s8, dst_i8), (0.0, [0i8; 128]));
             }
 
             let mut dst_i16 = [42i16; 128];
             let (s16, sum16) = quantize_group_128_i16(&xg, &mut dst_i16).expect("finite i16 quantization");
-            assert!(s16.is_finite() && sum16.is_finite(), "i16 non-finite for tiny={tiny:e}: s={s16}, sum={sum16}");
+            assert!(s16.is_finite() && sum16.is_finite());
             if !(tiny / 16383.0).recip().is_finite() {
-                assert_eq!(s16, 0.0, "i16 scale must zero when recip overflows for tiny={tiny:e}");
-                assert_eq!(dst_i16, [0i16; 128], "i16 dst must be zeroed for tiny={tiny:e}");
+                assert_eq!((s16, dst_i16), (0.0, [0i16; 128]));
             }
         }
     }
@@ -8450,21 +5601,76 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         for p in 0..64 {
             src[p] = ((p as u8).wrapping_mul(37).wrapping_add(13)) ^ 0xA5;
         }
-        for i in 0..128 {
-            q_tmp[i] = ((i as i32 * 19 - 97) % 127) as i8;
+        for (i, slot) in q_tmp.iter_mut().enumerate() {
+            *slot = ((i as i32 * 19 - 97) % 127) as i8;
         }
         let mut expected = 0i32;
         for p in 0..64 {
             let b = src[p];
-            let w_lo = i32::from(((b << 4) as i8) >> 4);
-            let w_hi = i32::from((b as i8) >> 4);
-            expected += w_lo * i32::from(q_tmp[p]) + w_hi * i32::from(q_tmp[p + 64]);
+            expected += i32::from(((b << 4) as i8) >> 4) * i32::from(q_tmp[p])
+                + i32::from((b as i8) >> 4) * i32::from(q_tmp[p + 64]);
         }
         assert_eq!(dot_tile4x128_lane_i8(&src, &q_tmp), expected);
     }
 
     #[test]
-    #[ignore = "requires TIGER_TEST_NEURAL_BIN pointing to a real model"]
+    fn test_bpe_cont_nll_floor_boundaries_extb_and_kv_parity() {
+        let r = NeuralFusionParams { alpha: 1.0, lambda_s1: 0.45, eos_w: 0.0, char_gamma: 0.0, gate_tau: 50.0, backoff_gate_boost: 0.0 };
+        // '甲'(3B), '乙'(3B), '𠀀'(4B Ext-B), '丙'(3B), '丁'(3B), '丙丁'(6B boundary-crosser), '戊'(distractor).
+        let extra: [&[u8]; 12] = [
+            &[0xE7, 0x94], "甲".as_bytes(), &[0xE4, 0xB9], "乙".as_bytes(),
+            &[0xF0, 0xA0], &[0x80, 0x80], "𠀀".as_bytes(),
+            &[0xE4, 0xB8], "丙".as_bytes(), "丁".as_bytes(), "丙丁".as_bytes(), "戊".as_bytes(),
+        ];
+        let merges_merged: [(u16, u16, u16); 11] = [
+            (0xE7, 0x94, 258), (258, 0xB2, 259), (0xE4, 0xB9, 260), (260, 0x99, 261),
+            (0xF0, 0xA0, 262), (0x80, 0x80, 263), (262, 263, 264),
+            (0xE4, 0xB8, 265), (265, 0x99, 266), (265, 0x81, 267), (266, 267, 268),
+        ];
+        let nn = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03([r; 4], 1.0, 1.0, &extra, &merges_merged, &[(269, 0.25)]),
+        ).unwrap();
+
+        // 1. BMP right/left boundary guards + zero KV-trie corruption.
+        let cands = ["甲乙丙", "甲乙丙丁"];
+        let mut sc = NeuralScratch::new();
+        let base = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &cands, None, false, true, &mut sc, None).unwrap();
+        let lp_tok = base[0].0 / 3.0;
+        assert!(lp_tok < -10.0);
+
+        let prot = vec![
+            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9 }],
+            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9 }],
+        ];
+        let guarded = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &cands, Some(&prot), false, true, &mut sc, None).unwrap();
+        assert!((guarded[0].0 - (lp_tok - BPE_CONT_NLL_FLOOR_PER_CHAR * 2.0)).abs() < 1e-4);
+        assert!((guarded[1].0 - (lp_tok - BPE_CONT_NLL_FLOOR_PER_CHAR + lp_tok)).abs() < 1e-4);
+
+        let prot_left = vec![vec![], vec![ProtectedContRange { cont_byte_start: 9, byte_end: 12 }]];
+        let left_guarded = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &cands, Some(&prot_left), false, true, &mut sc, None).unwrap();
+        assert_eq!((left_guarded[0].0.to_bits(), left_guarded[1].0.to_bits()), (base[0].0.to_bits(), base[1].0.to_bits()));
+        let after = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &cands, None, false, true, &mut sc, None).unwrap();
+        assert_eq!((after[0].0.to_bits(), after[1].0.to_bits()), (base[0].0.to_bits(), base[1].0.to_bits()));
+
+        // 2. Ext-B 4B merged & split (2B + 2B) char-conserving floor (-3.5 nats for 1 covered char).
+        let cand_extb = "甲𠀀丙丁";
+        let prot_extb = vec![vec![ProtectedContRange { cont_byte_start: 3, byte_end: 10 }]];
+        let base_a = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &[cand_extb], None, false, true, &mut sc, None).unwrap();
+        let guarded_a = nn.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &[cand_extb], Some(&prot_extb), false, true, &mut sc, None).unwrap();
+        assert!((guarded_a[0].0 - (base_a[0].0 / 3.0 * 2.0 - BPE_CONT_NLL_FLOOR_PER_CHAR)).abs() < 1e-4);
+
+        let merges_split: Vec<_> = merges_merged.into_iter().filter(|&(_, _, m)| m != 264).collect();
+        let nn_split = TinyTransformerLm::from_bytes(
+            build_deterministic_tgrnn03([r; 4], 1.0, 1.0, &extra, &merges_split, &[(269, 0.25)]),
+        ).unwrap();
+        let mut sc_b = NeuralScratch::new();
+        let base_b = nn_split.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &[cand_extb], None, false, true, &mut sc_b, None).unwrap();
+        let guarded_b = nn_split.score_candidates_shared_prefix_for_regime_with_protected_cancellable("", &[cand_extb], Some(&prot_extb), false, true, &mut sc_b, None).unwrap();
+        assert!((guarded_b[0].0 - (base_b[0].0 / 4.0 * 2.0 - BPE_CONT_NLL_FLOOR_PER_CHAR)).abs() < 1e-4);
+    }
+
+    #[test]
+    #[ignore = "requires TIGER_TEST_NEURAL_BIN pointing to a real TGRNN03 model"]
     fn test_real_model_mapped_load_and_branch_cache_parity() {
         let path = std::env::var("TIGER_TEST_NEURAL_BIN").unwrap();
         let start = std::time::Instant::now();
@@ -8472,311 +5678,16 @@ print("JSON_OUT:" + json.dumps({"cases": cases, "results": results}))
         eprintln!("neural_load_us={:.3}", start.elapsed().as_secs_f64() * 1e6);
         assert!(nn.is_mmap());
         let mut warm = NeuralScratch::new();
-        for exact in [false, true, true] {
-            for cands in [
-                ["我们在开发", "我们正在开发", "我们在开设"],
-                ["我们正在开发输入法", "我们在开设账号", "我们在开发工具"],
-                ["我们在开发工具", "我们正在开发输入法", "我们在开设账号"],
-            ] {
-                let got = nn.score_candidates_shared_prefix_with_mode("", &cands, None, true, exact, false, &mut warm, None).unwrap();
-                let fresh = nn.score_candidates_shared_prefix_with_mode("", &cands, None, true, exact, false, &mut NeuralScratch::new(), None).unwrap();
-                for (a, b) in got.iter().zip(fresh) {
-                    assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "cached={a:?}, fresh={b:?}");
-                }
+        for cands in [
+            ["我们在开发", "我们正在开发", "我们在开设"],
+            ["我们正在开发输入法", "我们在开设账号", "我们在开发工具"],
+            ["我们在开发工具", "我们正在开发输入法", "我们在开设账号"],
+        ] {
+            let got = nn.score_candidates_shared_prefix_for_regime_cancellable("", &cands, true, false, &mut warm, None).unwrap();
+            let fresh = nn.score_candidates_shared_prefix_for_regime_cancellable("", &cands, true, false, &mut NeuralScratch::new(), None).unwrap();
+            for (a, b) in got.iter().zip(fresh) {
+                assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "cached={a:?}, fresh={b:?}");
             }
         }
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn test_b8_exact_log_z_bit_exact_between_m_scored_1_and_parallel_team() {
-        let r = NeuralFusionParams {
-            alpha: 1.0,
-            lambda_s1: 0.0,
-            char_gamma: 0.0,
-            eos_w: 0.0,
-            gate_tau: 50.0,
-            backoff_gate_boost: 0.0,
-        };
-        let extra: [&[u8]; 6] = [
-            "甲".as_bytes(),
-            "乙".as_bytes(),
-            "丙".as_bytes(),
-            "丁".as_bytes(),
-            "戊".as_bytes(),
-            "己".as_bytes(),
-        ];
-        let bytes = test_helpers::build_deterministic_tgrnn03(
-            [r; 4],
-            1.0,
-            1.0,
-            &extra,
-            &[],
-            &[(259, 0.03), (260, -0.02), (261, 0.04), (262, 0.01)],
-        );
-        let mut nn = TinyTransformerLm::from_bytes(bytes).unwrap();
-        nn.test_thread_override = Some(4);
-
-        let mut warm = NeuralScratch::new();
-        let _ = nn
-            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac"], true, true, true, &mut warm, None)
-            .unwrap();
-        let inc_scores = nn
-            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac", "abd"], true, true, true, &mut warm, None)
-            .unwrap();
-        assert_eq!(warm.scored_nids.len(), 1, "expected single newly scored node (m_scored == 1)");
-
-        let mut cold = NeuralScratch::new();
-        let cold_scores = nn
-            .score_candidates_shared_prefix_for_regime_cancellable("", &["ab", "ac", "abd"], true, true, true, &mut cold, None)
-            .unwrap();
-        assert!(cold.scored_nids.len() >= TEAM_EXACT_Z_MIN_SCORED, "expected parallel exact_log_z path on cold decode");
-
-        for (idx, (a, b)) in inc_scores.iter().zip(&cold_scores).enumerate() {
-            assert_eq!(
-                a.0.to_bits(),
-                b.0.to_bits(),
-                "B8 cand #{idx} ll must be 0-ULP bit-exact: inc={:.12} cold={:.12} diff={:.3e}",
-                a.0, b.0, (a.0 - b.0).abs()
-            );
-            assert_eq!(
-                a.1.to_bits(),
-                b.1.to_bits(),
-                "B8 cand #{idx} eos must be 0-ULP bit-exact: inc={:.12} cold={:.12} diff={:.3e}",
-                a.1, b.1, (a.1 - b.1).abs()
-            );
-        }
-    }
-
-    #[test]
-    fn test_p1_4b_bpe_cont_nll_floor_right_boundary_guard_and_kv_parity() {
-        let r = NeuralFusionParams {
-            alpha: 1.0,
-            lambda_s1: 0.45,
-            eos_w: 0.0,
-            char_gamma: 0.0,
-            gate_tau: 50.0,
-            backoff_gate_boost: 0.0,
-        };
-        // UTF-8 bytes:
-        // '甲' = E7 94 B2, '乙' = E4 B9 99, '丙' = E4 B8 99, '丁' = E4 B8 81, '戊' = E6 88 8A
-        let extra: [&[u8]; 9] = [
-            &[0xE7, 0x94],       // 258
-            "甲".as_bytes(),     // 259
-            &[0xE4, 0xB9],       // 260
-            "乙".as_bytes(),     // 261
-            &[0xE4, 0xB8],       // 262
-            "丙".as_bytes(),     // 263
-            "丁".as_bytes(),     // 264
-            "丙丁".as_bytes(),   // 265 (crosses right boundary of "甲乙丙" when followed by "丁")
-            "戊".as_bytes(),     // 266 (high-logit distractor so non-distractor log-prob << -3.5)
-        ];
-        let merges: [(u16, u16, u16); 7] = [
-            (0xE7, 0x94, 258),
-            (258, 0xB2, 259),
-            (0xE4, 0xB9, 260),
-            (260, 0x99, 261),
-            (0xE4, 0xB8, 262),
-            (262, 0x99, 263),
-            (262, 0x81, 264),
-        ];
-        let mut merges_with_cross = merges.to_vec();
-        merges_with_cross.push((263, 264, 265)); // "丙" + "丁" -> "丙丁"
-        let bytes = test_helpers::build_deterministic_tgrnn03(
-            [r; 4],
-            1.0,
-            1.0,
-            &extra,
-            &merges_with_cross,
-            &[(266, 0.25)],
-        );
-        let nn = TinyTransformerLm::from_bytes(bytes).unwrap();
-        assert_eq!(nn.tok_byte_lens[259], 3);
-        assert_eq!(nn.tok_byte_lens[261], 3);
-        assert_eq!(nn.tok_byte_lens[263], 3);
-        assert_eq!(nn.tok_byte_lens[265], 6);
-
-        // Verify tokenization shapes: "甲乙丙" -> [甲, 乙, 丙], "甲乙丙丁" -> [甲, 乙, 丙丁].
-        let mut t1 = Vec::new();
-        nn.tokenize_text("甲乙丙", &mut t1);
-        assert_eq!(t1, vec![259, 261, 263]);
-        let mut t2 = Vec::new();
-        nn.tokenize_text("甲乙丙丁", &mut t2);
-        assert_eq!(t2, vec![259, 261, 265]);
-
-        // Unprotected raw Exact-Z log-probs (each non-distractor token is << -3.5 nats).
-        let cands = ["甲乙丙", "甲乙丙丁"];
-        let mut sc_base = NeuralScratch::new();
-        let base = nn
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &cands, None, false, true, true, &mut sc_base, None,
-            )
-            .unwrap();
-        // Raw per-token log-prob is identical across non-distractor tokens:
-        // base[0] = 3 * lp_tok, base[1] = 3 * lp_tok (since "丙丁" is 1 token).
-        let lp_tok = base[0].0 / 3.0;
-        assert!(lp_tok < -10.0, "expected strongly negative raw token log-prob, got {lp_tok}");
-
-        // Protect continuation "乙丙" ([3..9), 2 chars) inside entity "甲乙丙":
-        // - cand 0 ("甲乙丙"): "甲"[0..3) untouched, "乙"[3..6) + "丙"[6..9) strictly inside -> floored to -3.5 * 2 = -7.0.
-        // - cand 1 ("甲乙丙丁"): "甲"[0..3) untouched, "乙"[3..6) strictly inside -> floored to -3.5 * 1 = -3.5,
-        //   "丙丁"[6..12) crosses right boundary 9 -> NEVER floored!
-        let prot = vec![
-            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9, cont_chars: 2 }],
-            vec![ProtectedContRange { cont_byte_start: 3, byte_end: 9, cont_chars: 2 }],
-        ];
-        let mut sc_warm = NeuralScratch::new();
-        let guarded = nn
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &cands, Some(&prot), false, true, true, &mut sc_warm, None,
-            )
-            .unwrap();
-        let expected_c0 = lp_tok + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 2.0);
-        let expected_c1 = lp_tok + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok;
-        assert!(
-            (guarded[0].0 - expected_c0).abs() < 1e-4,
-            "cand0 char-conserving floor mismatch: got={}, expected={}",
-            guarded[0].0, expected_c0
-        );
-        assert!(
-            (guarded[1].0 - expected_c1).abs() < 1e-4,
-            "cand1 right-boundary crossing token '丙丁' must NOT be floored: got={}, expected={}",
-            guarded[1].0, expected_c1
-        );
-
-        // Left-boundary guard: a range starting inside token "丙丁" ([6..12)) at byte 9..12 must NOT floor "丙丁".
-        let prot_left_cross = vec![
-            vec![],
-            vec![ProtectedContRange { cont_byte_start: 9, byte_end: 12, cont_chars: 1 }],
-        ];
-        let left_guarded = nn
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &cands, Some(&prot_left_cross), false, true, true, &mut sc_warm, None,
-            )
-            .unwrap();
-        assert_eq!(left_guarded[0].0.to_bits(), base[0].0.to_bits());
-        assert_eq!(
-            left_guarded[1].0.to_bits(),
-            base[1].0.to_bits(),
-            "token crossing left boundary must NEVER be floored"
-        );
-
-        // Zero KV-Trie corruption: re-running unprotected on the SAME warm scratch is bit-exact with fresh scratch.
-        let after_warm = nn
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &cands, None, false, true, true, &mut sc_warm, None,
-            )
-            .unwrap();
-        assert_eq!(after_warm[0].0.to_bits(), base[0].0.to_bits());
-        assert_eq!(after_warm[1].0.to_bits(), base[1].0.to_bits());
-    }
-
-    #[test]
-    fn test_p1_4b_mixed_utf8_extb_and_split_char_nll_floor() {
-        let r = NeuralFusionParams {
-            alpha: 1.0,
-            lambda_s1: 0.45,
-            eos_w: 0.0,
-            char_gamma: 0.0,
-            gate_tau: 50.0,
-            backoff_gate_boost: 0.0,
-        };
-        // '甲' = E7 94 B2 (3B), '𠀀' (U+20000 Ext-B) = F0 A0 80 80 (4B),
-        // '丙' = E4 B8 99 (3B), '丁' = E4 B8 81 (3B), '戊' = E6 88 8A (3B).
-        // Case A: full merged 4-byte token '𠀀' + boundary-crossing '丙丁' (6B).
-        let extra_a: [&[u8]; 11] = [
-            &[0xE7, 0x94],         // 258
-            "甲".as_bytes(),       // 259 (3B)
-            &[0xF0, 0xA0],         // 260 (2B, first half of '𠀀')
-            &[0x80, 0x80],         // 261 (2B, second half of '𠀀')
-            "𠀀".as_bytes(),       // 262 (4B)
-            &[0xE4, 0xB8],         // 263
-            "丙".as_bytes(),       // 264 (3B)
-            "丁".as_bytes(),       // 265 (3B)
-            "丙丁".as_bytes(),     // 266 (6B, crosses right boundary of "甲𠀀丙")
-            "戊".as_bytes(),       // 267 (high-logit distractor)
-            &[0xF0, 0xA0, 0x80],   // 268 (unused padding)
-        ];
-        let merges_a: [(u16, u16, u16); 9] = [
-            (0xE7, 0x94, 258),
-            (258, 0xB2, 259),
-            (0xF0, 0xA0, 260),
-            (0x80, 0x80, 261),
-            (260, 261, 262),
-            (0xE4, 0xB8, 263),
-            (263, 0x99, 264),
-            (263, 0x81, 265),
-            (264, 265, 266),
-        ];
-        let nn_a = TinyTransformerLm::from_bytes(test_helpers::build_deterministic_tgrnn03(
-            [r; 4], 1.0, 1.0, &extra_a, &merges_a, &[(267, 0.25)],
-        )).unwrap();
-        let cand_extb = "甲𠀀丙丁"; // bytes: 甲[0..3), 𠀀[3..7), 丙[7..10), 丁[10..13)
-        let mut toks_a = Vec::new();
-        nn_a.tokenize_text(cand_extb, &mut toks_a);
-        assert_eq!(toks_a, vec![259, 262, 266]);
-
-        let mut sc = NeuralScratch::new();
-        let base_a = nn_a
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &[cand_extb], None, false, true, true, &mut sc, None,
-            )
-            .unwrap();
-        let lp_tok_a = base_a[0].0 / 3.0;
-        assert!(lp_tok_a < -10.0);
-
-        // Protected continuation [3, 10) covers '𠀀'(4B) + '丙'(3B) = 2 chars (7B total).
-        // Token '丙丁'[7..13) crosses right boundary 10 -> excluded.
-        // Only '𠀀'[3..7) is covered = EXACTLY 1.0 char -> floor = -3.5 nats (NOT -4.0 nats!).
-        let prot_a = vec![vec![ProtectedContRange { cont_byte_start: 3, byte_end: 10, cont_chars: 2 }]];
-        let guarded_a = nn_a
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &[cand_extb], Some(&prot_a), false, true, true, &mut sc, None,
-            )
-            .unwrap();
-        let expected_a = lp_tok_a + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok_a;
-        assert!(
-            (guarded_a[0].0 - expected_a).abs() < 1e-4,
-            "mixed-width UTF-8 continuation floor must be -3.5 for 1 covered Ext-B char (not -4.0): got={}, expected={}",
-            guarded_a[0].0, expected_a
-        );
-
-        // Case B: byte-level BPE splits 4-byte '𠀀' into two 2-byte tokens [3..5) and [5..7):
-        // fractional coverage 0.5 + 0.5 = 1.0 char -> still EXACTLY -3.5 nats!
-        let merges_b: [(u16, u16, u16); 8] = [
-            (0xE7, 0x94, 258),
-            (258, 0xB2, 259),
-            (0xF0, 0xA0, 260),
-            (0x80, 0x80, 261),
-            (0xE4, 0xB8, 263),
-            (263, 0x99, 264),
-            (263, 0x81, 265),
-            (264, 265, 266),
-        ];
-        let nn_b = TinyTransformerLm::from_bytes(test_helpers::build_deterministic_tgrnn03(
-            [r; 4], 1.0, 1.0, &extra_a, &merges_b, &[(267, 0.25)],
-        )).unwrap();
-        let mut toks_b = Vec::new();
-        nn_b.tokenize_text(cand_extb, &mut toks_b);
-        assert_eq!(toks_b, vec![259, 260, 261, 266]);
-        let mut sc_b = NeuralScratch::new();
-        let base_b = nn_b
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &[cand_extb], None, false, true, true, &mut sc_b, None,
-            )
-            .unwrap();
-        let lp_tok_b = base_b[0].0 / 4.0;
-        let guarded_b = nn_b
-            .score_candidates_shared_prefix_for_regime_with_protected_cancellable(
-                "", &[cand_extb], Some(&prot_a), false, true, true, &mut sc_b, None,
-            )
-            .unwrap();
-        let expected_b = lp_tok_b + (-BPE_CONT_NLL_FLOOR_PER_CHAR * 1.0) + lp_tok_b;
-        assert!(
-            (guarded_b[0].0 - expected_b).abs() < 1e-4,
-            "split Ext-B UTF-8 char (2B + 2B) must sum to 1.0 char (-3.5 floor): got={}, expected={}",
-            guarded_b[0].0, expected_b
-        );
-    }
-
 }

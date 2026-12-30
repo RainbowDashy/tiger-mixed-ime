@@ -1295,7 +1295,6 @@ pub(crate) fn plan_b_stage2_rerank(
         model_history,
         &texts,
         true,
-        nn.exact_log_z(),
         lm.has_fivegram(),
         scratch,
         cancel_token,

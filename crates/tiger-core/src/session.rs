@@ -8057,12 +8057,12 @@ mod tests {
 
     #[test]
     fn test_session_revision_two_phase_defer_refine_and_space_commit() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
         use crate::neural::TinyTransformerLm;
 
         let mut engine = mini_engine();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
 
         let mut session = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
         assert_eq!(session.revision(), 0);
@@ -8093,11 +8093,11 @@ mod tests {
 
     #[test]
     fn test_detached_refinement_rejects_stale_revision_and_cancelled_output() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
         use crate::neural::TinyTransformerLm;
         let mut engine = mini_engine();
-        let cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&cfg, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
         let mut session = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
         let generation = AtomicU64::new(1);
         let token = NeuralCancelToken::new(&generation, 1);
@@ -8121,13 +8121,13 @@ mod tests {
 
     #[test]
     fn test_p1_3_detached_refinement_rejects_out_of_band_store_pack_and_engine_revisions() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
         use crate::neural::TinyTransformerLm;
         use tiger_types::UpsertPhraseRequest;
 
         let mut engine = mini_engine();
-        let nn_cfg = SyntheticConfig { alpha_3g: 0.05, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(0.05, 0.0, 20.0); 4], &['写', '人', '仅'], &[]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
 
         let cfg = DecodeConfig {
             enable_user_learning: true,
@@ -8179,12 +8179,12 @@ mod tests {
 
     #[test]
     fn test_p0_6_commit_stage2_never_preempted_by_cancelled_token() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
         use crate::neural::TinyTransformerLm;
 
         let mut engine = mini_engine();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['人', '仅'], &[(6, 0.0), (7, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
 
         let cfg = DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() };
         let seq = AtomicU64::new(99);
@@ -8446,12 +8446,12 @@ mod tests {
 
     #[test]
     fn test_phase2a_dual_track_cache_separation_and_inject_joined_exact_cache() {
-        use crate::neural::test_helpers::{build_synthetic_tgrnn01, SyntheticConfig};
+        use crate::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
         use crate::neural::TinyTransformerLm;
 
         let mut engine = mini_engine();
-        let nn_cfg = SyntheticConfig { alpha_3g: 1.0, eos_w_3g: 0.0, gate_tau_3g: 20.0, ..SyntheticConfig::default() };
-        engine.set_neural(TinyTransformerLm::from_bytes(build_synthetic_tgrnn01(&nn_cfg, &['写', '人', '仅'], &[(6, 0.0), (7, 0.0), (8, 8.0)], true)).unwrap());
+        let bytes = build_deterministic_tgrnn03_for_chars([fusion_params(1.0, 0.0, 20.0); 4], &['写', '人', '仅'], &[('仅', 8.0)]);
+        engine.set_neural(TinyTransformerLm::from_bytes(bytes).unwrap());
 
         let mut session = Session::new(DecodeConfig { enable_user_learning: false, ..DecodeConfig::default() });
         let mut external_full = IncrementalDecodeCache::new();

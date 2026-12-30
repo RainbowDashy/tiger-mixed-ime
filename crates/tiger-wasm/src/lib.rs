@@ -2,8 +2,7 @@
 
 //! Pure safe Rust WebAssembly runtime for the Cloudflare Pages (`*.pages.dev`) demo site.
 //! Mirrors `tiger-server`'s JSON API inside a browser Web Worker, with dynamic hot-mounting
-//! of `TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03` 5-gram and `TGRNN03` / `TGRNN02` / `TGRNN01`
-//! Stage-2 neural reranker binaries.
+//! of `TGRLM06` 5-gram and `TGRNN03` Stage-2 neural reranker binaries.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -112,7 +111,7 @@ impl TigerWasmSandbox {
         self.stats_json()
     }
 
-    /// Hot-mount a `TGRLM06` / `TGRLM05` / `TGRLM04` / `TCSKNM03` 5-gram binary and return updated `EngineStats` JSON.
+    /// Hot-mount a `TGRLM06` 5-gram binary and return updated `EngineStats` JSON.
     pub fn mount_fivegram(&mut self, bytes: Vec<u8>, filename: &str) -> Result<String, JsValue> {
         let fg = FivegramLm::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
@@ -126,7 +125,7 @@ impl TigerWasmSandbox {
         self.stats_json()
     }
 
-    /// Hot-mount a `TGRNN03` / `TGRNN02` / `TGRNN01` neural reranker binary and return updated `EngineStats` JSON.
+    /// Hot-mount a `TGRNN03` neural reranker binary and return updated `EngineStats` JSON.
     pub fn mount_neural(&mut self, bytes: Vec<u8>, filename: &str) -> Result<String, JsValue> {
         let nn = TinyTransformerLm::from_bytes(bytes).map_err(|e| JsValue::from_str(&e))?;
         let name = (!filename.trim().is_empty()).then_some(filename.trim());
@@ -554,53 +553,10 @@ mod tests {
         assert_eq!(resp.final_snapshot.committed.as_deref(), Some("开设"));
     }
 
-    fn build_tiny_tgrnn01(extra_chars: &[char], biases: &[(usize, f32)]) -> Vec<u8> {
-        const SPECIALS: [&str; 6] = ["<pad>", "<unk>", "<bos>", "<eos>", "<en>", "<num>"];
-        let (d_model, kv_dim, d_ff, vocab_size) = (16usize, 8usize, 24usize, SPECIALS.len() + extra_chars.len());
-        let align4 = |b: &mut Vec<u8>| while !b.len().is_multiple_of(4) { b.push(0); };
-        let push_f32 = |b: &mut Vec<u8>, vs: &[f32]| { align4(b); for &v in vs { b.extend_from_slice(&v.to_le_bytes()); } };
-        let push_q = |b: &mut Vec<u8>, r: usize, c: usize| { push_f32(b, &vec![0.0; r]); b.extend(std::iter::repeat_n(0u8, r * c)); };
-        let mut buf = vec![0u8; 256];
-        let vocab_offset = buf.len() as u64;
-        for &tok in &SPECIALS { buf.extend_from_slice(&(tok.len() as u16).to_le_bytes()); buf.extend_from_slice(tok.as_bytes()); }
-        for &ch in extra_chars {
-            let mut tmp = [0u8; 4];
-            let s = ch.encode_utf8(&mut tmp).as_bytes();
-            buf.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            buf.extend_from_slice(s);
-        }
-        let vocab_bytes = (buf.len() as u64) - vocab_offset;
-        align4(&mut buf);
-        let weights_offset = buf.len() as u64;
-        push_q(&mut buf, vocab_size, d_model);
-        push_f32(&mut buf, &vec![1.0; d_model]);
-        for &(r, c) in &[(d_model, d_model), (kv_dim, d_model), (kv_dim, d_model), (d_model, d_model)] { push_q(&mut buf, r, c); }
-        push_f32(&mut buf, &vec![1.0; d_model]);
-        for &(r, c) in &[(d_ff, d_model), (d_ff, d_model), (d_model, d_ff)] { push_q(&mut buf, r, c); }
-        push_f32(&mut buf, &vec![1.0; d_model]);
-        push_q(&mut buf, vocab_size, d_model);
-        let mut lm_bias = vec![-2.0f32; vocab_size];
-        for &(id, val) in biases { if id < vocab_size { lm_bias[id] = val; } }
-        push_f32(&mut buf, &lm_bias);
-        push_f32(&mut buf, &vec![0.0; d_model]);
-        push_f32(&mut buf, &[0.25]);
-        let (weights_bytes, total) = ((buf.len() as u64) - weights_offset, buf.len() as u64);
-        buf[0..8].copy_from_slice(b"TGRNN01\0");
-        for (o, v) in [(8, 1u32), (12, 256), (24, vocab_size as u32), (28, 16), (32, 1), (36, 4), (40, 2), (44, 24), (48, 32), (60, 8)] {
-            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[16..24].copy_from_slice(&total.to_le_bytes());
-        for (o, v) in [(52, 10_000.0f32), (56, 1e-5), (64, 1.0), (68, 0.0), (72, 20.0), (76, 0.25), (80, 0.10), (84, 2.0)] {
-            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (o, v) in [(88, vocab_offset), (96, vocab_bytes), (104, weights_offset), (112, weights_bytes)] {
-            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        buf
-    }
-
     #[test]
     fn wasm_unacked_aux1_refinement_preserves_displayed_stage1_order_until_ack() {
+        use tiger_core::neural::test_helpers::{build_deterministic_tgrnn03_for_chars, fusion_params};
+
         let make_sb = || {
             let mut engine = Engine::from_parts(
                 concat!(
@@ -614,7 +570,11 @@ mod tests {
                 "U\t开\t-4.0\nU\t发\t-4.1\nU\t设\t-4.6\nU\t社\t-4.9\nB\t开发\t-1.1\nW\t开发\t2.2\nB\t开设\t-1.3\nW\t开设\t1.9\nB\t开社\t-2.4\n",
             )
             .unwrap();
-            let nn_bytes = build_tiny_tgrnn01(&['开', '发', '设', '社'], &[(6, 0.0), (7, 8.0), (8, 0.0), (9, 8.0)]);
+            let nn_bytes = build_deterministic_tgrnn03_for_chars(
+                [fusion_params(1.0, 0.0, 20.0); 4],
+                &['开', '发', '设', '社'],
+                &[('发', 8.0), ('社', 8.0)],
+            );
             engine.set_neural(TinyTransformerLm::from_bytes(nn_bytes).unwrap());
             let mut pool = SessionPool::new();
             let session_id = pool.create_session(DecodeConfig {

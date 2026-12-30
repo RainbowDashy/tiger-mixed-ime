@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bench_common::{char_to_action, levenshtein_chars, percentile_us, ArgCursor};
+use bench_common::{char_to_action, encode_sentence, is_cjk, levenshtein_chars, percentile_us, ArgCursor, CodeMode};
 use serde::{Deserialize, Serialize};
 use tiger_core::{AsyncEngineHost, Engine, Session};
-use tiger_types::{DecodeConfig, InputMode, KeyAction};
+use tiger_types::{DecodeConfig, InputMode, InputScheme, KeyAction};
 
 const DEFAULT_2CODE_PACED_MS: u64 = 90;
 const MAX_PACED_CASES: usize = 4;
@@ -22,29 +22,6 @@ const BUILTIN_2CODE_CASES: &[(&str, &str)] = &[
     ("2code_builtin: 她的鞋底总是有一边", "她的鞋底总是有一边"),
     ("2code_builtin: 回改过一次", "回改过一次"),
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CodeMode {
-    Standard,
-    TwoCode,
-}
-
-impl CodeMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::TwoCode => "2code",
-        }
-    }
-
-    fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "standard" | "std" | "234" => Ok(Self::Standard),
-            "2code" | "two" | "2" => Ok(Self::TwoCode),
-            _ => Err(format!("invalid --code-mode '{s}' (expected: standard | 2code)")),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 struct BenchArgs {
@@ -86,8 +63,8 @@ impl BenchArgs {
         }
         if iters == 0 { return Err("--iters must be >= 1".to_string()); }
         let paced_ms = paced_ms_opt.unwrap_or(match code_mode {
-            CodeMode::Standard => 0,
             CodeMode::TwoCode => DEFAULT_2CODE_PACED_MS,
+            CodeMode::Standard | CodeMode::Full => 0,
         });
         Ok(Self {
             data_dir,
@@ -231,34 +208,8 @@ fn current_dirty_footprint_kb() -> Option<u64> {
     None
 }
 
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF)
-}
-
 fn encode_2code_sentence(engine: &Engine, sentence: &str) -> Option<String> {
-    let (mut out, mut ascii_buf) = (String::new(), String::new());
-    let flush_ascii = |buf: &mut String, out: &mut String| {
-        if !buf.is_empty() {
-            out.push_str(&engine.encode_sentence_hint(buf, false));
-            buf.clear();
-        }
-    };
-    for ch in sentence.chars() {
-        if is_cjk(ch) {
-            flush_ascii(&mut ascii_buf, &mut out);
-            let info = engine.lookup_chars(&ch.to_string(), true);
-            let codes = info.first().map(|i| &i.codes).filter(|c| !c.is_empty())?;
-            let chosen = codes
-                .iter()
-                .find(|b| b.code.len() == 2)
-                .map_or_else(|| codes[0].code.chars().take(2).collect(), |b| b.code.clone());
-            out.push_str(&chosen);
-        } else if ch != ' ' || !ascii_buf.is_empty() {
-            ascii_buf.push(ch);
-        }
-    }
-    flush_ascii(&mut ascii_buf, &mut out);
-    (!out.is_empty() && out.is_ascii()).then_some(out)
+    encode_sentence(engine, sentence, CodeMode::TwoCode, InputScheme::Tiger)
 }
 
 fn load_cases(
@@ -327,14 +278,13 @@ fn load_cases(
             let exp = expected.trim();
             let keystrokes = match code_mode {
                 CodeMode::Standard => keys.trim().to_string(),
-                CodeMode::TwoCode => encode_2code_sentence(engine, exp).unwrap_or_else(|| keys.trim().to_string()),
+                CodeMode::TwoCode | CodeMode::Full => {
+                    encode_sentence(engine, exp, code_mode, InputScheme::Tiger).unwrap_or_else(|| keys.trim().to_string())
+                }
             };
             cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: exp.to_string(), keystrokes });
         } else {
-            let encoded = match code_mode {
-                CodeMode::Standard => Some(engine.encode_sentence_hint(trimmed, false)),
-                CodeMode::TwoCode => encode_2code_sentence(engine, trimmed),
-            };
+            let encoded = encode_sentence(engine, trimmed, code_mode, InputScheme::Tiger);
             if let Some(encoded) = encoded.filter(|s| !s.is_empty()) {
                 cases.push(EvalCase { id: format!("line_{}", idx + 1), expected: trimmed.to_string(), keystrokes: encoded });
             }

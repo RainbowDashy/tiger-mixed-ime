@@ -144,16 +144,6 @@ impl EnglishLexicon {
         self.mapped.as_ref().map_or(self.entries.len(), |m| m.entries.count)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn from_entries(entries: Vec<EnEntry>) -> Self {
-        let exact_map = entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.lower.clone(), i as u32))
-            .collect();
-        Self::build_indices(entries, exact_map)
-    }
-
     pub(crate) fn from_mapped(entries: Table, strings: Table, validate: bool) -> Result<Self, String> {
         let mapped = MappedLexicon {
             entries,
