@@ -59,6 +59,7 @@ sealed interface UiEvent {
         val neuralPending: Boolean = false,
         val preeditSegments: List<PreeditSegment> = emptyList(),
         val amendUi: AmendUiState = AmendUiState.NONE,
+        val nextKeyLegalMask: Int = 0,
     ) : UiEvent
 
     /**

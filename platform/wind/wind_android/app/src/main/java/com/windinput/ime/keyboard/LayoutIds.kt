@@ -64,6 +64,7 @@ object LayoutIds {
         KeyAction.Shift -> "shift"
         KeyAction.SwitchSymbols -> "switch_symbols"
         KeyAction.SwitchLang -> "switch_lang"
+        KeyAction.SwitchScheme -> "switch_scheme"
         KeyAction.SymbolPage -> "symbol_page"
         KeyAction.NumberPad -> "number_pad"
         KeyAction.Spacer -> "spacer"

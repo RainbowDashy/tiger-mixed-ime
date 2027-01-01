@@ -268,12 +268,24 @@ pub struct TigerDict {
     by_char: HashMap<char, Vec<CharCodeItem>>,
     pub(crate) char_meta: HashMap<char, CharMeta>,
     pub(crate) prefix_map: HashMap<String, PrefixCompletion>,
+    mohu_valid_y2_mask: [u32; 26],
     pub(crate) total_char_weight: f64,
     pub char_count: usize,
     pub code_entries: usize,
 }
 
 impl TigerDict {
+    /// Raw 26-bit mask of valid second keys (`'a'..='z'`) following `first_key` in `MohuZrm`,
+    /// where at least one non-`cruise_only_prefix` 2-code CJK entry exists.
+    /// Returns `0` for `Tiger` or non-lowercase ASCII bytes.
+    #[inline]
+    pub fn mohu_valid_y2_mask(&self, first_key: u8) -> u32 {
+        if self.scheme != InputScheme::MohuZrm || !first_key.is_ascii_lowercase() {
+            return 0;
+        }
+        self.mohu_valid_y2_mask[(first_key - b'a') as usize]
+    }
+
     #[inline]
     pub fn scheme(&self) -> InputScheme {
         self.scheme
@@ -504,6 +516,7 @@ impl TigerDict {
         Ok(Self {
             scheme: InputScheme::Tiger,
             mapped: None, by_code, by_char, char_meta, prefix_map,
+            mohu_valid_y2_mask: [0u32; 26],
             total_char_weight: (total_weight_u128 as f64).max(1.0),
             char_count, code_entries,
         })
@@ -668,6 +681,18 @@ impl TigerDict {
             }
         }
 
+        let mut mohu_valid_y2_mask = [0u32; 26];
+        for (code, entries) in &by_code {
+            let bytes = code.as_bytes();
+            if bytes.len() == 2
+                && bytes[0].is_ascii_lowercase()
+                && bytes[1].is_ascii_lowercase()
+                && entries.iter().any(|e| e.kind != SpanKind::Single1 && !e.cruise_only_prefix)
+            {
+                mohu_valid_y2_mask[(bytes[0] - b'a') as usize] |= 1u32 << (bytes[1] - b'a');
+            }
+        }
+
         let char_count = char_meta.len();
         Ok(Self {
             scheme: InputScheme::MohuZrm,
@@ -676,6 +701,7 @@ impl TigerDict {
             by_char,
             char_meta,
             prefix_map,
+            mohu_valid_y2_mask,
             total_char_weight: (total_weight_u128 as f64).max(1.0),
             char_count,
             code_entries,
@@ -785,7 +811,9 @@ impl TigerDict {
                 prefix_prefix2: OnceLock::new(),
                 meta_values: OnceLock::new(),
             }),
-            by_code: HashMap::new(), by_char: HashMap::new(), char_meta: HashMap::new(), prefix_map: HashMap::new(), total_char_weight, char_count, code_entries,
+            by_code: HashMap::new(), by_char: HashMap::new(), char_meta: HashMap::new(), prefix_map: HashMap::new(),
+            mohu_valid_y2_mask: [0u32; 26],
+            total_char_weight, char_count, code_entries,
         })
     }
 
@@ -1365,5 +1393,64 @@ mod tests {
         // Tiger dictionary always returns 0.0 reading prior.
         let tiger = TigerDict::from_yaml("...\n了\t3481243\tle\n").unwrap();
         assert_eq!(tiger.reading_prior_ln_for_code("le", '了'), 0.0);
+        assert_eq!(tiger.mohu_valid_y2_mask(b'l'), 0);
+    }
+
+    #[test]
+    fn test_mohu_valid_y2_mask_matches_cruise_only_prefix_rules() {
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "你\t500000\tniwx\n",
+            "呐\t100000\tnax\n",
+            "㖠\t0\tnpxx\n",
+            "万\t1200000\twaj\n",
+            "万\t1\tnwxx\n",
+            "啊\t500000\ta\n",
+            "安\t500000\tanx\n",
+            "二\t500000\tee\n",
+        );
+        let dict = TigerDict::from_yaml_for_scheme(yaml, InputScheme::MohuZrm).unwrap();
+        // `n` has valid `ni` (i) and `na` (a); `np` (weight=0) and `nw` (weight<=1 && char_max_w>=1000) are cruise_only_prefix.
+        let n_mask = dict.mohu_valid_y2_mask(b'n');
+        assert_eq!(n_mask, (1u32 << (b'i' - b'a')) | (1u32 << (b'a' - b'a')));
+        // `a` Single1 must not mark anything; `anx` contributes `n`.
+        assert_eq!(dict.mohu_valid_y2_mask(b'a'), 1u32 << (b'n' - b'a'));
+        assert_eq!(dict.mohu_valid_y2_mask(b'e'), 1u32 << (b'e' - b'a'));
+        // Unused initial and non-lowercase bytes return 0.
+        assert_eq!(dict.mohu_valid_y2_mask(b'z'), 0);
+        assert_eq!(dict.mohu_valid_y2_mask(b'N'), 0);
+        assert_eq!(dict.mohu_valid_y2_mask(b'1'), 0);
+
+        // Verify against real repo `data/mohu_zrm.dict.yaml` if present.
+        let real_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/mohu_zrm.dict.yaml");
+        if let Ok(content) = std::fs::read_to_string(&real_path) {
+            let real = TigerDict::from_yaml_for_scheme(&content, InputScheme::MohuZrm).unwrap();
+            for y1 in b'a'..=b'z' {
+                let mut expected = 0u32;
+                let mut buf = [y1, 0u8];
+                for y2 in b'a'..=b'z' {
+                    buf[1] = y2;
+                    let code = std::str::from_utf8(&buf).unwrap();
+                    if real.active_entries(code, false).any(|(_, e)| !e.cruise_only_prefix) {
+                        expected |= 1u32 << (y2 - b'a');
+                    }
+                }
+                assert_eq!(
+                    real.mohu_valid_y2_mask(y1),
+                    expected,
+                    "mohu_valid_y2_mask mismatch for first key '{}'",
+                    y1 as char
+                );
+            }
+            // Spot-check zh/ch/sh initials and known cruise-only-empty syllables (`dw`, `iw`, `nw`, `pp`, `pw`).
+            assert_ne!(real.mohu_valid_y2_mask(b'v'), 0);
+            assert_ne!(real.mohu_valid_y2_mask(b'i'), 0);
+            assert_ne!(real.mohu_valid_y2_mask(b'u'), 0);
+            assert_eq!(real.mohu_valid_y2_mask(b'd') & (1u32 << (b'w' - b'a')), 0);
+            assert_eq!(real.mohu_valid_y2_mask(b'i') & (1u32 << (b'w' - b'a')), 0);
+            assert_eq!(real.mohu_valid_y2_mask(b'n') & (1u32 << (b'w' - b'a')), 0);
+            assert_eq!(real.mohu_valid_y2_mask(b'p') & (1u32 << (b'p' - b'a')), 0);
+            assert_eq!(real.mohu_valid_y2_mask(b'p') & (1u32 << (b'w' - b'a')), 0);
+        }
     }
 }

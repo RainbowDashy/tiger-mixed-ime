@@ -155,6 +155,9 @@ pub struct CandidateUpdate {
     pub preedit_segments: Vec<PreeditSegmentInfo>,
     /// Smart Amend UI state (phase, capsule aux keys, focus span, warning, digit_pins_only, can_amend).
     pub amend_ui: AmendUiInfo,
+    /// Optional 26-bit lowercase ASCII legal-next-key hint (`bit i` = `'a' + i`).
+    /// `0` means "no constraint / do not intervene".
+    pub next_key_legal_mask: u32,
 }
 
 /// Engine input mode truth pushed via [`UiEventListener::on_status`].

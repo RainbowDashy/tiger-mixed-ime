@@ -3290,6 +3290,7 @@ pub struct UserStore {
     has_personal_entities: AtomicBool,
     has_candidate_overrides: AtomicBool,
     has_global_mohu_hides: AtomicBool,
+    has_custom_phrases: AtomicBool,
 }
 
 impl UserStore {
@@ -3302,6 +3303,7 @@ impl UserStore {
             let has_pe = !o.cache.personal_entities.is_empty();
             let has_ov = o.cache.active_override_count() > 0;
             let has_gmh = o.cache.has_active_global_mohu_hides();
+            let has_cp = !o.cache.inline_by_code.is_empty();
             Ok(Self {
                 db_path: o.db_path, wal_enabled: o.wal_enabled, sqlite: Some(o.backend),
                 write_order: Mutex::new(()), cache: RwLock::new(o.cache),
@@ -3311,6 +3313,7 @@ impl UserStore {
                 has_personal_entities: AtomicBool::new(has_pe),
                 has_candidate_overrides: AtomicBool::new(has_ov),
                 has_global_mohu_hides: AtomicBool::new(has_gmh),
+                has_custom_phrases: AtomicBool::new(has_cp),
             })
         }
         #[cfg(target_arch = "wasm32")]
@@ -3326,6 +3329,7 @@ impl UserStore {
             let has_pe = !o.cache.personal_entities.is_empty();
             let has_ov = o.cache.active_override_count() > 0;
             let has_gmh = o.cache.has_active_global_mohu_hides();
+            let has_cp = !o.cache.inline_by_code.is_empty();
             Ok(Self {
                 db_path: o.db_path, wal_enabled: o.wal_enabled, sqlite: Some(o.backend),
                 write_order: Mutex::new(()), cache: RwLock::new(o.cache),
@@ -3335,6 +3339,7 @@ impl UserStore {
                 has_personal_entities: AtomicBool::new(has_pe),
                 has_candidate_overrides: AtomicBool::new(has_ov),
                 has_global_mohu_hides: AtomicBool::new(has_gmh),
+                has_custom_phrases: AtomicBool::new(has_cp),
             })
         }
         #[cfg(target_arch = "wasm32")]
@@ -3348,6 +3353,7 @@ impl UserStore {
                 has_personal_entities: AtomicBool::new(false),
                 has_candidate_overrides: AtomicBool::new(false),
                 has_global_mohu_hides: AtomicBool::new(false),
+                has_custom_phrases: AtomicBool::new(false),
             })
         }
     }
@@ -3364,6 +3370,8 @@ impl UserStore {
             .store(cache.active_override_count() > 0, Ordering::Release);
         self.has_global_mohu_hides
             .store(cache.has_active_global_mohu_hides(), Ordering::Release);
+        self.has_custom_phrases
+            .store(!cache.inline_by_code.is_empty(), Ordering::Release);
     }
 
     #[inline]
@@ -3954,6 +3962,40 @@ impl UserStore {
             .collect()
     }
 
+    #[inline]
+    pub fn has_custom_phrases(&self) -> bool {
+        self.has_custom_phrases.load(Ordering::Acquire)
+    }
+
+    /// Return a 26-bit lowercase ASCII mask of valid next keys implied by enabled inline custom
+    /// phrases under `scheme_prefix` (e.g. `"mohu_zrm:"`) with code length `2..=8` where `keys`
+    /// ends with a strict non-empty prefix of the unprefixed phrase code (matching mid-sentence
+    /// `CustomPhrase` lattice starts in `decoder.rs`).
+    pub fn inline_phrase_next_key_mask(&self, scheme_prefix: &str, keys: &str) -> u32 {
+        if !self.has_custom_phrases() {
+            return 0;
+        }
+        let key_bytes = keys.as_bytes();
+        let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+        let mut mask = 0u32;
+        for code in cache.inline_by_code.keys() {
+            let Some(rest) = code.strip_prefix(scheme_prefix) else { continue };
+            let rb = rest.as_bytes();
+            if !(2..=8).contains(&rb.len()) {
+                continue;
+            }
+            for prefix_len in 1..rb.len() {
+                if key_bytes.ends_with(&rb[..prefix_len]) {
+                    let next_b = rb[prefix_len];
+                    if next_b.is_ascii_lowercase() {
+                        mask |= 1u32 << (next_b - b'a');
+                    }
+                }
+            }
+        }
+        mask
+    }
+
     pub fn list_custom_phrases(&self) -> Vec<CustomPhraseEntry> {
         self.cache.read().unwrap_or_else(|p| p.into_inner()).phrases.clone()
     }
@@ -4100,6 +4142,7 @@ impl UserStore {
             let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
             if let Some(slot) = cache.phrases.iter_mut().find(|p| p.id == entry.id) { *slot = entry.clone(); } else { cache.phrases.push(entry.clone()); }
             cache.rebuild_inline_phrases();
+            self.has_custom_phrases.store(!cache.inline_by_code.is_empty(), Ordering::Release);
             self.revision.fetch_add(1, Ordering::AcqRel);
             return Ok(entry);
         }
@@ -4127,6 +4170,7 @@ impl UserStore {
                 e
             };
             cache.rebuild_inline_phrases();
+            self.has_custom_phrases.store(!cache.inline_by_code.is_empty(), Ordering::Release);
             self.revision.fetch_add(1, Ordering::AcqRel);
             Ok(entry)
         }
@@ -4145,6 +4189,7 @@ impl UserStore {
         let mut cache = self.cache.write().unwrap_or_else(|p| p.into_inner());
         cache.phrases.retain(|p| p.id != id);
         cache.rebuild_inline_phrases();
+        self.has_custom_phrases.store(!cache.inline_by_code.is_empty(), Ordering::Release);
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }

@@ -127,6 +127,22 @@ class LayoutParserTest {
     fun bundledHexMatchesBuiltin() = assertBundledMatchesBuiltin("hex.toml", KeyboardLayouts.hex)
 
     @Test
+    fun bundledHexNumberMatchesBuiltin() = assertBundledMatchesBuiltin("hex_number.toml", KeyboardLayouts.hexNumber)
+
+    @Test
+    fun switchSchemeActionParses() {
+        val row = LayoutParser.parse(
+            """
+            [[rows]]
+            key = [ { label = "虎码", action = "switch_scheme", special = true } ]
+            """.trimIndent(),
+        )[0]
+        assertEquals(KeyAction.SwitchScheme, row[0].action)
+        assertEquals("switch_scheme", row[0].id)
+        assertTrue(row[0].isSpecial)
+    }
+
+    @Test
     fun commitKeyBypassesEngineAndCanSwitchInEnglish() {
         val key = LayoutParser.parse("[[rows]]\nkey = [ { commit = \".\", en_text = \";\" } ]")[0][0]
         assertEquals(KeyAction.Commit("."), key.action)
@@ -191,7 +207,7 @@ class LayoutParserTest {
 
     @Test
     fun idsAreUniqueNonBlankInEveryBundledLayout() {
-        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml", "hex.toml")) {
+        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml", "hex.toml", "hex_number.toml")) {
             val all = ids(f)
             assertTrue("$f 有空 id", all.none { it.isBlank() })
             assertEquals("$f id 重复", all.size, all.toSet().size)

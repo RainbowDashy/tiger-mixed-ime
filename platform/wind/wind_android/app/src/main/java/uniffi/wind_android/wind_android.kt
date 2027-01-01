@@ -4467,6 +4467,12 @@ data class CandidateUpdate (
      * Smart Amend UI state (phase, capsule aux keys, focus span, warning, digit_pins_only, can_amend).
      */
     var `amendUi`: AmendUiInfo
+    , 
+    /**
+     * Optional 26-bit lowercase ASCII legal-next-key hint (`bit i` = `'a' + i`).
+     * `0` means "no constraint / do not intervene".
+     */
+    var `nextKeyLegalMask`: kotlin.UInt
     
 ){
     
@@ -4497,6 +4503,7 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterUInt.read(buf),
             FfiConverterSequenceTypePreeditSegmentInfo.read(buf),
             FfiConverterTypeAmendUiInfo.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -4514,7 +4521,8 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterUInt.allocationSize(value.`page`) +
             FfiConverterUInt.allocationSize(value.`totalPages`) +
             FfiConverterSequenceTypePreeditSegmentInfo.allocationSize(value.`preeditSegments`) +
-            FfiConverterTypeAmendUiInfo.allocationSize(value.`amendUi`)
+            FfiConverterTypeAmendUiInfo.allocationSize(value.`amendUi`) +
+            FfiConverterUInt.allocationSize(value.`nextKeyLegalMask`)
     )
 
     override fun write(value: CandidateUpdate, buf: ByteBuffer) {
@@ -4532,6 +4540,7 @@ public object FfiConverterTypeCandidateUpdate: FfiConverterRustBuffer<CandidateU
             FfiConverterUInt.write(value.`totalPages`, buf)
             FfiConverterSequenceTypePreeditSegmentInfo.write(value.`preeditSegments`, buf)
             FfiConverterTypeAmendUiInfo.write(value.`amendUi`, buf)
+            FfiConverterUInt.write(value.`nextKeyLegalMask`, buf)
     }
 }
 

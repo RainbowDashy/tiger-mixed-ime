@@ -128,6 +128,7 @@ class RustSession(
                 neuralPending = update.neuralPending,
                 preeditSegments = update.preeditSegments.map(::toPreeditSegment),
                 amendUi = toAmendUiState(update.amendUi),
+                nextKeyLegalMask = update.nextKeyLegalMask.toInt(),
             )
 
         private fun toPreeditSegment(seg: uniffi.wind_android.PreeditSegmentInfo): PreeditSegment =

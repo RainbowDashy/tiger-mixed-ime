@@ -2243,3 +2243,122 @@ fn test_exit_amend_capsule_editing_raw_mohu_tiger_and_non_cjk() {
     assert_eq!(u_non_cjk_1_after.amend_ui.phase, AmendPhase::Normal);
     assert_eq!(core.candidates(0, 5).items[0], "M 写");
 }
+
+#[test]
+fn test_next_key_legal_mask_passthrough_and_guards() {
+    let ws = TempWorkspace::new("legal_key_mask");
+    ws.write_data(
+        "engine/tigress.dict.yaml",
+        concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "木\t500000\taask\n",
+            "林\t400000\taask\n",
+            "本\t300000\taabt\n",
+            "写\t500000\twf\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data(
+        "engine/mohu_zrm.dict.yaml",
+        concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "你\t500000\tniwx\n",
+            "呐\t200000\tnax\n",
+            "万\t1200000\twaj\n",
+            "万\t1\tnwxx\n",
+            "啊\t500000\ta\n",
+            "安\t500000\tanx\n",
+            "二\t500000\tee\n",
+        )
+        .as_bytes(),
+    );
+    ws.write_data("engine/en_lexicon.tsv", b"apple\tapple\t-4.0\t1\nrust\trust\t-4.0\t1\n");
+    ws.write_data("engine/pinyin_lookup.tsv", "ni\t你\t1000\n".as_bytes());
+    ws.write_data(
+        "engine/zh_lm.tsv",
+        "U\t木\t-3.5\nU\t林\t-4.0\nU\t本\t-4.2\nU\t写\t-4.0\nU\t你\t-3.0\nU\t呐\t-5.0\nU\t万\t-3.8\nU\t安\t-4.1\nU\t二\t-4.0\n"
+            .as_bytes(),
+    );
+
+    let listener = MockListener::new();
+    let core = WindCore::new(
+        ws.data_dir.to_string_lossy().into_owned(),
+        ws.user_dir.to_string_lossy().into_owned(),
+        ws.local_dir.to_string_lossy().into_owned(),
+        "tiger".to_string(),
+        listener.clone(),
+    );
+
+    // 1. Tiger normal typing strictly keeps next_key_legal_mask == 0.
+    let _ = type_touch(&core, "a");
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+    let _ = type_touch(&core, "a");
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+
+    // 2. Tiger SlotFocus reports valid aux keys (`s` for aask, `b` for aabt); editing_raw resets to 0.
+    assert!(core.focus_amend_span(0).consumed);
+    let u_focus_t = listener.last_candidate_update().unwrap();
+    assert_eq!(u_focus_t.amend_ui.phase, AmendPhase::SlotFocus);
+    assert!(!u_focus_t.amend_ui.editing_raw);
+    let expected_tiger_aux = (1u32 << (b's' - b'a')) | (1u32 << (b'b' - b'a'));
+    assert_eq!(u_focus_t.next_key_legal_mask, expected_tiger_aux);
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_draft_t = listener.last_candidate_update().unwrap();
+    assert!(u_draft_t.amend_ui.editing_raw);
+    assert_eq!(u_draft_t.next_key_legal_mask, 0);
+    let _ = core.clear_composition();
+
+    // 3. Switch to MohuZrm:
+    //    - With default `tiger.enable_fast_phrases = true`, 1st key `n` keeps fast-phrase `nw` (内外) legal.
+    //    - With `tiger.enable_fast_phrases = false`, 1st key `n` yields exact Y2 mask excluding dead key `w`.
+    //    - 2nd key closes syllable and resets to 0.
+    core.run_command(EngineCommand::SelectSchema { index: 1 });
+    let _ = type_touch(&core, "n");
+    let u_n_fp = listener.last_candidate_update().unwrap();
+    assert!(
+        u_n_fp.next_key_legal_mask == 0 || (u_n_fp.next_key_legal_mask & (1u32 << (b'w' - b'a'))) != 0,
+        "enabled fast phrase 'nw' (内外) must keep 'w' legal, got {}",
+        u_n_fp.next_key_legal_mask
+    );
+    let _ = core.clear_composition();
+
+    core.config_set("tiger.enable_fast_phrases".to_string(), ConfigValue::Bool { v: false }).unwrap();
+    let _ = type_touch(&core, "n");
+    let u_n = listener.last_candidate_update().unwrap();
+    let expected_n = (1u32 << (b'i' - b'a')) | (1u32 << (b'a' - b'a'));
+    assert_eq!(u_n.next_key_legal_mask, expected_n);
+    assert_eq!(u_n.next_key_legal_mask & (1u32 << (b'w' - b'a')), 0);
+    let _ = type_touch(&core, "i");
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+    core.config_set("tiger.enable_fast_phrases".to_string(), ConfigValue::Bool { v: true }).unwrap();
+
+    // 4. MohuZrm SlotFocus yields legal YYX aux key (`w` for `niwx`); editing_raw resets to 0.
+    assert!(core.focus_amend_span(0).consumed);
+    let u_focus_m = listener.last_candidate_update().unwrap();
+    assert_eq!(u_focus_m.amend_ui.phase, AmendPhase::SlotFocus);
+    assert_eq!(u_focus_m.next_key_legal_mask, 1u32 << (b'w' - b'a'));
+    assert!(core.press(PressKey::Backspace, KeySource::Touch).consumed);
+    let u_draft_m = listener.last_candidate_update().unwrap();
+    assert!(u_draft_m.amend_ui.editing_raw);
+    assert_eq!(u_draft_m.next_key_legal_mask, 0);
+    let _ = core.clear_composition();
+
+    // 5. Special states and English prefix strictly return 0 in MohuZrm.
+    let _ = type_touch(&core, "apple");
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+    let _ = core.clear_composition();
+
+    let _ = core.press(
+        PressKey::Char {
+            ch: "A".to_string(),
+            shifted: true,
+        },
+        KeySource::Touch,
+    );
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+    let _ = core.clear_composition();
+
+    let _ = type_touch(&core, "`n");
+    assert_eq!(listener.last_candidate_update().unwrap().next_key_legal_mask, 0);
+    let _ = core.clear_composition();
+}

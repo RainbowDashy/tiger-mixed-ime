@@ -38,11 +38,17 @@ class LayoutRepository(private val resolve: (String) -> File?) {
     /** Hex 5·5 蜂巢布局的文件 id（选了蜂巢布局时代替字母层，见 [hexRows]） */
     private val hexId = "hex"
 
+    /** Hex 5·5 等高数字键盘的文件 id（见 [hexNumberRows]） */
+    private val hexNumberId = "hex_number"
+
     fun rows(layer: KeyboardLayer): List<List<KeyDef>> =
         rowsOf(layerToId.getValue(layer)) { KeyboardLayouts.rows(layer) }
 
     /** Hex 5·5 蜂巢布局的键位（`layouts/hex.toml`，缺失或解析失败回落到内置） */
     fun hexRows(): List<List<KeyDef>> = rowsOf(hexId) { KeyboardLayouts.hex }
+
+    /** Hex 5·5 等高数字键盘的键位（`layouts/hex_number.toml`，缺失或解析失败回落到内置） */
+    fun hexNumberRows(): List<List<KeyDef>> = rowsOf(hexNumberId) { KeyboardLayouts.hexNumber }
 
     @Synchronized
     private fun rowsOf(id: String, builtin: () -> List<List<KeyDef>>): List<List<KeyDef>> {
@@ -54,10 +60,11 @@ class LayoutRepository(private val resolve: (String) -> File?) {
         return load(id, file, builtin).also { cache[id] = Parsed(file?.path, modified, length, it) }
     }
 
-    /** 把各层与蜂巢主布局都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
+    /** 把各层与蜂巢主布局、蜂巢数字层都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
     fun prewarm() {
         for (layer in KeyboardLayer.entries) rows(layer)
         hexRows()
+        hexNumberRows()
     }
 
     private fun load(id: String, file: File?, builtin: () -> List<List<KeyDef>>): List<List<KeyDef>> {
@@ -192,6 +199,7 @@ object LayoutParser {
                 "space" -> KeyAction.Space
                 "switch_symbols" -> KeyAction.SwitchSymbols
                 "switch_lang" -> KeyAction.SwitchLang
+                "switch_scheme" -> KeyAction.SwitchScheme
                 "symbol_page" -> KeyAction.SymbolPage
                 "number_pad" -> KeyAction.NumberPad
                 else -> throw IllegalArgumentException("未知 action: $name")

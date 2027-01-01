@@ -52,6 +52,7 @@ import com.windinput.ime.core.SchemaEntry
 import com.windinput.ime.core.UserConfig
 import com.windinput.ime.keyboard.CandidateBarLayout
 import com.windinput.ime.keyboard.InputRootView
+import com.windinput.ime.keyboard.HexLrGesture
 import com.windinput.ime.keyboard.KeyHaptics
 import com.windinput.ime.keyboard.LayoutTweaks
 import com.windinput.ime.keyboard.OneHandStrip
@@ -641,6 +642,15 @@ private fun KeyboardPage(
         ToggleLine("空格横滑移光标", null, bool("ui.android.gesture_space_cursor", true)) {
             onPut("ui.android.gesture_space_cursor", it)
         }
+        DropdownRow(
+            title = "蜂巢左右直滑",
+            options = listOf(
+                HexLrGesture.CURSOR.configValue to "移动光标",
+                HexLrGesture.DELETE_RESTORE.configValue to "左滑删字 / 右滑恢复",
+                HexLrGesture.OFF.configValue to "关闭",
+            ),
+            value = str(HexLrGesture.CONFIG_KEY, HexLrGesture.CURSOR.configValue),
+        ) { onPut(HexLrGesture.CONFIG_KEY, it) }
         ToggleLine("退格滑动手势", "左滑扩选删词、上滑删光标前 / 清空、下滑恢复刚删内容", bool("ui.android.gesture_backspace_select", true)) {
             onPut("ui.android.gesture_backspace_select", it)
         }

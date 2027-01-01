@@ -3246,6 +3246,7 @@ fn build_candidate_update(
         total_pages: total_pages as u32,
         preedit_segments: map_preedit_segments(snap),
         amend_ui: map_amend_ui(snap),
+        next_key_legal_mask: snap.next_key_legal_mask,
     }
 }
 

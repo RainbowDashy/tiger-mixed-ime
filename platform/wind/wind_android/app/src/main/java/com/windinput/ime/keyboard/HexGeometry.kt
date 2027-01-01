@@ -43,6 +43,9 @@ object HexGeometry {
     /** 单键纵半轴上限（dp）：7 行蜂巢高度在宽屏下始终受控 */
     const val MAX_RY_DP: Float = 32f
 
+    /** 保守加权 Voronoi 非法字母死键距离平方惩罚（中垂线向死键让边约 14.6%，键心 >70% 仍归死键） */
+    const val DEFAULT_ILLEGAL_WEIGHT: Float = 1.8f
+
     private val SQRT3: Float = sqrt(3f)
     private val SQRT3_OVER_2: Float = SQRT3 / 2f
 
@@ -69,6 +72,7 @@ object HexGeometry {
         edgePadPx: Float,
         gapPx: Float,
         heightScale: Float,
+        refWidthPx: Float = widthPx,
     ): Metrics {
         val usableW = (widthPx - 2f * edgePadPx).coerceAtLeast(0f)
         val scaleDensity = if (density > 0f) density else 1f
@@ -76,11 +80,17 @@ object HexGeometry {
         val originX = edgePadPx + (usableW - effectiveW) / 2f
         val hexW = ((effectiveW - gapPx * (COLS - 1f)) / COLS).coerceAtLeast(0f)
         val rx = hexW / SQRT3
-        val widthDp = if (density > 0f) widthPx / density else widthPx
+
+        val refW = maxOf(widthPx, refWidthPx)
+        val usableRefW = (refW - 2f * edgePadPx).coerceAtLeast(0f)
+        val effectiveRefW = min(usableRefW, MAX_GRID_WIDTH_DP * scaleDensity)
+        val hexWRef = ((effectiveRefW - gapPx * (COLS - 1f)) / COLS).coerceAtLeast(0f)
+        val rxRef = hexWRef / SQRT3
+        val widthDp = if (density > 0f) refW / density else refW
         val t = ((widthDp - NARROW_WIDTH_DP) / (FULL_WIDTH_DP - NARROW_WIDTH_DP)).coerceIn(0f, 1f)
         val aspect = ASPECT_NARROW + (ASPECT_FULL - ASPECT_NARROW) * t
         val safeHeightScale = heightScale.coerceAtLeast(0f)
-        val ryRaw = rx * aspect * safeHeightScale
+        val ryRaw = rxRef * aspect * safeHeightScale
         val maxRy = MAX_RY_DP * scaleDensity * safeHeightScale.coerceAtMost(MAX_HEIGHT_SCALE_CLAMP)
         val ry = min(ryRaw, maxRy)
         val stepX = hexW + gapPx
@@ -88,7 +98,57 @@ object HexGeometry {
         return Metrics(originX = originX, hexW = hexW, rx = rx, ry = ry, stepX = stepX, stepY = stepY)
     }
 
-    /** 计算 [rowCount] 行蜂巢键盘所需的总像素高度（含顶部与底部留白）。 */
+    /**
+     * 左手单手模式镜像右墙控制列，同时严格保持字母、数字与标点从左到右的顺序：
+     * - 非底行：将行尾连续控制键反转并移至行首（如 `[s,f,h,k,空格]` → `[空格,s,f,h,k]`，
+     *   `[x,v,n,虎/自,中英]` → `[中英,虎/自,x,v,n]`）；
+     * - 底行：将行首/行尾控制键对调反转，中间字符键保序（如 `[123,⇧,,,.,换行]` → `[换行,,,.,⇧,123]`，
+     *   数字层 `[返回,¥,?,!,换行]` → `[换行,¥,?,!,返回]`，保持 `返回` 与 `123` 同在 `R6C4`）。
+     */
+    fun mirrorRowsForLeftHand(rows: List<List<KeyDef>>): List<List<KeyDef>> {
+        if (rows.isEmpty()) return rows
+        return rows.mapIndexed { rowIndex, row ->
+            if (row.isEmpty()) {
+                row
+            } else if (rowIndex == rows.lastIndex) {
+                val leadEnd = row.indexOfFirst { !isControlKey(it) }.let { if (it < 0) row.size else it }
+                val trailStart = row.indexOfLast { !isControlKey(it) } + 1
+                when {
+                    leadEnd == 0 && trailStart == row.size -> row
+                    leadEnd >= trailStart -> row.reversed()
+                    else -> {
+                        val leading = row.subList(0, leadEnd)
+                        val middle = row.subList(leadEnd, trailStart)
+                        val trailing = row.subList(trailStart, row.size)
+                        trailing.reversed() + middle + leading.reversed()
+                    }
+                }
+            } else {
+                val trailStart = row.indexOfLast { !isControlKey(it) } + 1
+                if (trailStart >= row.size) {
+                    row
+                } else {
+                    row.subList(trailStart, row.size).reversed() + row.subList(0, trailStart)
+                }
+            }
+        }
+    }
+
+    private fun isControlKey(key: KeyDef): Boolean = when (key.action) {
+        KeyAction.Space,
+        KeyAction.Backspace,
+        KeyAction.Enter,
+        KeyAction.SwitchLang,
+        KeyAction.SwitchScheme,
+        KeyAction.SymbolPage,
+        KeyAction.Shift,
+        KeyAction.SwitchSymbols,
+        KeyAction.NumberPad,
+        -> true
+        else -> false
+    }
+
+    /** 计算 [rowCount] 行蜂巢键盘所需的总像素高度（含顶部与底部留白）。[refWidthPx] 用于单手模式锁定行高。 */
     fun measureHeightPx(
         widthPx: Float,
         rowCount: Int,
@@ -98,14 +158,15 @@ object HexGeometry {
         padBottomPx: Float,
         gapPx: Float,
         heightScale: Float = 1f,
+        refWidthPx: Float = widthPx,
     ): Int {
         if (rowCount <= 0) return 0
-        val m = metrics(widthPx, density, edgePadPx, gapPx, heightScale)
+        val m = metrics(widthPx, density, edgePadPx, gapPx, heightScale, refWidthPx)
         val contentHeight = padTopPx + 2f * m.ry + (rowCount - 1) * m.stepY
         return ceil(contentHeight + padBottomPx).toInt().coerceAtLeast(0)
     }
 
-    /** 按尖顶六边形网格排布所有行，返回展开后的 [HexGrid]。 */
+    /** 按尖顶六边形网格排布所有行，返回展开后的 [HexGrid]。[refWidthPx] 用于单手模式锁定行高。 */
     fun layout(
         rows: List<List<KeyDef>>,
         widthPx: Float,
@@ -114,8 +175,9 @@ object HexGeometry {
         padTopPx: Float,
         gapPx: Float,
         heightScale: Float = 1f,
+        refWidthPx: Float = widthPx,
     ): HexGrid {
-        val m = metrics(widthPx, density, edgePadPx, gapPx, heightScale)
+        val m = metrics(widthPx, density, edgePadPx, gapPx, heightScale, refWidthPx)
         if (rows.isEmpty()) return HexGrid(emptyList(), 0f, m.rx, m.ry)
 
         val cells = ArrayList<HexCell>(rows.sumOf { it.size })
@@ -161,17 +223,32 @@ object HexGeometry {
     }
 
     /**
-     * 精确归一化椭圆 Voronoi 最近中心判定：`((x - cx) / rx)^2 + ((y - cy) / ry)^2`。
-     * 等距取靠前项；空列表返回 `-1`。
+     * 归一化椭圆 Voronoi 最近中心判定：`((x - cx) / rx)^2 + ((y - cy) / ry)^2`。
+     *
+     * 当 [legalMask] 非 `0` 时，仅对小写字母键 `'a'..'z'` 校验对应 bit：
+     * 非法死键的距离平方乘以 [illegalWeight]（默认 [DEFAULT_ILLEGAL_WEIGHT]）；
+     * 所有非字母功能键与标点键权重严格保持 `1.0f`。
      */
-    fun nearestHex(cells: List<HexCell>, x: Float, y: Float): Int {
+    fun nearestHex(
+        cells: List<HexCell>,
+        x: Float,
+        y: Float,
+        legalMask: Int = 0,
+        illegalWeight: Float = DEFAULT_ILLEGAL_WEIGHT,
+    ): Int {
         var best = -1
         var bestDist = Float.POSITIVE_INFINITY
         for ((i, cell) in cells.withIndex()) {
             if (cell.rx <= 0f || cell.ry <= 0f) continue
             val nx = (x - cell.cx) / cell.rx
             val ny = (y - cell.cy) / cell.ry
-            val d = nx * nx + ny * ny
+            var d = nx * nx + ny * ny
+            if (legalMask != 0) {
+                val ch = (cell.key.action as? KeyAction.Text)?.char
+                if (ch != null && ch in 'a'..'z' && (legalMask and (1 shl (ch - 'a'))) == 0) {
+                    d *= illegalWeight
+                }
+            }
             if (d < bestDist) {
                 bestDist = d
                 best = i
@@ -192,86 +269,5 @@ object HexGeometry {
         return dx <= hw + TAP_EPS &&
             dy <= hh + TAP_EPS &&
             (dx / hw) * 0.5f + (dy / hh) <= 1f + TAP_EPS
-    }
-}
-
-/**
- * 蜂巢布局全局双向横向光标/字位滑动状态机（纯 JVM）：
- * - 横向滑过 [activatePx] 且满足 [horizontalRatio] 后激活，发送首个 [Event.CursorLeft] 或 [Event.CursorRight]；
- * - 激活后每继续左移或右移 [stepPx] 连续发射步进事件，允许滑过头后平滑反向回拉。
- */
-class HexSwipeMachine(
-    val activatePx: Float,
-    val stepPx: Float,
-    val horizontalRatio: Float = 1.35f,
-) {
-    sealed interface Event {
-        data object CursorLeft : Event
-        data object CursorRight : Event
-    }
-
-    enum class Direction { NONE, LEFT, RIGHT }
-
-    private var down = false
-    private var downX = 0f
-    private var downY = 0f
-    private var anchorX = 0f
-
-    var direction: Direction = Direction.NONE
-        private set
-
-    val isActive: Boolean
-        get() = direction != Direction.NONE
-
-    fun onDown(x: Float, y: Float) {
-        down = true
-        downX = x
-        downY = y
-        anchorX = x
-        direction = Direction.NONE
-    }
-
-    fun onMove(x: Float, y: Float): List<Event> {
-        if (!down) return emptyList()
-        if (direction == Direction.NONE) {
-            val dx = x - downX
-            val dy = y - downY
-            val adx = abs(dx)
-            val ady = abs(dy)
-            return if (adx >= activatePx && adx > ady * horizontalRatio) {
-                anchorX = x
-                if (dx < 0f) {
-                    direction = Direction.LEFT
-                    listOf(Event.CursorLeft)
-                } else {
-                    direction = Direction.RIGHT
-                    listOf(Event.CursorRight)
-                }
-            } else {
-                emptyList()
-            }
-        }
-
-        if (stepPx <= 0f) return emptyList()
-        val events = ArrayList<Event>()
-        while (anchorX - x >= stepPx) {
-            direction = Direction.LEFT
-            events += Event.CursorLeft
-            anchorX -= stepPx
-        }
-        while (x - anchorX >= stepPx) {
-            direction = Direction.RIGHT
-            events += Event.CursorRight
-            anchorX += stepPx
-        }
-        return events
-    }
-
-    fun reset() {
-        down = false
-        downX = 0f
-        downY = 0f
-        anchorX = 0f
-        direction = Direction.NONE
     }
 }

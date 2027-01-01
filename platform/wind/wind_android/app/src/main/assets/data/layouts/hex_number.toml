@@ -1,0 +1,71 @@
+# Hex 5·5 等高数字键盘（7 行 × 5 键，与 hex.toml 完全同高、0px 跳动）
+#
+# 全部数字与符号用 commit 原样上屏（中文模式下不变全角，电话 / 数字框下直接可用）。
+# 右墙控制键（空格 / ⌫ / 符号 / 换行）与 hex.toml 对齐，左下「返回」与字母层「123」同位。
+
+[meta]
+id = "hex_number"
+name = "蜂巢数字"
+
+[[rows]]
+key = [
+  { commit = "+" },
+  { commit = "-" },
+  { commit = "*" },
+  { commit = "/" },
+  { commit = "=" },
+]
+
+[[rows]]
+key = [
+  { commit = "(" },
+  { commit = "1" },
+  { commit = "2" },
+  { commit = "3" },
+  { commit = ")" },
+]
+
+[[rows]]
+key = [
+  { commit = "#" },
+  { commit = "4" },
+  { commit = "5" },
+  { commit = "6" },
+  { commit = "%" },
+]
+
+[[rows]]
+key = [
+  { commit = ":" },
+  { commit = "7" },
+  { commit = "8" },
+  { commit = "9" },
+  { label = "空格", action = "space", special = true },
+]
+
+[[rows]]
+key = [
+  { commit = "@" },
+  { commit = "0" },
+  { commit = "." },
+  { commit = "," },
+  { label = "⌫", action = "backspace", special = true },
+]
+
+[[rows]]
+key = [
+  { commit = "_" },
+  { commit = ";" },
+  { commit = "&" },
+  { commit = "$" },
+  { label = "符号", action = "symbol_page", special = true },
+]
+
+[[rows]]
+key = [
+  { label = "返回", action = "switch_symbols", accent = true },
+  { commit = "¥" },
+  { commit = "?" },
+  { commit = "!" },
+  { label = "换行", action = "enter", special = true },
+]

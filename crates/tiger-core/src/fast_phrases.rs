@@ -29,6 +29,8 @@ pub struct FastPhraseEntry {
 #[derive(Debug, Clone)]
 pub struct FastPhraseTable {
     by_code: HashMap<String, Vec<FastPhraseEntry>>,
+    prefix1_masks: [u32; 26],
+    prefix3_masks: HashMap<[u8; 3], u32>,
     entry_count: usize,
     revision: u64,
     scheme: InputScheme,
@@ -48,6 +50,8 @@ impl FastPhraseTable {
     pub fn empty_for_scheme(scheme: InputScheme) -> Self {
         Self {
             by_code: HashMap::new(),
+            prefix1_masks: [0u32; 26],
+            prefix3_masks: HashMap::new(),
             entry_count: 0,
             revision: 0,
             scheme,
@@ -146,8 +150,26 @@ impl FastPhraseTable {
         for (code, entries) in grouped {
             self.by_code.insert(code, entries);
         }
+        self.rebuild_prefix_masks();
         self.entry_count = self.by_code.values().map(Vec::len).sum();
         self.revision = next_revision();
+    }
+
+    fn rebuild_prefix_masks(&mut self) {
+        self.prefix1_masks = [0u32; 26];
+        self.prefix3_masks.clear();
+        for (code, entries) in &self.by_code {
+            if entries.is_empty() {
+                continue;
+            }
+            let b = code.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_lowercase() && b[1].is_ascii_lowercase() {
+                self.prefix1_masks[(b[0] - b'a') as usize] |= 1u32 << (b[1] - b'a');
+            }
+            if b.len() == 4 && b[..4].iter().all(|c| c.is_ascii_lowercase()) {
+                *self.prefix3_masks.entry([b[0], b[1], b[2]]).or_insert(0) |= 1u32 << (b[3] - b'a');
+            }
+        }
     }
 
     /// Load base Tiger `fast_phrases.tsv` from `data_dir` (falling back to `builtin_default()`),
@@ -212,6 +234,21 @@ impl FastPhraseTable {
     pub fn lookup(&self, code: &str) -> Option<&[FastPhraseEntry]> {
         self.by_code.get(code).map(Vec::as_slice)
     }
+
+    /// Return a 26-bit lowercase ASCII mask of valid next keys from enabled fast phrases.
+    /// - For `prefix.len() == 1`: covers the 2nd key of all enabled 2/3/4-key phrases.
+    /// - For `prefix.len() == 3`: covers the 4th key of all enabled 4-key phrases.
+    /// Disabled codes (`code<TAB>-`) are absent from `by_code` and never contribute bits.
+    #[inline]
+    pub fn valid_next_key_mask(&self, prefix: &[u8]) -> u32 {
+        match prefix.len() {
+            1 if prefix[0].is_ascii_lowercase() => self.prefix1_masks[(prefix[0] - b'a') as usize],
+            3 if prefix.iter().all(|b| b.is_ascii_lowercase()) => {
+                self.prefix3_masks.get(&[prefix[0], prefix[1], prefix[2]]).copied().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,5 +304,26 @@ mod tests {
         assert!(builtin_mohu.lookup("b").is_none(), "Tiger 1-key b->如果 must not exist in Mohu builtin");
         assert_eq!(builtin_mohu.lookup("g").unwrap()[0].text, "感觉");
         assert_eq!(builtin_mohu.lookup("cx").unwrap()[1].text, "操作系统");
+    }
+
+    #[test]
+    fn valid_next_key_mask_respects_enabled_codes_and_disables() {
+        let mut tbl = FastPhraseTable::from_tsv_for_scheme(
+            "n\t你\t2\nnw\t内外\t1\nnab\t三码\t1\nabcd\t四码\t1\nxyzq\t-\n",
+            InputScheme::MohuZrm,
+        );
+        let bit = |ch: u8| 1u32 << (ch - b'a');
+        assert_eq!(tbl.valid_next_key_mask(b"n"), bit(b'w') | bit(b'a'));
+        assert_eq!(tbl.valid_next_key_mask(b"a"), bit(b'b'));
+        assert_eq!(tbl.valid_next_key_mask(b"abc"), bit(b'd'));
+        assert_eq!(tbl.valid_next_key_mask(b"xyz"), 0, "pure disable entry must not add mask bits");
+        assert_eq!(tbl.valid_next_key_mask(b"ab"), 0);
+        assert_eq!(tbl.valid_next_key_mask(b"abcd"), 0);
+        assert_eq!(tbl.valid_next_key_mask(b""), 0);
+
+        // Disabling `nw` removes its bit while preserving `nab`'s 2nd-key `a` bit.
+        tbl.apply_overlay_tsv("nw\t-\nabcd\t-\n");
+        assert_eq!(tbl.valid_next_key_mask(b"n"), bit(b'a'));
+        assert_eq!(tbl.valid_next_key_mask(b"abc"), 0);
     }
 }

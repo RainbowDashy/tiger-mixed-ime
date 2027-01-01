@@ -19,6 +19,11 @@ sealed interface KeyAction {
     data object SwitchLang : KeyAction
 
     /**
+     * 一键切换中文方案（Hex 5·5 `R5C3`：虎码 ⇄ 魔虎自然码）。
+     */
+    data object SwitchScheme : KeyAction
+
+    /**
      * 原样上屏，**不经引擎**。用于九宫格数字键盘和 123 层的半角句点。
      */
     data class Commit(val text: String) : KeyAction
@@ -302,7 +307,7 @@ object KeyboardLayouts {
         },
         buildList {
             addAll(charKeys("xvn", ")_/"))
-            add(KeyDef(";", KeyAction.Text(';'), swipeUp = '^', longPress = "^"))
+            add(KeyDef("虎码", KeyAction.SwitchScheme, isSpecial = true))
             add(KeyDef("中英", KeyAction.SwitchLang, isSpecial = true, upFunc = "symbol_page"))
         },
         listOf(
@@ -310,6 +315,29 @@ object KeyboardLayouts {
             KeyDef("⇧", KeyAction.Shift, isSpecial = true, upFunc = "caps_lock"),
             KeyDef(",", KeyAction.Text(','), swipeUp = '?', longPress = ",<;:\"'\\"),
             KeyDef(".", KeyAction.Text('.'), swipeUp = '!', longPress = ".>?!^"),
+            KeyDef("换行", KeyAction.Enter, isSpecial = true),
+        ),
+    ))
+
+    private fun commitKey(text: String) = KeyDef(text, KeyAction.Commit(text))
+
+    /**
+     * Hex 5·5 等高数字键盘（7 行 × 5 键），与 [hex] 复用同一六边形网格、0px 高度跳动。
+     * 所有数字与符号均以 [KeyAction.Commit] 原样上屏；控制键位置与 [hex] 对齐。
+     */
+    val hexNumber: List<List<KeyDef>> = LayoutIds.assign(listOf(
+        listOf(commitKey("+"), commitKey("-"), commitKey("*"), commitKey("/"), commitKey("=")),
+        listOf(commitKey("("), commitKey("1"), commitKey("2"), commitKey("3"), commitKey(")")),
+        listOf(commitKey("#"), commitKey("4"), commitKey("5"), commitKey("6"), commitKey("%")),
+        listOf(commitKey(":"), commitKey("7"), commitKey("8"), commitKey("9"),
+            KeyDef("空格", KeyAction.Space, isSpecial = true)),
+        listOf(commitKey("@"), commitKey("0"), commitKey("."), commitKey(","),
+            KeyDef("⌫", KeyAction.Backspace, isSpecial = true)),
+        listOf(commitKey("_"), commitKey(";"), commitKey("&"), commitKey("$"),
+            KeyDef("符号", KeyAction.SymbolPage, isSpecial = true)),
+        listOf(
+            KeyDef("返回", KeyAction.SwitchSymbols, isSpecial = true, isAccent = true),
+            commitKey("¥"), commitKey("?"), commitKey("!"),
             KeyDef("换行", KeyAction.Enter, isSpecial = true),
         ),
     ))

@@ -346,6 +346,10 @@ pub struct SessionSnapshot {
     pub neural_pending: bool,
     #[serde(default)]
     pub amend_ui: Option<AmendUiState>,
+    /// Optional 26-bit lowercase ASCII legal-next-key hint (`bit i` = `'a' + i`).
+    /// `0` means "no constraint / do not intervene" (both empty and full `0x03ff_ffff` normalize to `0`).
+    #[serde(default)]
+    pub next_key_legal_mask: u32,
 }
 
 /// Reverse lookup entry for a single Chinese character.

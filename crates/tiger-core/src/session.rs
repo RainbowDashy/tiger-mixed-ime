@@ -16,9 +16,10 @@ use tiger_types::{
 
 use crate::amend::{
     build_draft_span_candidates, build_focused_span_candidates, build_resegment_candidates,
-    compute_plan_a_suspects, compute_span_key_intervals, compute_steady_zone_suspect_mask,
-    compute_word_chunks, is_editable_cjk_span, is_resegmentable_cjk_span, score_resegment_split,
-    ConstraintKind, PlanAResult, ResegmentCandidate, SpanAuxConstraint, SpanCharCandidate,
+    compute_plan_a_suspects, compute_slot_focus_valid_aux_mask, compute_span_key_intervals,
+    compute_steady_zone_suspect_mask, compute_word_chunks, is_editable_cjk_span,
+    is_resegmentable_cjk_span, normalize_legal_key_mask, score_resegment_split, ConstraintKind,
+    PlanAResult, ResegmentCandidate, SpanAuxConstraint, SpanCharCandidate,
 };
 use crate::decoder::{
     append_with_pangu, decode_lattice_with_extras, decode_lattice_with_extras_paged,
@@ -1419,6 +1420,7 @@ impl Session {
                 revision: self.revision,
                 neural_pending: false,
                 amend_ui: None,
+                next_key_legal_mask: 0,
             };
         }
 
@@ -1478,7 +1480,7 @@ impl Session {
                     let note = if self.atoms.is_empty() { "Right (Idle): passthrough" } else { "Right: already at end of preedit" };
                     if !self.atoms.is_empty() && defer_neural_on_preedit {
                         let parsed = parse_atoms(&self.atoms);
-                        let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+                        let dict = engine.dict_for_scheme(self.config.input_scheme);
                         let ov_rev = engine.store.override_revision();
                         if let Some((decoded, from_refined)) =
                             self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref())
@@ -1487,7 +1489,7 @@ impl Session {
                                 self.refined_exact_cache = None;
                             }
                             self.last_event_note = note.to_string();
-                            self.build_paged_snapshot(parsed, decoded, 0, None, false, false, eff_scheme, ov_rev)
+                            self.build_paged_snapshot(engine, parsed, decoded, 0, None, false, false, dict, ov_rev)
                         } else {
                             self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache)
                         }
@@ -1561,9 +1563,9 @@ impl Session {
         }
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
-        let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
         Some(self.build_deferred_refined_preview(
-            parsed, decoded, elapsed_us, eff_scheme, ov_rev, self.revision,
+            engine, parsed, decoded, elapsed_us, dict, ov_rev, self.revision,
         ))
     }
 
@@ -1601,10 +1603,10 @@ impl Session {
         let output = pending.take()?;
         self.last_decode_us = output.elapsed_us;
         self.refined_exact_cache = Some(output.exact_cache);
-        let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
         let ov_rev = engine.store.override_revision();
         Some(self.build_deferred_refined_preview(
-            output.parsed, output.decoded, output.elapsed_us, eff_scheme, ov_rev, output.revision,
+            engine, output.parsed, output.decoded, output.elapsed_us, dict, ov_rev, output.revision,
         ))
     }
 
@@ -1622,6 +1624,7 @@ impl Session {
         total_pages: usize,
         neural_pending: bool,
         amend_ui: Option<AmendUiState>,
+        next_key_legal_mask: u32,
     ) -> SessionSnapshot {
         SessionSnapshot {
             committed,
@@ -1639,20 +1642,27 @@ impl Session {
             revision: self.revision,
             neural_pending,
             amend_ui,
+            next_key_legal_mask,
         }
     }
 
     fn build_deferred_refined_preview(
         &mut self,
+        engine: &Engine,
         parsed: ParsedBuffer,
         mut decoded: DecodeOutput,
         elapsed_us: u64,
-        eff_scheme: InputScheme,
+        dict: &TigerDict,
         ov_rev: u64,
         rev: u64,
     ) -> SessionSnapshot {
+        let eff_scheme = dict.scheme();
         self.last_step_telemetry = std::mem::take(&mut decoded.telemetry);
         let mode = resolve_effective_mode(&parsed, &decoded);
+        let next_key_legal_mask = compute_normal_next_key_legal_mask(
+            eff_scheme, mode, &parsed, decoded.candidates.first(), dict,
+            self.config.enable_fast_phrases, engine,
+        );
         let top_last_span = top_last_span_of(&decoded.candidates);
         let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
         let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
@@ -1675,6 +1685,7 @@ impl Session {
         let mut snap = self.assemble_snapshot(
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             page_candidates, elapsed_us, None, page_index, total_pages, false, None,
+            next_key_legal_mask,
         );
         self.decorate_normal_snapshot_with_pinned(
             &mut snap, can_amend_top1, &suspect_mask, &top1_intervals, &pinned_ranges, resume_next_surface,
@@ -1706,12 +1717,18 @@ impl Session {
             return self.build_amend_mode_snapshot(&parsed, decode_us, self.last_committed.clone(), false, engine).0;
         }
         let (parsed, mut decoded, decode_us, mode, suspect_mask, top1_intervals) = self.decode_readonly_normal_parts(engine);
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
+        let next_key_legal_mask = compute_normal_next_key_legal_mask(
+            dict.scheme(), mode, &parsed, decoded.candidates.first(), dict,
+            self.config.enable_fast_phrases, engine,
+        );
         let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
         let resume_next_surface = self.compute_resume_next_surface(decoded.candidates.first());
         let (page_index, total_pages, candidates) = take_page(&mut decoded.candidates, self.config.page_size, self.page_index);
         let mut snap = self.assemble_snapshot(
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             candidates, decode_us, self.last_committed.clone(), page_index, total_pages, false, None,
+            next_key_legal_mask,
         );
         self.decorate_normal_snapshot(&mut snap, can_amend_top1, &suspect_mask, &top1_intervals, resume_next_surface);
         snap
@@ -1725,6 +1742,11 @@ impl Session {
         }
         let ov_rev = engine.store.override_revision();
         let (parsed, mut decoded, decode_us, mode, suspect_mask, top1_intervals) = self.decode_readonly_normal_parts(engine);
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
+        let next_key_legal_mask = compute_normal_next_key_legal_mask(
+            dict.scheme(), mode, &parsed, decoded.candidates.first(), dict,
+            self.config.enable_fast_phrases, engine,
+        );
         self.cached_top_last_span = top_last_span_of(&decoded.candidates);
         self.cached_trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
         let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
@@ -1738,6 +1760,7 @@ impl Session {
         let mut snap = self.assemble_snapshot(
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
             candidates, decode_us, self.last_committed.clone(), page_index, total_pages, false, None,
+            next_key_legal_mask,
         );
         self.decorate_normal_snapshot(&mut snap, can_amend_top1, &suspect_mask, &top1_intervals, resume_next_surface);
         snap
@@ -1834,7 +1857,8 @@ impl Session {
         let parsed = parse_atoms(&self.atoms);
         let decoded = self.decode_segments(engine, &parsed.segments, live_entities, None, full_cache.as_deref_mut());
 
-        let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
+        let scheme = dict.scheme();
         let full_dual_code = match parsed.segments.as_slice() {
             [LatticeSegment::Dual { keys }] if keys.len() == decoded.active_key_count => Some(keys.as_str()),
             _ => None,
@@ -1847,7 +1871,7 @@ impl Session {
         }) else {
             let ov_rev = engine.store.override_revision();
             self.last_event_note = "select_candidate_matching: candidate not found".to_string();
-            return self.build_paged_snapshot(parsed, decoded, 0, None, false, false, scheme, ov_rev);
+            return self.build_paged_snapshot(engine, parsed, decoded, 0, None, false, false, dict, ov_rev);
         };
 
         let ck = decoded.candidates[abs_idx].consumed_keys;
@@ -1969,17 +1993,23 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     fn build_paged_snapshot(
         &mut self,
+        engine: &Engine,
         parsed: ParsedBuffer,
         mut decoded: DecodeOutput,
         decode_us: u64,
         committed: Option<String>,
         store_deferred: bool,
         neural_pending: bool,
-        eff_scheme: InputScheme,
+        dict: &TigerDict,
         override_rev: u64,
     ) -> SessionSnapshot {
+        let eff_scheme = dict.scheme();
         self.reconcile_surviving_patches(&decoded);
         let mode = resolve_effective_mode(&parsed, &decoded);
+        let next_key_legal_mask = compute_normal_next_key_legal_mask(
+            eff_scheme, mode, &parsed, decoded.candidates.first(), dict,
+            self.config.enable_fast_phrases, engine,
+        );
         let top_last_span = top_last_span_of(&decoded.candidates);
         let trailing_cap = compute_trailing_cap_summary(&parsed, &decoded);
         let can_amend_top1 = Self::top1_can_amend(decoded.candidates.first(), decoded.active_key_count, &parsed.raw_display);
@@ -2008,7 +2038,8 @@ impl Session {
         decoded.candidates = page_candidates;
         self.build_snapshot_from_page(
             parsed, decoded, page_index, total_pages, decode_us, committed, neural_pending,
-            top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals, resume_next_surface,
+            top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals,
+            resume_next_surface, next_key_legal_mask,
         )
     }
 
@@ -2028,6 +2059,7 @@ impl Session {
         suspect_mask: &[u8],
         top1_intervals: &[Range<usize>],
         resume_next_surface: Option<String>,
+        next_key_legal_mask: u32,
     ) -> SessionSnapshot {
         self.reconcile_surviving_patches(&decoded);
         self.last_step_telemetry = std::mem::take(&mut decoded.telemetry);
@@ -2039,7 +2071,8 @@ impl Session {
         self.cached_cand_count = decoded.candidates.len();
         let mut snap = self.assemble_snapshot(
             parsed.raw_display, decoded.active_key_count, mode, decoded.preedit_segments,
-            decoded.candidates, decode_us, committed, self.page_index, total_pages, neural_pending, None,
+            decoded.candidates, decode_us, committed, self.page_index, total_pages, neural_pending,
+            None, next_key_legal_mask,
         );
         self.decorate_normal_snapshot(&mut snap, can_amend_top1, suspect_mask, top1_intervals, resume_next_surface);
         snap
@@ -2249,7 +2282,8 @@ impl Session {
     ) -> SessionSnapshot {
         let t0 = StepTimer::start();
         let parsed = parse_atoms(&self.atoms);
-        let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
+        let eff_scheme = dict.scheme();
         let should_defer = defer_neural_on_preedit
             && engine.has_neural()
             && self.last_committed.is_none()
@@ -2286,10 +2320,15 @@ impl Session {
                 .then(|| decoded.candidates.first().map(|c| compute_span_key_intervals(&c.spans)))
                 .flatten()
                 .unwrap_or_default();
+            let next_key_legal_mask = compute_normal_next_key_legal_mask(
+                eff_scheme, mode, &parsed, full_cands_ref.first(), dict,
+                self.config.enable_fast_phrases, engine,
+            );
             self.set_displayed_candidates(full_cands_ref.to_vec(), ov_rev, false);
             return self.build_snapshot_from_page(
                 parsed, decoded, page_index, total_pages, elapsed_us, committed, false,
-                top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals, resume_next_surface,
+                top_last_span, trailing_cap, can_amend_top1, &suspect_mask, &top1_intervals,
+                resume_next_surface, next_key_legal_mask,
             );
         }
         let decoded = self.decode_segments_with_mode(
@@ -2298,7 +2337,7 @@ impl Session {
         let elapsed_us = t0.elapsed_us();
         self.last_decode_us = elapsed_us;
         let committed = self.last_committed.clone();
-        self.build_paged_snapshot(parsed, decoded, elapsed_us, committed, should_defer, should_defer, eff_scheme, ov_rev)
+        self.build_paged_snapshot(engine, parsed, decoded, elapsed_us, committed, should_defer, should_defer, dict, ov_rev)
     }
 
     fn step_page(
@@ -2326,7 +2365,7 @@ impl Session {
         };
         self.last_event_note = note.to_string();
         let parsed = parse_atoms(&self.atoms);
-        let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
         let ov_rev = engine.store.override_revision();
         if let Some((decoded, from_refined)) =
             self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref())
@@ -2335,7 +2374,7 @@ impl Session {
                 self.refined_exact_cache = None;
             }
             let committed = self.last_committed.clone();
-            return self.build_paged_snapshot(parsed, decoded, 0, committed, false, false, eff_scheme, ov_rev);
+            return self.build_paged_snapshot(engine, parsed, decoded, 0, committed, false, false, dict, ov_rev);
         }
         self.recompute_and_snapshot_with_options(engine, live_entities, cancel_token, defer_neural_on_preedit, full_cache)
     }
@@ -3729,14 +3768,14 @@ impl Session {
         };
         let normal_decoded = self.decode_segments(engine, &parsed.segments, live_entities, eff_cancel, full_cache.as_deref_mut());
         let eff_mode = resolve_effective_mode(&parsed, &normal_decoded);
-        let scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+        let dict = engine.dict_for_scheme(self.config.input_scheme);
         if eff_mode != InputMode::DualTrack {
             let elapsed_us = t0.elapsed_us();
             self.last_decode_us = elapsed_us;
             self.last_event_note = format!("{label}: ignored in current input mode");
             let pending = defer_neural_on_preedit && engine.has_neural() && is_composing_mode(parsed.structural_mode);
             return self.build_paged_snapshot(
-                parsed, normal_decoded, elapsed_us, None, pending, pending, scheme,
+                engine, parsed, normal_decoded, elapsed_us, None, pending, pending, dict,
                 engine.store.override_revision(),
             );
         }
@@ -3758,7 +3797,7 @@ impl Session {
                     self.amend_warning = Some("无可编辑字位".to_string());
                     self.last_event_note = "Tab: 无可编辑字位".to_string();
                     return self.build_paged_snapshot(
-                        parsed, normal_decoded, elapsed_us, None, false, false, scheme,
+                        engine, parsed, normal_decoded, elapsed_us, None, false, false, dict,
                         engine.store.override_revision(),
                     );
                 };
@@ -3770,7 +3809,7 @@ impl Session {
                     self.last_decode_us = elapsed_us;
                     self.last_event_note = "Left: no spans to focus".to_string();
                     return self.build_paged_snapshot(
-                        parsed, normal_decoded, elapsed_us, None, false, false, scheme,
+                        engine, parsed, normal_decoded, elapsed_us, None, false, false, dict,
                         engine.store.override_revision(),
                     );
                 }
@@ -3782,7 +3821,7 @@ impl Session {
                     self.last_decode_us = elapsed_us;
                     self.last_event_note = "ShiftLeft: no spans to focus".to_string();
                     return self.build_paged_snapshot(
-                        parsed, normal_decoded, elapsed_us, None, false, false, scheme,
+                        engine, parsed, normal_decoded, elapsed_us, None, false, false, dict,
                         engine.store.override_revision(),
                     );
                 }
@@ -3794,7 +3833,7 @@ impl Session {
                     self.last_decode_us = elapsed_us;
                     self.last_event_note = "FocusAmendSpan: no spans to focus".to_string();
                     return self.build_paged_snapshot(
-                        parsed, normal_decoded, elapsed_us, None, false, false, scheme,
+                        engine, parsed, normal_decoded, elapsed_us, None, false, false, dict,
                         engine.store.override_revision(),
                     );
                 }
@@ -3835,7 +3874,7 @@ impl Session {
         self.page_index = 0;
         if !self.atoms.is_empty() && defer_neural_on_preedit {
             let parsed = parse_atoms(&self.atoms);
-            let eff_scheme = engine.dict_for_scheme(self.config.input_scheme).scheme();
+            let dict = engine.dict_for_scheme(self.config.input_scheme);
             let ov_rev = engine.store.override_revision();
             if let Some((decoded, from_refined)) =
                 self.lookup_exact_cached_decode(engine, &parsed.segments, live_entities, full_cache.as_deref())
@@ -3844,7 +3883,7 @@ impl Session {
                     self.refined_exact_cache = None;
                 }
                 self.last_event_note = note.to_string();
-                return self.build_paged_snapshot(parsed, decoded, 0, None, false, false, eff_scheme, ov_rev);
+                return self.build_paged_snapshot(engine, parsed, decoded, 0, None, false, false, dict, ov_rev);
             }
         }
         self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache)
@@ -5154,11 +5193,28 @@ impl Session {
     ) -> (SessionSnapshot, usize) {
         let sess = self.amend_session.as_ref().expect("checked in_amend_mode");
         let (preedit_segments, mut all_cands, amend_ui) = self.build_amend_candidates_and_ui(sess, engine);
+        let next_key_legal_mask = if amend_ui.editing_raw {
+            0
+        } else if let Some(top1) = sess.base_decode.candidates.first() {
+            let dict = engine.dict_for_scheme(self.config.input_scheme);
+            compute_slot_focus_valid_aux_mask(
+                top1,
+                sess.span_index,
+                &sess.aux,
+                false,
+                &self.config,
+                dict.scheme(),
+                dict,
+                &engine.store,
+            )
+        } else {
+            0
+        };
         let (page_index, total_pages, page_candidates) = take_page(&mut all_cands, self.config.page_size, self.page_index);
         let snap = self.assemble_snapshot(
             parsed.raw_display.clone(), sess.base_decode.active_key_count, InputMode::DualTrack,
             preedit_segments, page_candidates, decode_us, committed, page_index, total_pages,
-            neural_pending, Some(amend_ui),
+            neural_pending, Some(amend_ui), next_key_legal_mask,
         );
         (snap, page_index)
     }
@@ -6692,6 +6748,92 @@ fn resolve_effective_mode(parsed: &ParsedBuffer, decoded: &DecodeOutput) -> Inpu
     } else {
         parsed.structural_mode
     }
+}
+
+/// Conservative read-only next-key legal mask for normal (non-`SlotFocus`) mode:
+/// - Strictly `0` for `InputScheme::Tiger`, any non-`DualTrack` mode, special segments
+///   (`CapSpan`, `VerbatimSpan`, `Ident`, `PinyinLookup`, `QuickSymbol`), empty/non-lowercase
+///   buffers, English tokens (`>= 2` bytes), or closed multi-key CJK spans.
+/// - Only emits `mohu_valid_y2_mask(last_key)` (plus enabled `MohuZrm` fast phrases for
+///   `keys.len() == 1 || keys.len() == 3` and enabled `mohu_zrm:` custom phrase next keys) under
+///   `InputScheme::MohuZrm` when the trailing span is an isolated 1-key lowercase syllable start
+///   waiting for its second key `Y2`.
+#[allow(clippy::too_many_arguments)]
+fn compute_normal_next_key_legal_mask(
+    scheme: InputScheme,
+    mode: InputMode,
+    parsed: &ParsedBuffer,
+    top1: Option<&CandidateView>,
+    dict: &TigerDict,
+    enable_fast_phrases: bool,
+    engine: &Engine,
+) -> u32 {
+    if scheme != InputScheme::MohuZrm || mode != InputMode::DualTrack {
+        return 0;
+    }
+    if parsed.structural_mode != InputMode::DualTrack || parsed.segments.len() != 1 {
+        return 0;
+    }
+    let LatticeSegment::Dual { keys } = &parsed.segments[0] else {
+        return 0;
+    };
+    if keys.is_empty() || !keys.bytes().all(|b| b.is_ascii_lowercase()) {
+        return 0;
+    }
+    let union_extras = |base: u32| -> u32 {
+        let mut mask = base;
+        if enable_fast_phrases && (keys.len() == 1 || keys.len() == 3) {
+            mask |= engine.fast_phrases_for_scheme(scheme).valid_next_key_mask(keys.as_bytes());
+        }
+        if engine.store.has_custom_phrases() {
+            mask |= engine.store.inline_phrase_next_key_mask(tiger_store::MOHU_ZRM_CODE_PREFIX, keys);
+        }
+        normalize_legal_key_mask(mask)
+    };
+    let Some(top1) = top1 else {
+        return if keys.len() == 1 {
+            union_extras(dict.mohu_valid_y2_mask(keys.as_bytes()[0]))
+        } else {
+            0
+        };
+    };
+    if top1.spans.is_empty() || top1.consumed_keys != keys.len() {
+        return 0;
+    }
+    for sp in &top1.spans {
+        match sp.kind {
+            SpanKind::EngCap | SpanKind::EngVerbatim | SpanKind::PinyinLookup | SpanKind::QuickSymbol => {
+                return 0;
+            }
+            SpanKind::EngAuto | SpanKind::FastPhrase | SpanKind::CustomPhrase if sp.raw_code.len() >= 2 => {
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    let last_sp = top1.spans.last().unwrap();
+    if last_sp.raw_code.len() != 1 || !last_sp.raw_code.as_bytes()[0].is_ascii_lowercase() {
+        return 0;
+    }
+    if top1.spans.len() >= 2 {
+        let prev_sp = &top1.spans[top1.spans.len() - 2];
+        if !matches!(
+            prev_sp.kind,
+            SpanKind::Primary2
+                | SpanKind::Stem2
+                | SpanKind::Primary3
+                | SpanKind::Primary4
+                | SpanKind::Redundant3
+                | SpanKind::Redundant4
+        ) {
+            return 0;
+        }
+    }
+    let last_b = last_sp.raw_code.as_bytes()[0];
+    if keys.as_bytes().last().copied() != Some(last_b) {
+        return 0;
+    }
+    union_extras(dict.mohu_valid_y2_mask(last_b))
 }
 
 #[inline]
@@ -8428,5 +8570,317 @@ mod tests {
         assert!(eng_same.store.active_draft_pending_jump_at_offset("zftjkjle", "昨天看了", 0).is_some());
         eng_same.store.hide_candidate(InputScheme::Tiger, Some("zftjkjle"), "昨天看了").unwrap();
         assert_eq!(eng_same.store.active_draft_pending_jump_at_offset("zftjkjle", "昨天看了", 0), None);
+    }
+
+    #[test]
+    fn test_next_key_legal_mask_guards_and_slot_focus() {
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        if !data_dir.join("mohu_zrm.dict.yaml").exists() {
+            return;
+        }
+        let engine = Engine::load_from_dir_in_memory_store(&data_dir).unwrap();
+
+        // 1. Tiger normal typing: strictly 0 on every step (1-key, 2-key, 3-key, English).
+        let tiger_cfg = DecodeConfig {
+            input_scheme: InputScheme::Tiger,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        let mut st = Session::new(tiger_cfg);
+        for key in ['j', 'x', 'j', 'h'] {
+            let snap = st.handle_key(&engine, KeyAction::Char { ch: key });
+            assert_eq!(snap.next_key_legal_mask, 0, "Tiger normal mode must stay 0 for '{}'", snap.raw_display);
+        }
+
+        // 2. Tiger SlotFocus: full 26/26 (`wf`) normalizes to 0; constrained span (`ia` 21/26, `wfk` 5/26)
+        //    returns non-zero aux mask when !editing_raw and strictly 0 when editing_raw.
+        let mut st_amend = Session::new(DecodeConfig {
+            input_scheme: InputScheme::Tiger,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        });
+        let _ = feed_chars(&mut st_amend, &engine, "wf");
+        let focused_full = st_amend.handle_key(&engine, KeyAction::Tab);
+        assert_eq!(focused_full.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
+        assert!(!focused_full.amend_ui.as_ref().unwrap().editing_raw);
+        assert_eq!(focused_full.next_key_legal_mask, 0, "all 26/26 aux keys for 'wf' must normalize to 0");
+
+        let _ = st_amend.reset(true, &engine);
+        let _ = feed_chars(&mut st_amend, &engine, "ia");
+        let focused = st_amend.handle_key(&engine, KeyAction::Tab);
+        assert_eq!(focused.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
+        assert!(!focused.amend_ui.as_ref().unwrap().editing_raw);
+        assert_ne!(focused.next_key_legal_mask, 0);
+        assert_ne!(focused.next_key_legal_mask, 0x03ff_ffff);
+        assert_eq!(focused.next_key_legal_mask & (1u32 << (b'c' - b'a')), 0);
+        // Pick a guaranteed legal bit and verify SlotFocus accepts it as aux key.
+        let legal_idx = (0u32..26).find(|&i| (focused.next_key_legal_mask & (1u32 << i)) != 0).unwrap();
+        let legal_ch = (b'a' + legal_idx as u8) as char;
+        let after_legal = st_amend.handle_key(&engine, KeyAction::Char { ch: legal_ch });
+        assert_eq!(after_legal.amend_ui.as_ref().unwrap().aux_keys, legal_ch.to_string());
+        // Pop aux -> clean SlotFocus -> Backspace again enters SlotDraft (editing_raw == true) -> mask == 0!
+        let _ = st_amend.handle_key(&engine, KeyAction::Backspace);
+        let editing = st_amend.handle_key(&engine, KeyAction::Backspace);
+        assert!(editing.amend_ui.as_ref().unwrap().editing_raw);
+        assert_eq!(editing.next_key_legal_mask, 0);
+
+        // 3-key Tiger span (`wfk`) has exact 5/26 valid 4th keys (`c, e, h, i, s`).
+        let _ = st_amend.reset(true, &engine);
+        let _ = feed_chars(&mut st_amend, &engine, "wfk");
+        let focused_wfk = st_amend.handle_key(&engine, KeyAction::Tab);
+        if focused_wfk.amend_ui.as_ref().unwrap().focus_raw_code == "wfk" {
+            let expected_wfk = [b'c', b'e', b'h', b'i', b's']
+                .iter()
+                .fold(0u32, |m, &b| m | (1u32 << (b - b'a')));
+            assert_eq!(focused_wfk.next_key_legal_mask, expected_wfk);
+        }
+
+        // 3. MohuZrm normal typing: compare fast phrases disabled vs enabled.
+        let mohu_no_fp_cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        };
+        let mut sm_no_fp = Session::new(mohu_no_fp_cfg);
+        let s_n_nofp = sm_no_fp.handle_key(&engine, KeyAction::Char { ch: 'n' });
+        let n_base_mask = engine.dict_for_scheme(InputScheme::MohuZrm).mohu_valid_y2_mask(b'n');
+        assert_eq!(s_n_nofp.next_key_legal_mask, normalize_legal_key_mask(n_base_mask));
+        assert_eq!(s_n_nofp.next_key_legal_mask & (1u32 << (b'w' - b'a')), 0, "pure syllable 'n' without fast phrases excludes dead key 'w'");
+
+        // With fast phrases enabled: 1-key `g`, `n` (`nw`=内外), `w` (`wm`=我们) include fast phrase 2nd keys
+        // (or normalize to 0 when all 26/26 keys are valid).
+        let mohu_cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_user_learning: false,
+            enable_fast_phrases: true,
+            enable_smart_amend: true,
+            ..DecodeConfig::default()
+        };
+        let mut sm = Session::new(mohu_cfg.clone());
+        let mohu_dict = engine.dict_for_scheme(InputScheme::MohuZrm);
+        let mohu_fp = engine.fast_phrases_for_scheme(InputScheme::MohuZrm);
+
+        let s_g = sm.handle_key(&engine, KeyAction::Char { ch: 'g' });
+        let g_expected = normalize_legal_key_mask(
+            mohu_dict.mohu_valid_y2_mask(b'g') | mohu_fp.valid_next_key_mask(b"g"),
+        );
+        assert_eq!(s_g.next_key_legal_mask, g_expected);
+        if s_g.next_key_legal_mask != 0 {
+            assert_ne!(s_g.next_key_legal_mask & (1u32 << (b'e' - b'a')), 0);
+        }
+        // Closing syllable `ge` resets mask to 0.
+        let s_ge = sm.handle_key(&engine, KeyAction::Char { ch: 'e' });
+        assert_eq!(s_ge.next_key_legal_mask, 0);
+
+        let _ = sm.reset(true, &engine);
+        let s_n = sm.handle_key(&engine, KeyAction::Char { ch: 'n' });
+        let n_fp_expected = normalize_legal_key_mask(
+            n_base_mask | mohu_fp.valid_next_key_mask(b"n"),
+        );
+        assert_eq!(s_n.next_key_legal_mask, n_fp_expected);
+        assert!(
+            s_n.next_key_legal_mask == 0 || (s_n.next_key_legal_mask & (1u32 << (b'w' - b'a'))) != 0,
+            "fast phrase 'nw' (内外) must not be pruned as dead key when enable_fast_phrases=true"
+        );
+        // Read-only `snapshot()` and `refresh_snapshot()` agree with live `handle_key` mask!
+        assert_eq!(sm.snapshot(&engine).next_key_legal_mask, s_n.next_key_legal_mask);
+        assert_eq!(sm.refresh_snapshot(&engine).next_key_legal_mask, s_n.next_key_legal_mask);
+        // Paging does not corrupt mask.
+        let s_pg = sm.handle_key(&engine, KeyAction::PageNext);
+        assert_eq!(s_pg.next_key_legal_mask, s_n.next_key_legal_mask);
+
+        // `wm` (我们) fast phrase check.
+        let _ = sm.reset(true, &engine);
+        let s_w = sm.handle_key(&engine, KeyAction::Char { ch: 'w' });
+        let w_fp_expected = normalize_legal_key_mask(
+            mohu_dict.mohu_valid_y2_mask(b'w') | mohu_fp.valid_next_key_mask(b"w"),
+        );
+        assert_eq!(s_w.next_key_legal_mask, w_fp_expected);
+        assert!(
+            s_w.next_key_legal_mask == 0 || (s_w.next_key_legal_mask & (1u32 << (b'm' - b'a'))) != 0,
+            "fast phrase 'wm' (我们) must not be pruned as dead key when enable_fast_phrases=true"
+        );
+
+        // Mid-sentence 3rd+ key (`nihao` + `n` -> 6 keys): 2-key fast phrase `nw` does NOT widen mask,
+        // so dead key `w` stays pruned!
+        let _ = sm.reset(true, &engine);
+        let s_mid = feed_chars(&mut sm, &engine, "nihaon");
+        if s_mid.candidates.first().and_then(|c| c.spans.last()).is_some_and(|sp| sp.raw_code == "n") {
+            assert_eq!(s_mid.next_key_legal_mask, normalize_legal_key_mask(n_base_mask));
+            assert_eq!(s_mid.next_key_legal_mask & (1u32 << (b'w' - b'a')), 0, "mid-sentence 'n' must still prune dead key 'w'");
+        }
+
+        let _ = sm.reset(true, &engine);
+        let _ = sm.handle_key(&engine, KeyAction::Char { ch: 'n' });
+        let s_ni = sm.handle_key(&engine, KeyAction::Char { ch: 'i' });
+        assert_eq!(s_ni.next_key_legal_mask, 0);
+        let s_nih = sm.handle_key(&engine, KeyAction::Char { ch: 'h' });
+        if s_nih.candidates.first().and_then(|c| c.spans.last()).is_some_and(|sp| sp.raw_code.len() == 1) {
+            assert_eq!(
+                s_nih.next_key_legal_mask,
+                normalize_legal_key_mask(
+                    mohu_dict.mohu_valid_y2_mask(b'h') | mohu_fp.valid_next_key_mask(b"nih")
+                )
+            );
+        } else {
+            assert_eq!(s_nih.next_key_legal_mask, 0);
+        }
+
+        // Enabled `mohu_zrm:` custom phrase keeps its next key (`w` after `n`) legal both at start
+        // and mid-sentence (`nin` / `nihaon`), even with fast phrases off!
+        let w_bit = 1u32 << (b'w' - b'a');
+        let _ = engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+            id: None,
+            code: "nw".to_string(),
+            content: "测试自定义".to_string(),
+            comment: String::new(),
+            sort_order: 1,
+            enabled: true,
+            input_scheme: Some(InputScheme::MohuZrm),
+        }).unwrap();
+        let nw_id = engine
+            .store
+            .list_custom_phrases()
+            .into_iter()
+            .find(|p| p.code == "mohu_zrm:nw")
+            .unwrap()
+            .id;
+        for mid in ["n", "nin", "nihaon"] {
+            assert_ne!(
+                engine.store.inline_phrase_next_key_mask(tiger_store::MOHU_ZRM_CODE_PREFIX, mid) & w_bit,
+                0,
+                "inline_phrase_next_key_mask must keep 'w' legal for '{mid}'"
+            );
+            let _ = sm_no_fp.reset(true, &engine);
+            let s_mid_custom = feed_chars(&mut sm_no_fp, &engine, mid);
+            let last_code = s_mid_custom
+                .candidates
+                .first()
+                .and_then(|c| c.spans.last())
+                .map(|sp| sp.raw_code.as_str());
+            if last_code == Some("n") {
+                assert_ne!(
+                    s_mid_custom.next_key_legal_mask & w_bit,
+                    0,
+                    "enabled mohu_zrm: custom phrase 'nw' must keep 'w' legal for trailing 'n' in '{mid}'"
+                );
+            } else {
+                assert_eq!(
+                    s_mid_custom.next_key_legal_mask, 0,
+                    "non-1-key tail ({last_code:?}) for '{mid}' must not prune keys"
+                );
+            }
+        }
+
+        // Disabling `mohu_zrm:nw` clears the `w` bit immediately across start & mid-sentence inputs.
+        let _ = engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+            id: Some(nw_id),
+            code: "nw".to_string(),
+            content: "测试自定义".to_string(),
+            comment: String::new(),
+            sort_order: 1,
+            enabled: false,
+            input_scheme: Some(InputScheme::MohuZrm),
+        }).unwrap();
+        for mid in ["n", "nin", "nihaon"] {
+            assert_eq!(
+                engine.store.inline_phrase_next_key_mask(tiger_store::MOHU_ZRM_CODE_PREFIX, mid) & w_bit,
+                0,
+                "disabled mohu_zrm:nw must immediately clear 'w' from inline mask for '{mid}'"
+            );
+            let _ = sm_no_fp.reset(true, &engine);
+            let s_disabled = feed_chars(&mut sm_no_fp, &engine, mid);
+            let last_code = s_disabled
+                .candidates
+                .first()
+                .and_then(|c| c.spans.last())
+                .map(|sp| sp.raw_code.as_str());
+            if last_code == Some("n") {
+                assert_eq!(
+                    s_disabled.next_key_legal_mask,
+                    normalize_legal_key_mask(n_base_mask),
+                    "disabled mohu_zrm:nw must restore base mask for '{mid}'"
+                );
+                assert_eq!(
+                    s_disabled.next_key_legal_mask & w_bit,
+                    0,
+                    "disabled mohu_zrm:nw must immediately clear 'w' for '{mid}'"
+                );
+            } else {
+                assert_eq!(s_disabled.next_key_legal_mask, 0);
+            }
+        }
+
+        // Codes longer than 8 bytes must not pollute `inline_phrase_next_key_mask` or session mask.
+        let _ = engine.upsert_custom_phrase(tiger_types::UpsertPhraseRequest {
+            id: None,
+            code: "nwabcdefg".to_string(),
+            content: "超长自定义".to_string(),
+            comment: String::new(),
+            sort_order: 2,
+            enabled: true,
+            input_scheme: Some(InputScheme::MohuZrm),
+        }).unwrap();
+        let long_id = engine
+            .store
+            .list_custom_phrases()
+            .into_iter()
+            .find(|p| p.code == "mohu_zrm:nwabcdefg")
+            .unwrap()
+            .id;
+        for probe in ["n", "nin", "nihaon"] {
+            assert_eq!(
+                engine.store.inline_phrase_next_key_mask(tiger_store::MOHU_ZRM_CODE_PREFIX, probe) & w_bit,
+                0,
+                "9-key custom phrase must not pollute mask for '{probe}'"
+            );
+            let _ = sm_no_fp.reset(true, &engine);
+            let s_long = feed_chars(&mut sm_no_fp, &engine, probe);
+            assert_eq!(s_long.next_key_legal_mask & w_bit, 0);
+        }
+
+        let _ = engine.delete_custom_phrase(nw_id);
+        let _ = engine.delete_custom_phrase(long_id);
+
+        // 4. Special states & English prefix strictly return 0 in MohuZrm.
+        // CapSpan
+        let _ = sm.reset(true, &engine);
+        let s_cap = feed_chars(&mut sm, &engine, "Apple");
+        assert_eq!(s_cap.next_key_legal_mask, 0);
+        // VerbatimSpan
+        let _ = sm.reset(true, &engine);
+        let s_verb = feed_chars(&mut sm, &engine, "'abc");
+        assert_eq!(s_verb.next_key_legal_mask, 0);
+        // PinyinLookup
+        let _ = sm.reset(true, &engine);
+        let s_py = feed_chars(&mut sm, &engine, "`n");
+        assert_eq!(s_py.next_key_legal_mask, 0);
+        // QuickSymbol
+        let _ = sm.reset(true, &engine);
+        let s_qs = feed_chars(&mut sm, &engine, ";a");
+        assert_eq!(s_qs.next_key_legal_mask, 0);
+        // English lowercase prefix (`hel`, `hello`, `apple`)
+        for en in ["ap", "app", "hel", "hello", "rust"] {
+            let _ = sm.reset(true, &engine);
+            let s_en = feed_chars(&mut sm, &engine, en);
+            assert_eq!(s_en.next_key_legal_mask, 0, "English token '{en}' must return 0");
+        }
+        // Empty / Idle
+        let s_idle = sm.reset(true, &engine);
+        assert_eq!(s_idle.next_key_legal_mask, 0);
+        // MohuZrm SlotFocus returns non-zero YYX/YYXX mask; SlotDraft returns 0.
+        let _ = feed_chars(&mut sm, &engine, "ni");
+        let m_focus = sm.handle_key(&engine, KeyAction::Tab);
+        assert_eq!(m_focus.amend_ui.as_ref().unwrap().phase, AmendPhase::SlotFocus);
+        assert_ne!(m_focus.next_key_legal_mask, 0);
+        let m_draft = sm.handle_key(&engine, KeyAction::Backspace);
+        assert!(m_draft.amend_ui.as_ref().unwrap().editing_raw);
+        assert_eq!(m_draft.next_key_legal_mask, 0);
+        assert_eq!(sm.snapshot(&engine).next_key_legal_mask, 0);
     }
 }

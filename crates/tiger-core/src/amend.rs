@@ -983,6 +983,76 @@ pub(crate) struct SpanCharCandidate {
     pub comment: Option<String>,
 }
 
+/// Normalize a 26-bit lowercase ASCII key mask: bit `i` (`0..26`) represents `'a' + i`.
+/// Returns `0` ("no constraint / do not intervene") when empty (`0`) or all 26 keys are set (`0x03ff_ffff`).
+#[inline]
+pub(crate) fn normalize_legal_key_mask(mask: u32) -> u32 {
+    const ALL_LOWER_MASK: u32 = 0x03ff_ffff;
+    let m = mask & ALL_LOWER_MASK;
+    if m == ALL_LOWER_MASK { 0 } else { m }
+}
+
+/// Compute the next legal auxiliary key bitmask (`'a'..='z'`) for `AmendPhase::SlotFocus`
+/// when `!editing_raw`. Mirrors `build_focused_span_candidates(..., allow_rare = true)` so every
+/// bit set to `1` yields at least one non-hidden exact-code candidate for `raw_code + locked_aux + ch`.
+/// Returns `0` when no constraint applies (editing raw, non-editable/full span, 0 or 26 matches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_slot_focus_valid_aux_mask(
+    top1: &CandidateView,
+    span_index: usize,
+    locked_aux: &str,
+    editing_raw: bool,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    store: &UserStore,
+) -> u32 {
+    if editing_raw {
+        return 0;
+    }
+    let Some(sp) = top1.spans.get(span_index) else { return 0 };
+    if !is_editable_cjk_span(sp)
+        || sp.raw_code.len() >= 4
+        || sp.raw_code.len() + locked_aux.len() >= 4
+        || single_cjk_char(&sp.surface).is_none()
+    {
+        return 0;
+    }
+
+    let has_overrides = store.has_candidate_overrides();
+    let mut full_code = String::with_capacity(4);
+    full_code.push_str(&sp.raw_code);
+    full_code.push_str(locked_aux);
+    let prefix_len = full_code.len();
+    let mut entries_buf = Vec::with_capacity(32);
+    let mut mask = 0u32;
+
+    for b in b'a'..=b'z' {
+        full_code.truncate(prefix_len);
+        full_code.push(b as char);
+        dict.active_entries_into(&full_code, false, &mut entries_buf);
+        let has_match = if has_overrides {
+            entries_buf.iter().any(|entry| {
+                !is_amend_replacement_hidden(
+                    store,
+                    scheme,
+                    &top1.spans,
+                    &[(span_index, entry.ch)],
+                    Some((span_index, &full_code)),
+                    config.pangu_spacing,
+                )
+            })
+        } else {
+            !entries_buf.is_empty()
+        };
+        if has_match {
+            mask |= 1u32 << (b - b'a');
+        }
+    }
+
+    normalize_legal_key_mask(mask)
+}
+
 /// Build ranked exact-code replacement characters for a focused CJK span in `SlotFocus`.
 /// Zero fuzzy guessing: only exact matches for `raw_code + locked_aux` are returned.
 #[allow(clippy::too_many_arguments)]
@@ -1583,5 +1653,66 @@ mod tests {
                 ('丙', '丁', 0..2, 2..4),
             );
         }
+    }
+
+    #[test]
+    fn test_compute_slot_focus_valid_aux_mask_tiger_and_mohu_and_hide() {
+        let tiger_dict = TigerDict::from_yaml(concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "木\t500000\taask\n",
+            "林\t500000\taask\n",
+            "本\t300000\taabt\n",
+            "末\t10\taaz\n",
+        ))
+        .unwrap();
+        let store = UserStore::open_in_memory().unwrap();
+        let cfg = DecodeConfig::default();
+        let top1 = CandidateView {
+            text: "木".into(),
+            score: -1.0,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![mk_span("aa", "木", SpanKind::Primary2)],
+            consumed_keys: 2,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+            is_synthetic_draft: false,
+        };
+
+        // editing_raw == true strictly returns 0.
+        assert_eq!(
+            compute_slot_focus_valid_aux_mask(&top1, 0, "", true, &cfg, InputScheme::Tiger, &tiger_dict, &store),
+            0
+        );
+
+        // Next aux key from "aa" -> `s` (aask), `b` (aabt), `z` (aaz; rare allowed because SlotFocus uses allow_rare=true).
+        let expected_aa = (1u32 << (b's' - b'a')) | (1u32 << (b'b' - b'a')) | (1u32 << (b'z' - b'a'));
+        assert_eq!(
+            compute_slot_focus_valid_aux_mask(&top1, 0, "", false, &cfg, InputScheme::Tiger, &tiger_dict, &store),
+            expected_aa
+        );
+        // After locked aux "s", only `k` matches "aask".
+        assert_eq!(
+            compute_slot_focus_valid_aux_mask(&top1, 0, "s", false, &cfg, InputScheme::Tiger, &tiger_dict, &store),
+            1u32 << (b'k' - b'a')
+        );
+        // Once raw_code + aux hits 4 keys, returns 0.
+        assert_eq!(
+            compute_slot_focus_valid_aux_mask(&top1, 0, "sk", false, &cfg, InputScheme::Tiger, &tiger_dict, &store),
+            0
+        );
+        // Hiding the only match for "aaz" drops `z` from the mask.
+        store.hide_candidate(InputScheme::Tiger, Some("aaz"), "末").unwrap();
+        assert_eq!(
+            compute_slot_focus_valid_aux_mask(&top1, 0, "", false, &cfg, InputScheme::Tiger, &tiger_dict, &store),
+            (1u32 << (b's' - b'a')) | (1u32 << (b'b' - b'a'))
+        );
+
+        // Full 26-key mask normalizes to 0.
+        assert_eq!(normalize_legal_key_mask(0x03ff_ffff), 0);
+        assert_eq!(normalize_legal_key_mask(0xffff_ffff), 0);
+        assert_eq!(normalize_legal_key_mask(0), 0);
     }
 }

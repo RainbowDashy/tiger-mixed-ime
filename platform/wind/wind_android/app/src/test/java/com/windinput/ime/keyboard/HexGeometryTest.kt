@@ -61,11 +61,13 @@ class HexGeometryTest {
         assertEquals(26, letters.size)
         assertEquals(('a'..'z').toSet(), letters.toSet())
 
-        // 3 个标点一键 + 29 个中文模式上滑
+        // 2 个标点一键 + 28 个中文模式上滑（R5C3 已改为虎码⇄魔虎自然码一键切方案）
         val punctMain = keys.mapNotNull { (it.action as? KeyAction.Text)?.char?.takeIf { c -> c !in 'a'..'z' } }
-        assertEquals(listOf(';', ',', '.'), punctMain)
+        assertEquals(listOf(',', '.'), punctMain)
         val zhSwipes = keys.mapNotNull { it.swipeUp }
-        assertEquals(29, zhSwipes.size)
+        assertEquals(28, zhSwipes.size)
+        assertEquals(1, keys.count { it.action == KeyAction.SwitchScheme })
+        assertEquals(KeyAction.SwitchScheme, KeyboardLayouts.hex[5][3].action)
 
         // 英文模式 j→& 覆写，h 保留 ASCII 双引号，l/s/k/m/,/. 按定制映射
         val byChar = keys.filter { it.action is KeyAction.Text }.associateBy { (it.action as KeyAction.Text).char }
@@ -102,12 +104,12 @@ class HexGeometryTest {
         )
         for ((name, rows) in sources) {
             val byId = rows.flatten().associateBy { it.id }
-            assertEquals("$name x3b long_press", "^", byId.getValue("x3b").longPress)
             assertEquals("$name comma long_press", ",<;:\"'\\", byId.getValue("comma").longPress)
             assertEquals("$name period long_press", ".>?!^", byId.getValue("period").longPress)
             assertEquals("$name h zh swipe_up", '"', byId.getValue("h").swipeFor(english = false))
             assertEquals("$name h en swipe_up", '"', byId.getValue("h").swipeFor(english = true))
             assertNull("$name h enSwipeUp", byId.getValue("h").enSwipeUp)
+            assertEquals("$name switch_scheme action", KeyAction.SwitchScheme, byId.getValue("switch_scheme").action)
         }
     }
 
@@ -122,7 +124,7 @@ class HexGeometryTest {
             "a", "d", "g", "j", "l",
             "s", "f", "h", "k", "space",
             "z", "c", "b", "m", "backspace",
-            "x", "v", "n", "x3b", "switch_lang",
+            "x", "v", "n", "switch_scheme", "switch_lang",
             "number_pad", "shift", "comma", "period", "enter",
         )
         assertEquals(35, ids.size)
@@ -136,6 +138,7 @@ class HexGeometryTest {
         val repo = LayoutRepository { rel -> File(dir, rel).takeIf { it.isFile } }
         // 缺失文件回退内置
         assertEquals(KeyboardLayouts.hex, repo.hexRows())
+        assertEquals(KeyboardLayouts.hexNumber, repo.hexNumberRows())
         repo.prewarm()
 
         // 写入覆盖文件后读取并缓存
@@ -145,6 +148,140 @@ class HexGeometryTest {
         val second = repo.hexRows()
         assertSame(first, second)
         assertEquals(KeyboardLayouts.hex, first)
+
+        val numFile = File(dir, "layouts/hex_number.toml").apply { parentFile!!.mkdirs() }
+        numFile.writeText(File("src/main/assets/data/layouts/hex_number.toml").readText())
+        val numFirst = repo.hexNumberRows()
+        val numSecond = repo.hexNumberRows()
+        assertSame(numFirst, numSecond)
+        assertEquals(KeyboardLayouts.hexNumber, numFirst)
+    }
+
+    // ── 等高 7×5 数字层 + 左手镜像 + 锁定高度 + 保守 Voronoi ──
+
+    @Test
+    fun hexNumberMatchesHexHeightAndCommitsAllDigitsAndCoreSymbols() {
+        val bundled = LayoutParser.parse(File("src/main/assets/data/layouts/hex_number.toml").readText())
+        assertEquals(7, bundled.size)
+        assertEquals(KeyboardLayouts.hexNumber.size, bundled.size)
+        for (r in bundled.indices) {
+            assertEquals("row $r size", 5, bundled[r].size)
+            assertEquals("row $r actions", KeyboardLayouts.hexNumber[r].map { it.action }, bundled[r].map { it.action })
+            assertEquals("row $r labels", KeyboardLayouts.hexNumber[r].map { it.label }, bundled[r].map { it.label })
+            assertEquals("row $r special", KeyboardLayouts.hexNumber[r].map { it.isSpecial }, bundled[r].map { it.isSpecial })
+            assertEquals("row $r accent", KeyboardLayouts.hexNumber[r].map { it.isAccent }, bundled[r].map { it.isAccent })
+            assertEquals("row $r id", KeyboardLayouts.hexNumber[r].map { it.id }, bundled[r].map { it.id })
+        }
+
+        // 所有数字与常用符号均为 KeyAction.Commit（原样上屏）
+        val commits = bundled.flatten().mapNotNull { (it.action as? KeyAction.Commit)?.text }.toSet()
+        for (sym in listOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "+", "-", "*", "/", "=", "#", "(", ")", ":", "@", "%")) {
+            assertTrue("hex_number 缺少 commit '$sym'", sym in commits)
+        }
+
+        // 控制键与 hex.toml 严格同位
+        assertEquals(KeyAction.Space, bundled[3][4].action)
+        assertEquals(KeyAction.Backspace, bundled[4][4].action)
+        assertEquals(KeyAction.SymbolPage, bundled[5][4].action)
+        assertEquals(KeyAction.SwitchSymbols, bundled[6][0].action)
+        assertTrue(bundled[6][0].isAccent)
+        assertEquals(KeyAction.Enter, bundled[6][4].action)
+
+        // 等高 0px 差
+        val hLetters = HexGeometry.measureHeightPx(1080f, KeyboardLayouts.hex.size, 3f, 12f, 9f, 12f, 9f)
+        val hNumber = HexGeometry.measureHeightPx(1080f, bundled.size, 3f, 12f, 9f, 12f, 9f)
+        assertEquals(hLetters, hNumber)
+    }
+
+    @Test
+    fun oneHandLockedHeightStaysIdenticalFrom60To100Percent() {
+        val fullW = 1080f
+        val density = 3f
+        val edgePad = 12f
+        val padTop = 9f
+        val padBottom = 12f
+        val gap = 9f
+        val baseH = HexGeometry.measureHeightPx(fullW, 7, density, edgePad, padTop, padBottom, gap, refWidthPx = fullW)
+        val baseGrid = HexGeometry.layout(KeyboardLayouts.hex, fullW, density, edgePad, padTop, gap, refWidthPx = fullW)
+        for (pct in listOf(60, 67, 75, 90, 100)) {
+            val w = fullW * pct / 100f
+            val h = HexGeometry.measureHeightPx(w, 7, density, edgePad, padTop, padBottom, gap, refWidthPx = fullW)
+            val g = HexGeometry.layout(KeyboardLayouts.hex, w, density, edgePad, padTop, gap, refWidthPx = fullW)
+            assertEquals("height locked at $pct%", baseH, h)
+            assertEquals("ry locked at $pct%", baseGrid.ry, g.ry, 1e-4f)
+            assertEquals("totalHeight locked at $pct%", baseGrid.totalHeight, g.totalHeight, 1e-4f)
+        }
+    }
+
+    @Test
+    fun mirrorRowsForLeftHandMirrorsControlsAndPreservesLetterAndDigitOrder() {
+        val mirroredHex = HexGeometry.mirrorRowsForLeftHand(KeyboardLayouts.hex)
+        assertEquals(listOf("q", "e", "t", "u", "o"), mirroredHex[0].map { it.id })
+        assertEquals(listOf("w", "r", "y", "i", "p"), mirroredHex[1].map { it.id })
+        assertEquals(listOf("a", "d", "g", "j", "l"), mirroredHex[2].map { it.id })
+        assertEquals(listOf("space", "s", "f", "h", "k"), mirroredHex[3].map { it.id })
+        assertEquals(listOf("backspace", "z", "c", "b", "m"), mirroredHex[4].map { it.id })
+        assertEquals(listOf("switch_lang", "switch_scheme", "x", "v", "n"), mirroredHex[5].map { it.id })
+        assertEquals(listOf("enter", "comma", "period", "shift", "number_pad"), mirroredHex[6].map { it.id })
+
+        val mirroredNum = HexGeometry.mirrorRowsForLeftHand(KeyboardLayouts.hexNumber)
+        assertEquals(KeyAction.Space, mirroredNum[3][0].action)
+        assertEquals(KeyAction.Backspace, mirroredNum[4][0].action)
+        assertEquals(KeyAction.SymbolPage, mirroredNum[5][0].action)
+        assertEquals(KeyAction.Enter, mirroredNum[6][0].action)
+        assertEquals(KeyAction.SwitchSymbols, mirroredNum[6][4].action)
+        assertEquals(mirroredHex[6][4].action, KeyAction.NumberPad)
+        // 数字 1-2-3 / 4-5-6 / 7-8-9 / 0-. 保持左到右顺序
+        assertEquals(listOf("1", "2", "3"), mirroredNum[1].mapNotNull { (it.action as? KeyAction.Commit)?.text }.filter { it[0] in '0'..'9' })
+        assertEquals(listOf("4", "5", "6"), mirroredNum[2].mapNotNull { (it.action as? KeyAction.Commit)?.text }.filter { it[0] in '0'..'9' })
+        assertEquals(listOf("7", "8", "9"), mirroredNum[3].mapNotNull { (it.action as? KeyAction.Commit)?.text }.filter { it[0] in '0'..'9' })
+        assertEquals(listOf("0", "."), mirroredNum[4].mapNotNull { (it.action as? KeyAction.Commit)?.text }.take(3).filter { it == "0" || it == "." })
+
+        // 奇偶行错位几何保持不变
+        val g = HexGeometry.layout(mirroredHex, 1080f, 3f, 12f, 6f, 9f)
+        val r0c0 = g.cells.first { it.row == 0 && it.col == 0 }
+        val r0c1 = g.cells.first { it.row == 0 && it.col == 1 }
+        val r1c0 = g.cells.first { it.row == 1 && it.col == 0 }
+        assertEquals(0.5f * (r0c1.cx - r0c0.cx), r1c0.cx - r0c0.cx, 1e-3f)
+    }
+
+    @Test
+    fun conservativeVoronoiLegalMaskShiftsBoundarySafelyAndProtectsNonLetters() {
+        val grid = HexGeometry.layout(KeyboardLayouts.hex, 1080f, 3f, 12f, 6f, 9f)
+        val qIdx = grid.cells.indexOfFirst { it.key.id == "q" }
+        val eIdx = grid.cells.indexOfFirst { it.key.id == "e" }
+        val q = grid.cells[qIdx]
+        val e = grid.cells[eIdx]
+        val qOnlyMask = 1 shl ('q' - 'a')
+
+        // legalMask == 0 与原最近邻完全一致
+        val midX = (q.cx + e.cx) / 2f
+        val midY = q.cy
+        assertEquals(qIdx, HexGeometry.nearestHex(grid.cells, midX - 2f, midY, legalMask = 0))
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, midX + 2f, midY, legalMask = 0))
+
+        // 仅 q 合法：边界向死键 e 偏移约 14.6%（x = q + 0.573 * dist）
+        val span = e.cx - q.cx
+        val expectedShift = sqrt(HexGeometry.DEFAULT_ILLEGAL_WEIGHT) / (1f + sqrt(HexGeometry.DEFAULT_ILLEGAL_WEIGHT))
+        assertEquals(0.573f, expectedShift, 0.002f)
+        assertEquals(qIdx, HexGeometry.nearestHex(grid.cells, q.cx + span * 0.56f, midY, legalMask = qOnlyMask))
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, q.cx + span * 0.59f, midY, legalMask = qOnlyMask))
+
+        // 死键键心 >70% 区域仍稳稳归死键本身（半径保留 ~85.4% => 面积 ~72.9%）
+        val deadKeepRadius = (1f - expectedShift) * 2f
+        assertTrue(deadKeepRadius * deadKeepRadius > 0.70f)
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, e.cx, e.cy, legalMask = qOnlyMask))
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, e.cx - span * 0.35f, e.cy, legalMask = qOnlyMask))
+
+        // 非字母功能键权重严格为 1.0f，绝不被合法字母侵占
+        val kIdx = grid.cells.indexOfFirst { it.key.id == "k" }
+        val spaceIdx = grid.cells.indexOfFirst { it.key.action == KeyAction.Space }
+        val k = grid.cells[kIdx]
+        val space = grid.cells[spaceIdx]
+        val kOnlyMask = 1 shl ('k' - 'a')
+        val ksMid = (k.cx + space.cx) / 2f
+        assertEquals(spaceIdx, HexGeometry.nearestHex(grid.cells, ksMid + 2f, space.cy, legalMask = kOnlyMask))
+        assertEquals(kIdx, HexGeometry.nearestHex(grid.cells, ksMid - 2f, space.cy, legalMask = kOnlyMask))
     }
 
     // ── HexGeometry 排布与高度测量 ──
@@ -379,82 +516,5 @@ class HexGeometryTest {
         assertFalse(HexGeometry.withinTapZone(cell, cell.bounds.right + margin + 2f, cell.cy, margin))
         assertTrue(HexGeometry.withinTapZone(cell, cell.cx, cell.bounds.bottom + margin - 0.5f, margin))
         assertFalse(HexGeometry.withinTapZone(cell, cell.cx, cell.bounds.bottom + margin + 2f, margin))
-    }
-
-    // ── HexSwipeMachine（双向水平光标/字位滑动） ──
-
-    @Test
-    fun swipeMachineScrubsLeftAndRightContinuouslyPerStep() {
-        val m = HexSwipeMachine(activatePx = 30f, stepPx = 20f, horizontalRatio = 1.35f)
-        assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
-        assertFalse(m.isActive)
-        // 未按下不触发
-        assertTrue(m.onMove(0f, 0f).isEmpty())
-
-        m.onDown(200f, 100f)
-        // 距离不足
-        assertTrue(m.onMove(175f, 100f).isEmpty())
-        assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
-        // 偏斜（|dx|=40, |dy|=35 => 40 <= 35*1.35=47.25）不触发
-        assertTrue(m.onMove(160f, 135f).isEmpty())
-        assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
-
-        // 左滑越过阈值：激活 LEFT，发 1 次 CursorLeft，anchor = 165
-        assertEquals(listOf(HexSwipeMachine.Event.CursorLeft), m.onMove(165f, 105f))
-        assertEquals(HexSwipeMachine.Direction.LEFT, m.direction)
-        assertTrue(m.isActive)
-
-        // 再左移不到 stepPx 不重复
-        assertTrue(m.onMove(146f, 105f).isEmpty())
-        // 越过 1 个 stepPx（165 - 145 = 20）：发 1 次 CursorLeft，anchor = 145
-        assertEquals(listOf(HexSwipeMachine.Event.CursorLeft), m.onMove(145f, 105f))
-        // 一次跳 2.5 个 stepPx（145 - 95 = 50）：连发 2 次 CursorLeft，anchor = 105
-        assertEquals(
-            listOf(HexSwipeMachine.Event.CursorLeft, HexSwipeMachine.Event.CursorLeft),
-            m.onMove(95f, 105f),
-        )
-
-        // 滑过头后平滑反向右拉：anchor=105，右移不到 stepPx（124 - 105 = 19）不抖动
-        assertTrue(m.onMove(124f, 105f).isEmpty())
-        // 右移满 1 个 stepPx（125 - 105 = 20）：平滑切回 RIGHT 并发 CursorRight，anchor = 125
-        assertEquals(listOf(HexSwipeMachine.Event.CursorRight), m.onMove(125f, 105f))
-        assertEquals(HexSwipeMachine.Direction.RIGHT, m.direction)
-        // 再右移 2.5 个 stepPx（175 - 125 = 50）：连发 2 次 CursorRight，anchor = 165
-        assertEquals(
-            listOf(HexSwipeMachine.Event.CursorRight, HexSwipeMachine.Event.CursorRight),
-            m.onMove(175f, 105f),
-        )
-
-        m.reset()
-        assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
-        assertFalse(m.isActive)
-        assertTrue(m.onMove(0f, 0f).isEmpty())
-    }
-
-    @Test
-    fun swipeMachineRightStartScrubsRightAndReversesLeftSmoothly() {
-        val m = HexSwipeMachine(activatePx = 30f, stepPx = 20f)
-        m.onDown(100f, 100f)
-        // 右滑激活：发 1 次 CursorRight，anchor = 135
-        assertEquals(listOf(HexSwipeMachine.Event.CursorRight), m.onMove(135f, 102f))
-        assertEquals(HexSwipeMachine.Direction.RIGHT, m.direction)
-        assertTrue(m.isActive)
-
-        // 继续右移 2 个 stepPx（178 - 135 = 43）：发 2 次 CursorRight，anchor = 175
-        assertEquals(
-            listOf(HexSwipeMachine.Event.CursorRight, HexSwipeMachine.Event.CursorRight),
-            m.onMove(178f, 102f),
-        )
-        // 反向左滑 2 个 stepPx（175 - 130 = 45）：平滑反向发 2 次 CursorLeft，anchor = 135
-        assertEquals(
-            listOf(HexSwipeMachine.Event.CursorLeft, HexSwipeMachine.Event.CursorLeft),
-            m.onMove(130f, 102f),
-        )
-        assertEquals(HexSwipeMachine.Direction.LEFT, m.direction)
-
-        // 下一次 onDown 自动重置
-        m.onDown(100f, 100f)
-        assertEquals(HexSwipeMachine.Direction.NONE, m.direction)
-        assertFalse(m.isActive)
     }
 }

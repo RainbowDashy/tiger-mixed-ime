@@ -52,7 +52,7 @@ key = [
   { text = "x", swipe_up = ")" },
   { text = "v", swipe_up = "_" },
   { text = "n", swipe_up = "/" },
-  { text = ";", swipe_up = "^", long_press = "^" },
+  { label = "虎码", action = "switch_scheme", special = true },
   { label = "中英", action = "switch_lang", special = true, up_func = "symbol_page" },
 ]
 

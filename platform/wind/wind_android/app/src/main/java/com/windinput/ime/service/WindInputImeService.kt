@@ -40,6 +40,8 @@ import com.windinput.ime.keyboard.CandidateBarView
 import com.windinput.ime.keyboard.CandidateMenuPopup
 import com.windinput.ime.keyboard.CandidateText
 import com.windinput.ime.keyboard.HardwareKeys
+import com.windinput.ime.keyboard.HexGeometry
+import com.windinput.ime.keyboard.HexLrGesture
 import com.windinput.ime.keyboard.IconSet
 import com.windinput.ime.keyboard.InputRootView
 import com.windinput.ime.keyboard.InputWindowManager
@@ -301,6 +303,13 @@ class WindInputImeService :
             ),
         )
         oneHandRow = row
+        row.addOnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+            if (r - l != oldR - oldL && r - l > 0) {
+                val mode = oneHandMode()
+                keyboardWindow?.keyboardView?.oneHandFullWidthPx =
+                    if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) r - l else 0
+            }
+        }
         applyHardKeyboardOnly()
         oneHandStrip = OneHandStrip(
             this,
@@ -322,13 +331,20 @@ class WindInputImeService :
             listener = this,
             layoutProvider = provider@{ layer ->
                 val hexActive = isHexLayoutEnabled()
-                if (layer == KeyboardLayer.LETTERS && hexActive) {
-                    layoutRepository.hexRows()
-                } else {
-                    LayoutTweaks.apply(
+                val leftHand = oneHandMode() == OneHandStrip.LEFT
+                when {
+                    hexActive && layer == KeyboardLayer.LETTERS -> {
+                        val base = layoutRepository.hexRows()
+                        if (leftHand) HexGeometry.mirrorRowsForLeftHand(base) else base
+                    }
+                    hexActive && layer == KeyboardLayer.NUMBER -> {
+                        val base = layoutRepository.hexNumberRows()
+                        if (leftHand) HexGeometry.mirrorRowsForLeftHand(base) else base
+                    }
+                    else -> LayoutTweaks.apply(
                         layoutRepository.rows(layer), layer,
                         bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-                        numberPage = if (hexActive) LayoutTweaks.NUMBER_FULL else LayoutTweaks.NUMBER_PAD9,
+                        numberPage = LayoutTweaks.NUMBER_PAD9,
                     )
                 }
             },
@@ -349,7 +365,16 @@ class WindInputImeService :
             }
             it.attachInitial()
         }
-        keyboardWindow?.keyboardView?.hexMode = isHexLayoutEnabled()
+        keyboardWindow?.keyboardView?.let { kv ->
+            val mode = oneHandMode()
+            val sideGapPx = (userConfig.getInt("ui.android.keyboard_side_gap", 0) * resources.displayMetrics.density).toInt()
+            kv.oneHandFullWidthPx = if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
+                (resources.displayMetrics.widthPixels - 2 * sideGapPx).coerceAtLeast(0)
+            } else {
+                0
+            }
+            kv.hexMode = isHexLayoutEnabled()
+        }
         bar.setPreparing((session as? DeferredSession)?.ready == false)
         root.post {
             android.util.Log.i(
@@ -405,6 +430,7 @@ class WindInputImeService :
          * 英文切回中文时，找不到切走前的方案（首次安装就在英文里）就回出厂默认方案（虎码）。
          */
         const val DEFAULT_CHINESE_SCHEMA_ID = "tiger"
+        const val MOHU_ZRM_SCHEMA_ID = "mohu_zrm"
         const val KEY_LAST_CHINESE = "last_chinese_schema"
 
         /** 按系统切换器切方案后最多等引擎报到位多久（首次切到拼音要现编词库，模拟器上近 5 秒） */
@@ -657,6 +683,7 @@ class WindInputImeService :
             backspaceSwipeEnabled = backspaceSwipeOn
             swipeSymbolsEnabled = userConfig.getBoolean("ui.android.gesture_swipe_symbols", true)
             showSwipeHints = userConfig.getBoolean("ui.android.show_swipe_hints", true)
+            hexLrGesture = HexLrGesture.fromConfig(userConfig.getString(HexLrGesture.CONFIG_KEY, HexLrGesture.CURSOR.configValue))
             glideTypingEnabled = this@WindInputImeService.glideTypingEnabled && !directInput
             glideTrailEnabled = userConfig.getBoolean(KEY_GLIDE_TRAIL, true)
             glidePreviewEnabled = userConfig.getBoolean(KEY_GLIDE_PREVIEW, true)
@@ -779,6 +806,7 @@ class WindInputImeService :
     private fun abandonComposition() {
         clearGlideState()
         currentAmendUi = AmendUiState.NONE
+        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
         barView?.resetSentenceEditor()
         session.reset()
         currentInputConnection?.let(::clearInlineComposition)
@@ -851,6 +879,7 @@ class WindInputImeService :
         consumedHardKeys.clear()
         clearGlideState()
         currentAmendUi = AmendUiState.NONE
+        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
         barView?.resetSentenceEditor()
         session.focusLost()
         super.onFinishInput()
@@ -875,6 +904,7 @@ class WindInputImeService :
         if (directInput) {
             clearGlideState()
             currentAmendUi = AmendUiState.NONE
+            keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
             barView?.resetSentenceEditor()
             session.reset()
         }
@@ -908,12 +938,19 @@ class WindInputImeService :
         // 切到英文方案时，方案列表先变、模式短称后到：只看短称的话中间那一下空格上写的是
         // 英文方案自己的名字（「清风英文」），随即又变「英文」——看着就是闪一下
         val english = latinInput || active?.id == ENGLISH_SCHEMA_ID
+        val activeChineseId = active?.takeIf { it.id != ENGLISH_SCHEMA_ID }?.id
+            ?: statePrefs.getString(KEY_LAST_CHINESE, null)?.takeIf { it != ENGLISH_SCHEMA_ID }
+            ?: DEFAULT_CHINESE_SCHEMA_ID
         syncSubtypes(schemas, if (english && schemas.any { it.id == ENGLISH_SCHEMA_ID }) ENGLISH_SCHEMA_ID else active?.id)
+        val schemeSwitchAvailable = schemas.any { it.id == DEFAULT_CHINESE_SCHEMA_ID } &&
+            schemas.any { it.id == MOHU_ZRM_SCHEMA_ID }
         // ⚠ 别写成 keyboardView.apply { modeLabel = modeLabel }：块内的 modeLabel
         // 解析成视图自己的属性，等于自赋值，英文模式永远进不去
         keyboardWindow?.keyboardView?.let { kv ->
             kv.modeLabel = modeLabel
             kv.latinInput = latinInput
+            kv.activeChineseSchemaId = activeChineseId
+            kv.schemeSwitchAvailable = schemeSwitchAvailable
             kv.spaceLabel = if (english) "英文" else active?.name.orEmpty()
             kv.splitChar = if (english) null else session.separatorKey()
         }
@@ -975,6 +1012,7 @@ class WindInputImeService :
                 if (hardKeyboardOnly && composingChanged) updateInputViewShown()
                 keyboardWindow?.keyboardView?.let { kv ->
                     kv.composing = composing
+                    kv.nextKeyLegalMask = if (event.composing && !latinInput) event.nextKeyLegalMask else 0
                     if (composingChanged && composing && !latinInput) kv.splitChar = session.separatorKey()
                 }
                 updateAutoCaps()
@@ -1001,6 +1039,7 @@ class WindInputImeService :
                 modeLabel = event.iconLabel.ifEmpty { if (event.chineseMode) "虎" else "英" }
                 val wasLatin = latinInput
                 latinInput = event.latinInput
+                if (latinInput) keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
                 if (wasLatin && !latinInput) clearGlideState()
                 refreshSchemaKeys()
                 if (latinInput && !directInput && glideTypingEnabled) maybePrewarmGlide()
@@ -1193,6 +1232,10 @@ class WindInputImeService :
             toggleLanguage()
             return
         }
+        if (action == KeyAction.SwitchScheme) {
+            toggleChineseScheme()
+            return
+        }
         if (action == KeyAction.SymbolPage) {
             symbolWindow?.let { windowManager?.show(it) }
             return
@@ -1277,6 +1320,8 @@ class WindInputImeService :
     /** 防重入：row.removeView(strip) 会同步派发 ACTION_CANCEL → CANCELLED，避免嵌套改动 oneHandRow 子视图 */
     private var applyingOneHand = false
 
+    private var lastOneHandLeft: Boolean = false
+
     private fun oneHandMode(): String = userConfig.getString(KEY_ONE_HAND, OneHandStrip.OFF)
 
     private fun oneHandWidthPercent(): Int =
@@ -1295,9 +1340,20 @@ class WindInputImeService :
         applyingOneHand = true
         try {
             val mode = oneHandMode()
+            val isLeft = mode == OneHandStrip.LEFT
+            val leftMirrorChanged = lastOneHandLeft != isLeft
+            lastOneHandLeft = isLeft
             barView?.setOneHandMode(mode)
             expandedCandidatesWindow?.setOneHandMode(mode)
             val widthPercent = OneHandStrip.clampWidthPercent(activeDragWidthPercent ?: oneHandWidthPercent())
+            val sideGapPx = (userConfig.getInt("ui.android.keyboard_side_gap", 0) * resources.displayMetrics.density).toInt()
+            val fullContainerW = if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
+                row.width.takeIf { it > 0 }
+                    ?: inputRoot?.let { r -> (r.width - r.paddingLeft - r.paddingRight).takeIf { it > 0 } }
+                    ?: (resources.displayMetrics.widthPixels - 2 * sideGapPx).coerceAtLeast(0)
+            } else {
+                0
+            }
             if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
                 strip.updateState(mode, widthPercent)
                 val panelLp = (panel.layoutParams as? LinearLayout.LayoutParams)
@@ -1329,8 +1385,13 @@ class WindInputImeService :
                 panel.layoutParams = panelLp
             }
             keyboardWindow?.keyboardView?.let { kv ->
-                kv.requestLayout()
-                kv.invalidate()
+                kv.oneHandFullWidthPx = fullContainerW
+                if (leftMirrorChanged && isHexLayoutEnabled()) {
+                    kv.refreshLayout()
+                } else {
+                    kv.requestLayout()
+                    kv.invalidate()
+                }
             }
         } finally {
             applyingOneHand = false
@@ -1586,6 +1647,36 @@ class WindInputImeService :
         session.runCommand(english?.let { EngineCmd.SelectSchema(it.index) } ?: EngineCmd.English)
     }
 
+    /** Hex R5C3 一键切方案：虎码 ⇄ 魔虎自然码（组码态先经 Space 安全落定当前候选防丢字与 Stage-2 失配）。 */
+    private fun toggleChineseScheme() {
+        if ((session as? DeferredSession)?.let { !it.ready || it.busy } == true) return
+        val schemas = session.schemas()
+        val tiger = schemas.firstOrNull { it.id == DEFAULT_CHINESE_SCHEMA_ID }
+        val mohu = schemas.firstOrNull { it.id == MOHU_ZRM_SCHEMA_ID }
+        if (tiger == null || mohu == null) {
+            showToast(if (mohu == null) "未安装魔虎自然码词库" else "未安装虎码词库")
+            return
+        }
+        val active = schemas.firstOrNull { it.active }
+        val currentChinese = if (latinInput || active?.id == ENGLISH_SCHEMA_ID) {
+            statePrefs.getString(KEY_LAST_CHINESE, DEFAULT_CHINESE_SCHEMA_ID)
+        } else {
+            active?.id ?: DEFAULT_CHINESE_SCHEMA_ID
+        }
+        val target = if (currentChinese == MOHU_ZRM_SCHEMA_ID) tiger else mohu
+        if (composing && !directInput) {
+            engineKey(KeyAction.Space, shifted = false, source = KeySource.TOUCH)
+            if (composing) {
+                if (loadedCandidates.isNotEmpty()) {
+                    engineKey(KeyAction.Space, shifted = false, source = KeySource.TOUCH)
+                } else {
+                    engineKey(KeyAction.Enter, shifted = false, source = KeySource.TOUCH)
+                }
+            }
+        }
+        selectSchemaFromKey(schemas, target, settle = false)
+    }
+
     // ── 系统输入法列表里的当前方案（子类型）────────────────────────
 
     private val schemaSubtypes by lazy { SchemaSubtypes(this) }
@@ -1743,14 +1834,19 @@ class WindInputImeService :
         }
     }
 
-    private fun selectSchemaFromKey(schemas: List<SchemaEntry>, target: SchemaEntry) {
+    private fun selectSchemaFromKey(
+        schemas: List<SchemaEntry>,
+        target: SchemaEntry,
+        settle: Boolean = true,
+    ) {
         if (target.id != ENGLISH_SCHEMA_ID) {
             statePrefs.edit().putString(KEY_LAST_CHINESE, target.id).apply()
         } else {
             schemas.firstOrNull { it.active && it.id != ENGLISH_SCHEMA_ID }
                 ?.let { statePrefs.edit().putString(KEY_LAST_CHINESE, it.id).apply() }
         }
-        settleBeforeSwitch()
+        if (settle) settleBeforeSwitch()
+        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
         session.runCommand(EngineCmd.SelectSchema(target.index))
     }
 
@@ -1790,6 +1886,20 @@ class WindInputImeService :
         val keyCode =
             if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(keyCode) }
+    }
+
+    override fun onHexDeleteLeft() {
+        if (tryUndoGlidedWord()) return
+        clearGlideState()
+        if (composing && !directInput) {
+            engineKey(KeyAction.Backspace, shifted = false, source = KeySource.TOUCH)
+            return
+        }
+        recordBackwardDelete { performKeyAction(KeyAction.Backspace, shifted = false) }
+    }
+
+    override fun onHexRestoreRight() {
+        onBackspaceRestore()
     }
 
     /**
