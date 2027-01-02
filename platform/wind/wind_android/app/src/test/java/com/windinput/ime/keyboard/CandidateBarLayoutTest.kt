@@ -35,6 +35,14 @@ class CandidateBarLayoutTest {
         val (_, vertLandMain) = CandidateBarLayout.barDims("vertical", inlinePreedit = false, landscape = true)
         assertEquals(2, CandidateBarLayout.verticalVisibleRows("vertical", (vertLandMain * 3f).toInt(), density = 3f))
         assertEquals(2, CandidateBarLayout.verticalVisibleRows("smart", (smartMain * 3f).toInt(), density = 3f))
+
+        // oneHandVertical in portrait locks constant single-line 0 + 42dp across all modes
+        for (m in listOf("smart", "horizontal", "vertical")) {
+            assertEquals(0f to 42f, CandidateBarLayout.barDims(m, inlinePreedit = false, landscape = false, oneHandVertical = true))
+            assertEquals(0f to 42f, CandidateBarLayout.barDims(m, inlinePreedit = true, landscape = false, oneHandVertical = true))
+        }
+        // Landscape ignores oneHandVertical override
+        assertEquals(16f to 44f, CandidateBarLayout.barDims("smart", inlinePreedit = false, landscape = true, oneHandVertical = true))
     }
 
     @Test

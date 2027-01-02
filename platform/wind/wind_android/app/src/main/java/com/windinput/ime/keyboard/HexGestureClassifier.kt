@@ -137,6 +137,7 @@ class HexGestureClassifier(
     private var spaceCursorEnabled = true
     private var swipeSymbolsEnabled = true
     private var ratchetEnabled = true
+    private var suppressRatchet = false
     private var tapMarginPx = 0f
 
     private var swipePreviewShown = false
@@ -199,6 +200,7 @@ class HexGestureClassifier(
         tapMarginPx: Float = config.touchSlopPx,
         hasSwipeDownCap: Boolean = false,
         ratchetEnabled: Boolean = true,
+        suppressRatchet: Boolean = false,
     ) {
         downX = x
         downY = y
@@ -212,6 +214,7 @@ class HexGestureClassifier(
         this.spaceCursorEnabled = spaceCursorEnabled
         this.swipeSymbolsEnabled = swipeSymbolsEnabled
         this.ratchetEnabled = ratchetEnabled
+        this.suppressRatchet = suppressRatchet
         this.tapMarginPx = tapMarginPx
 
         mode = Mode.UNDECIDED
@@ -493,7 +496,7 @@ class HexGestureClassifier(
         val ratchetDeg = if (mode == Mode.CURSOR) config.ratchetCursorDeg else config.ratchetNormalDeg
         val ratchetPath = if (mode == Mode.CURSOR) config.ratchetCursorPathPx else config.ratchetNormalPathPx
         val ratchetMaxStr = if (mode == Mode.CURSOR) config.ratchetCursorMaxStraightness else config.ratchetNormalMaxStraightness
-        if (ratchetEnabled &&
+        if (ratchetEnabled && !suppressRatchet &&
             abs(signedTurnDeg) >= ratchetDeg &&
             effPathLen >= ratchetPath &&
             straightness <= ratchetMaxStr

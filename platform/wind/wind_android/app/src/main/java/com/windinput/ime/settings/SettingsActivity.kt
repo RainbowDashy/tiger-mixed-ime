@@ -610,6 +610,13 @@ private fun KeyboardPage(
         SliderRow("单手键盘宽度", "也可在单手侧栏上直接左右拖动调节", int("ui.android.one_hand_width", OneHandStrip.DEFAULT_WIDTH_PERCENT), 60, 90, 5, "%") {
             onPut("ui.android.one_hand_width", it)
         }
+        ToggleLine(
+            "单手侧边竖排候选",
+            "单手时在侧边竖排展示候选，顶栏收窄为单行直点改字",
+            bool(OneHandStrip.KEY_VERTICAL_CANDIDATES, true),
+        ) {
+            onPut(OneHandStrip.KEY_VERTICAL_CANDIDATES, it)
+        }
     }
 
     SectionTitle("英文滑行（FUTO Swipe）与英文辅助")

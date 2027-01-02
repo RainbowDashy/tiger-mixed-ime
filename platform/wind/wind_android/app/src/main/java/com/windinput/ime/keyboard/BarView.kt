@@ -125,7 +125,16 @@ class BarView(
         private const val MATCH = android.view.ViewGroup.LayoutParams.MATCH_PARENT
     }
 
-    private enum class State { TOOLBAR, CANDIDATES, SENTENCE_EDITOR, CLIPBOARD }
+    private enum class State { TOOLBAR, CANDIDATES, SENTENCE_EDITOR, TILE_BAR, CLIPBOARD }
+
+    /** 方案 A 单行 `42dp` 顶栏是否配置启用（单手 + 竖排开关开 + 竖屏 + 非纯物理键盘） */
+    private var compactOneHandBar = false
+
+    /** 侧边竖排候选箱当前是否因窄于 `58dp` 而滞回折叠 */
+    private var verticalRailCollapsed = false
+
+    /** 用户请求的常规候选栏排布模式（非 compactOneHandBar 时生效） */
+    private var requestedCandidateBarMode: String = CandidateBarLayout.MODE_SMART
 
     val candidateBar = CandidateBarView(context).apply {
         listener = candidateListener
@@ -151,6 +160,16 @@ class BarView(
     fun setCandidateShowDividers(show: Boolean) {
         candidateBar.showDividers = show
         editorCandidateBar.showDividers = show
+    }
+
+    fun setCandidateFrameLocked(locked: Boolean) {
+        candidateBar.setFrameLocked(locked)
+        editorCandidateBar.setFrameLocked(locked)
+    }
+
+    fun setCandidateExternalHighlight(index: Int) {
+        candidateBar.setExternalHighlight(index)
+        editorCandidateBar.setExternalHighlight(index)
     }
 
     fun notifyCandidateTapped(currentlyAmending: Boolean) {
@@ -236,6 +255,7 @@ class BarView(
             }
         }
     }
+    private var currentPreeditSegments: List<PreeditSegment> = emptyList()
     private var currentAmendUi: AmendUiState = AmendUiState.NONE
     private var currentChipAction: AmendChipAction = AmendChipAction.NONE
     private val amendChipTextDp = if (inlinePreeditOnly) 12f else 10.5f
@@ -427,6 +447,88 @@ class BarView(
 
     private val sentenceEditorRow: LinearLayout
 
+    // ── 方案 A 单行恒定 `42dp` 顶栏（State.TILE_BAR：Normal 与 SlotFocus 原地切换不跳高） ──
+    private val compactExpandButton = PanelIcon(context).apply {
+        glyph = PanelIcon.Glyph.EXPAND
+        setHapticClick { listener.onToggleExpanded() }
+    }
+
+    private val compactTileStrip = SentenceTileStripView(context).apply {
+        compactCodeLine = true
+        listener = object : SentenceTileStripView.Listener {
+            override fun onSegmentTapped(spanIndex: Int) {
+                this@BarView.listener.onAmendSegmentTapped(spanIndex)
+            }
+        }
+    }
+
+    private val compactWarningBadge = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+        includeFontPadding = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.accentText)
+        setPadding(dp(5), 0, dp(5), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 5f * density
+            setColor(AmendUiPresenter.withAlpha(Palette.current.accent, 36))
+        }
+        visibility = GONE
+    }
+
+    private val compactConfirmBtn = TextView(context).apply {
+        text = "✓"
+        contentDescription = "确认改字"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = dp(28)
+        setTextColor(Palette.current.onAccent)
+        setPadding(dp(7), 0, dp(7), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 6f * density
+            setColor(Palette.current.accent)
+        }
+        setHapticClick {
+            editorController.onAmendConfirmAction(currentAmendUi.isAmending)
+            listener.onExitAmendCapsule()
+        }
+        visibility = GONE
+    }
+
+    private val compactCancelBtn = TextView(context).apply {
+        text = "×"
+        contentDescription = "取消改字"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        minWidth = dp(28)
+        setTextColor(Palette.current.text)
+        setPadding(dp(7), 0, dp(7), 0)
+        background = GradientDrawable().apply {
+            cornerRadius = 6f * density
+            setColor(Palette.current.keySpecial)
+        }
+        setHapticClick {
+            val wasAmending = currentAmendUi.isAmending
+            editorController.onAmendCancelAction()
+            if (wasAmending) {
+                listener.onCancelAmend()
+            } else {
+                refreshVisibleState()
+            }
+        }
+        visibility = GONE
+    }
+
+    private val compactTileBar = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
+        setBackgroundColor(Palette.current.barBackground)
+    }
+
     /** 候选栏（含展开钮）所在行：单手右手模式时将展开钮挪到最左、候选靠右 */
     private val candidateLine: LinearLayout
 
@@ -435,10 +537,35 @@ class BarView(
 
     /** 候选栏排布模式（smart / horizontal / vertical） */
     var candidateBarMode: String
-        get() = candidateBar.barMode
+        get() = requestedCandidateBarMode
         set(value) {
-            candidateBar.barMode = value
+            requestedCandidateBarMode = CandidateBarLayout.normalizeMode(value)
+            candidateBar.barMode = if (compactOneHandBar) {
+                CandidateBarLayout.MODE_HORIZONTAL
+            } else {
+                requestedCandidateBarMode
+            }
         }
+
+    /** 同步侧边竖排候选箱状态：配置启用时顶栏走单行 `42dp`，窄栏折叠时原地切单行横向候选兜底 */
+    fun setVerticalRailState(configured: Boolean, collapsed: Boolean) {
+        if (compactOneHandBar == configured && verticalRailCollapsed == collapsed) return
+        compactOneHandBar = configured
+        verticalRailCollapsed = collapsed
+        candidateBar.barMode = if (configured) {
+            CandidateBarLayout.MODE_HORIZONTAL
+        } else {
+            requestedCandidateBarMode
+        }
+        applyOneHandLayout(oneHandMode)
+        if (configured && !collapsed && currentPreedit.isNotEmpty()) {
+            compactTileStrip.update(currentPreedit, currentPreeditSegments, currentAmendUi)
+            updateCompactActions(currentAmendUi, hasCandidates)
+        }
+        if (!expanded) {
+            refreshVisibleState()
+        }
+    }
 
     /**
      * 同步单手模式：
@@ -455,13 +582,62 @@ class BarView(
 
     private fun applyOneHandLayout(mode: String) {
         val plan = SentenceEditorLayout.alignmentFor(mode)
+        val compactPlan = SentenceEditorLayout.compactTileBarPlan(mode)
         candidateBar.rightAligned = plan.candidatesRightAligned
         editorCandidateBar.rightAligned = plan.candidatesRightAligned
         sentenceTileStrip.rightAligned = plan.tilesRightAligned
+        compactTileStrip.rightAligned = compactPlan.tilesRightAligned
         applyCandidateLineOrder(mode)
         applyPreeditOrder(mode)
         applyEditorTopOrder(plan)
+        applyCompactTileBarOrder(compactPlan)
         applyClipboardOrder(mode)
+    }
+
+    private fun applyCompactTileBarOrder(plan: SentenceEditorLayout.CompactTileBarPlan) {
+        compactTileBar.removeAllViews()
+        val btnH = dp(28)
+        val expandW = dp(40)
+        val gap = dp(4)
+        val sidePad = dp(6)
+        compactTileBar.setPadding(
+            if (plan.expandOnLeft && !plan.controlsOnRight) sidePad else if (plan.expandOnLeft) 0 else sidePad,
+            0,
+            if (!plan.expandOnLeft && !plan.controlsOnRight) 0 else sidePad,
+            0,
+        )
+        if (plan.expandOnLeft) {
+            compactTileBar.addView(compactExpandButton, LayoutParams(expandW, LayoutParams.MATCH_PARENT))
+        }
+        if (!plan.controlsOnRight) {
+            compactTileBar.addView(compactCancelBtn, LayoutParams(LayoutParams.WRAP_CONTENT, btnH))
+            compactTileBar.addView(
+                compactConfirmBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            compactTileBar.addView(
+                compactWarningBadge,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+        }
+        compactTileBar.addView(compactTileStrip, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        if (plan.controlsOnRight) {
+            compactTileBar.addView(
+                compactWarningBadge,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            compactTileBar.addView(
+                compactConfirmBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+            compactTileBar.addView(
+                compactCancelBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, btnH).apply { marginStart = gap },
+            )
+        }
+        if (!plan.expandOnLeft) {
+            compactTileBar.addView(compactExpandButton, LayoutParams(expandW, LayoutParams.MATCH_PARENT))
+        }
     }
 
     private fun applyCandidateLineOrder(mode: String) {
@@ -641,9 +817,12 @@ class BarView(
         setBackgroundColor(Palette.current.barBackground)
     }
 
+    private fun clipboardPillHeightDp(): Float =
+        minOf(CLIPBOARD_PILL_HEIGHT_DP, TOTAL_DP - 6f).coerceAtLeast(24f)
+
     private fun applyClipboardOrder(mode: String) {
         clipboardRow.removeAllViews()
-        val pillH = dp(CLIPBOARD_PILL_HEIGHT_DP)
+        val pillH = dp(clipboardPillHeightDp())
         val dismissW = dp(CLIPBOARD_DISMISS_WIDTH_DP)
         val pillGravity = when (mode) {
             OneHandStrip.RIGHT -> Gravity.END or Gravity.CENTER_VERTICAL
@@ -685,7 +864,7 @@ class BarView(
 
     private fun makeClipboardPillBackground(): StateListDrawable {
         val p = Palette.current
-        val radius = (CLIPBOARD_PILL_HEIGHT_DP / 2f) * density
+        val radius = (clipboardPillHeightDp() / 2f) * density
         val strokePx = dp(1f).coerceAtLeast(1)
         val normal = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -887,6 +1066,9 @@ class BarView(
             addView(editorCandidateBar, LayoutParams(MATCH, 0, 1f))
         }
 
+        // ── 方案 A 单行 `42dp` 瓦片条 ──
+        applyCompactTileBarOrder(SentenceEditorLayout.compactTileBarPlan(oneHandMode))
+
         // ── 剪贴板建议态 ──
         applyClipboardOrder(oneHandMode)
 
@@ -897,6 +1079,7 @@ class BarView(
             addView(toolbar, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(candidateRow, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(sentenceEditorRow, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(compactTileBar, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(clipboardRow, FrameLayout.LayoutParams(MATCH, MATCH))
         }
 
@@ -946,14 +1129,20 @@ class BarView(
         candidateBar.setCandidates(items, comments, segments, highlightFirst = highlightFirst)
         hasCandidates = items.isNotEmpty()
         expandButton.visibility = if (allowExpand) VISIBLE else GONE
+        compactExpandButton.visibility = if (allowExpand) VISIBLE else GONE
 
         currentPreedit = preedit
+        currentPreeditSegments = preeditSegments
         currentAmendUi = amendUi
         if (preedit.isNotEmpty()) preparing = false
         val showEditor = editorController.onCandidateFrame(preedit.isNotEmpty(), amendUi)
         preeditStrip.update(preedit, preeditSegments, amendUi)
         updateAmendControls(preedit.isNotEmpty(), amendUi, hasCandidates)
-        if (showEditor) {
+        if (compactOneHandBar && preedit.isNotEmpty() && (!verticalRailCollapsed || !hasCandidates)) {
+            compactTileStrip.update(preedit, preeditSegments, amendUi)
+            updateCompactActions(amendUi, hasCandidates)
+            editorCandidateBar.setCandidates(emptyList())
+        } else if (showEditor && !compactOneHandBar) {
             sentenceTileStrip.update(preedit, preeditSegments, amendUi)
             editorCandidateBar.setCandidates(items, comments, segments, highlightFirst = true)
             updateEditorActions(amendUi, hasCandidates)
@@ -1034,9 +1223,26 @@ class BarView(
         editorWarningBadge.visibility = if (warn.isNotEmpty()) VISIBLE else GONE
     }
 
+    private fun updateCompactActions(ui: AmendUiState, hasCandidates: Boolean) {
+        val amending = ui.isAmending
+        val showConfirm = AmendUiPresenter.canConfirm(ui, hasCandidates)
+        compactConfirmBtn.visibility = if (amending && showConfirm) VISIBLE else GONE
+        compactCancelBtn.visibility = if (amending) VISIBLE else GONE
+        val warn = if (amending) ui.warning.orEmpty() else ""
+        compactWarningBadge.text = warn
+        compactWarningBadge.visibility = if (warn.isNotEmpty()) VISIBLE else GONE
+    }
+
     private fun refreshVisibleState() {
         val target = when {
             expanded -> State.TOOLBAR
+            compactOneHandBar -> when {
+                preparing -> State.TOOLBAR
+                currentPreedit.isNotEmpty() && (!verticalRailCollapsed || !hasCandidates) -> State.TILE_BAR
+                hasCandidates || currentPreedit.isNotEmpty() -> State.CANDIDATES
+                clipboardVisible -> State.CLIPBOARD
+                else -> State.TOOLBAR
+            }
             wantsSentenceEditor -> State.SENTENCE_EDITOR
             wantsCandidateRow -> State.CANDIDATES
             else -> if (clipboardVisible) State.CLIPBOARD else State.TOOLBAR
@@ -1123,6 +1329,18 @@ class BarView(
         )
         candidateRow.setBackgroundColor(p.barBackground)
         sentenceEditorRow.setBackgroundColor(p.barBackground)
+        sentenceTileStrip.applyTheme()
+        compactTileBar.setBackgroundColor(p.barBackground)
+        compactTileStrip.applyTheme()
+        compactExpandButton.tint = p.icon
+        compactConfirmBtn.setTextColor(p.onAccent)
+        (compactConfirmBtn.background as? GradientDrawable)?.setColor(p.accent)
+        compactCancelBtn.setTextColor(p.text)
+        (compactCancelBtn.background as? GradientDrawable)?.setColor(p.keySpecial)
+        compactWarningBadge.setTextColor(p.accentText)
+        (compactWarningBadge.background as? GradientDrawable)?.setColor(
+            AmendUiPresenter.withAlpha(p.accent, 36),
+        )
         toolbar.setBackgroundColor(p.barBackground)
         incognitoLabel.setTextColor(if (preparing) p.preedit else p.hint)
         incognitoIcon.tint = p.hint
@@ -1169,6 +1387,7 @@ class BarView(
         toolbar.visibility = if (newState == State.TOOLBAR) VISIBLE else GONE
         candidateRow.visibility = if (newState == State.CANDIDATES) VISIBLE else GONE
         sentenceEditorRow.visibility = if (newState == State.SENTENCE_EDITOR) VISIBLE else GONE
+        compactTileBar.visibility = if (newState == State.TILE_BAR) VISIBLE else GONE
         clipboardRow.visibility = if (newState == State.CLIPBOARD) VISIBLE else GONE
     }
 

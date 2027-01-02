@@ -207,3 +207,27 @@ sequenceDiagram
 | `"copy"` | `复制` | 全部候选（含 `SlotFocus`） | Kotlin 侧写入系统剪贴板 |
 
 - **`SlotFocus` 菜单约束**：当 `amend_ui.phase != AmendPhase::Normal` 时，长按候选栏仅展示编码提示与 `复制`，并在 `candidate_menu_run` 内显式拦截 `Pin/Hide` 防误操作。
+
+---
+
+## 5. 单手侧边竖排候选箱、方案 A 单行 `42dp` 顶栏与全局空格刻度滑选
+
+全部收敛于 `platform/wind/wind_android` Kotlin 纯轻量 `View`/`Canvas` 层（零 Rust/UniFFI 协议改动、零 Compose 引入 IME 进程）。
+
+### 5.1 单手侧边竖排候选箱（`VerticalCandidateLayout` / `VerticalCandidateRailView` / `OneHandStrip`）
+
+- **设置开关**：`SettingsActivity`「单手模式」卡片新增 `ui.android.one_hand_vertical_candidates`（默认 `true`），仅在单手模式 + 竖屏 + 非纯物理键盘下启用。
+- **字形分词与主题复用**：`VerticalCandidateLayout.tokenizeRuns` 按 `TextSegment` 与 `Character.codePointAt` 安全切分代理对并保留 `ROLE_DIFF` / `ROLE_PINYIN_HINT`；恰好 2 位 ASCII 数字走纵中横（`TATE_CHU_YOKO`），英文/混合 ASCII/3+ 位数字 90° 顺时针横躺，竖排标点优先映射竖排形态并在缺字时回退旋转。`VerticalCandidateRailView` 直接复用 `Palette.current`（`#1` 用 `key` 圆角底 + `candidateSelected`，外部高亮叠加 `accentSoft`/`accent` 描边与序号标，`ROLE_DIFF` 画 `1.5dp` 侧边竖线）。
+- **双轴轴锁、缓冲区与滞回折叠**：右手 `#1` 贴最右、左手镜像贴最左；列宽自适应 `26–30dp`，紧贴键盘内侧留 `6dp`（窄栏 `< 72dp` 缩至 `4dp`）防误触缓冲区忽略 `ACTION_DOWN`；双轴轴锁滚动（横滑翻看并懒加载续取，纵滚仅在按下所在列溢出时激活并绘底部渐隐），完整复用 `CandidateBarView.Listener` 继承 `Pin/Hide` 长按弹窗。`OneHandStrip` 上部挂载竖排箱、底部挂载 `46dp` 横排 Mini Dock（`⇄` / `↔ XX%` / `⤢`），按 `< 58dp` 折叠 / `>= 62dp` 展开（`4dp` 滞回）并在 `onLayout` 统一沿外缘自底向上声明 `min(w, 28dp) × min(h, 200dp)` 单一系统手势排斥区。
+
+### 5.2 方案 A 单行恒定 `42dp` 顶栏（`BarView.State.TILE_BAR` / `SentenceTileStripView`）
+
+- `CandidateBarLayout.barDims(..., oneHandVertical = true)` 在竖屏锁定恒定 `0f to 42f`；`BarView` 通过独立 `State.TILE_BAR` 统一承接 `Normal` 与 `SlotFocus` 态（**不拆分 `20+22` 双行**），由 `SentenceTileStripView(compactCodeLine = true)` 在瓦片底部紧凑绘制细编码线（约 `9dp`）与大汉字主区（约 `26–28dp`），点击直传最新帧 `PreeditSegment.spanIndex`。
+- 右手模式下 `expandButton` 在最左、瓦片右对齐紧贴右拇指、`✓`/`×` 靠右，左手完整镜像。
+- 侧栏折叠（`< 58dp`）或无预编辑候选（滑行替代词、符号页最近符号）时，顶栏在同一 `42dp` 高度内原地切为单行横向 `CandidateBarView(MODE_HORIZONTAL)`，剪贴板胶囊高按 `minOf(34f, TOTAL_DP - 6f)` 保底。`setOneHand()` / 旋转引起 `barDims()` 变更时调用 `setInputView(onCreateInputView())` 重建，保证 `BarView` 与 `PanelScaffold` 面板高度同步。
+
+### 5.3 全局统一空格真实键帽刻度滑选（`SpaceCandidateRuler` / `SpaceRulerBannerOverlay`）
+
+- **统一触发范围**：`composing && candidateCount > 0 && !glideCandidatesInBar && layer == KeyboardLayer.LETTERS` 下全局生效（不分单手/双手、横排/竖排、`Normal`/`SlotFocus`）；无候选、滑行替代词与非字母层 100% 保持原空格与 Hex 行为。
+- **动态槽位与防误触**：`SpaceCandidateRuler` 依据同行真实键帽水平区间（Hex `hexCells` / QWERTY `keyBounds` 兼容 `split`/`sym`/`merge`）抽取空格（`#1`）及向选词侧相邻键帽（上限 `5` 且受 `candidateCount` 截断）；右手与 Hex 双手向左选词，左手与 QWERTY 双手向右选词。空格内微抖稳锁 `ARMED`，`signedDx >= 14dp && |dx| > |dy|` 或进入首邻键激活 `ACTIVE`，跨槽带 `3dp` 滞回，下拉超 `rowBottom + 52dp` 或 `viewHeight + 4dp` 进 `CANCELLED`（上移可恢复）；切槽触 `TICK`，触末端/进取消区单次防抖触 `BOUNDARY`。
+- **手势隔离与根层浮标**：生效期间 `HexGestureClassifier.onDown` 对空格传 `spaceCursorEnabled = false, suppressRatchet = true`，防止折返/画圈误抢；同时为 QWERTY 字母层空格对称补齐 `upFunc = "amend_jump"` 上滑跳疑点。`KeyboardView.onDraw` 叠加零分配键帽高亮与实色混合底徽标 `①–⑤`，`InputRootView.dispatchDraw` 平行渲染根层 `SpaceRulerBannerOverlay` 预览胶囊；激活期间对 `VerticalCandidateRailView` 与 `CandidateBarView` 统一 `setFrameLocked(true)` 并同步外部高亮，抬手以锁帧文本走 `onCandidateSelected(index, expectedText)` 无缝衔接连改，任何取消/切焦/重建路径均无条件解除锁帧并隐藏浮标。

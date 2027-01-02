@@ -787,4 +787,72 @@ class HexGestureClassifierTest {
         )
         c2.onUp(145f, 136f, 500L, leftStartKey = true)
     }
+
+    @Test
+    fun spaceSuppressRatchetBlocksCircleAndCursorWhileOtherKeysStayActive() {
+        val cx = 140f
+        val cy = 140f
+        val r = 28f
+
+        // Space with suppressRatchet=true && spaceCursorEnabled=false: circle + pullback never emit ratchet/cursor.
+        val space = classifier()
+        space.onDown(
+            cx,
+            cy - r,
+            0L,
+            isTopRow = false,
+            hasSwipeUp = true,
+            glideEligible = false,
+            isSpaceKey = true,
+            lrGesture = HexLrGesture.CURSOR,
+            spaceCursorEnabled = false,
+            suppressRatchet = true,
+        )
+        val horiz = feedLine(space, cx, cy - r, cx - 60f, cy - r, steps = 8, t0 = 0L, t1 = 80L)
+        val circle = feedCircle(space, cx - 60f, cy, r, startDeg = -90f, sweepDeg = 300f, steps = 36, t0 = 80L)
+        val allSpace = horiz + circle
+        assertEquals(HexGestureClassifier.Mode.UNDECIDED, space.mode)
+        assertTrue(
+            "space with suppressRatchet must never emit ratchet/cursor, got $allSpace",
+            allSpace.none {
+                it is HexGestureClassifier.Event.RatchetStart ||
+                    it is HexGestureClassifier.Event.RatchetStep ||
+                    it is HexGestureClassifier.Event.CursorStep
+            },
+        )
+        space.onUp(cx - 60f, cy - r, 500L, leftStartKey = true)
+
+        // Regular non-letter key keeps default suppressRatchet=false and still triggers RATCHET and CURSOR.
+        val other = classifier()
+        other.onDown(
+            cx,
+            cy - r,
+            0L,
+            isTopRow = false,
+            hasSwipeUp = false,
+            glideEligible = false,
+            isSpaceKey = false,
+            lrGesture = HexLrGesture.CURSOR,
+            spaceCursorEnabled = false,
+        )
+        val otherEvents = feedCircle(other, cx, cy, r, startDeg = -90f, sweepDeg = 270f, steps = 36)
+        assertEquals(HexGestureClassifier.Mode.RATCHET, other.mode)
+        assertTrue(otherEvents.any { it is HexGestureClassifier.Event.RatchetStart })
+
+        val otherCursor = classifier()
+        otherCursor.onDown(
+            100f,
+            100f,
+            0L,
+            isTopRow = false,
+            hasSwipeUp = false,
+            glideEligible = false,
+            isSpaceKey = false,
+            lrGesture = HexLrGesture.CURSOR,
+            spaceCursorEnabled = false,
+        )
+        val curEvents = feedLine(otherCursor, 100f, 100f, 150f, 100f, steps = 8, t0 = 0L, t1 = 80L)
+        assertEquals(HexGestureClassifier.Mode.CURSOR, otherCursor.mode)
+        assertTrue(curEvents.any { it is HexGestureClassifier.Event.CursorStep })
+    }
 }

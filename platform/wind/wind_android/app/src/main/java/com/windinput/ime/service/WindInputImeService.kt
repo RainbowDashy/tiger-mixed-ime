@@ -59,6 +59,7 @@ import com.windinput.ime.keyboard.LayoutTweaks
 import com.windinput.ime.keyboard.NumberSideSymbols
 import com.windinput.ime.keyboard.OneHandStrip
 import com.windinput.ime.keyboard.Palette
+import com.windinput.ime.keyboard.SpaceCandidateRuler
 import com.windinput.ime.keyboard.ToolbarItem
 import com.windinput.ime.panels.ExpandedCandidatesWindow
 import com.windinput.ime.panels.KeyboardChoices
@@ -141,8 +142,18 @@ class WindInputImeService :
     /** 核心配置 `tiger.pangu_spacing` 缓存（控制中文态英文滑行与中文之间是否补空格） */
     private var panguSpacingEnabled = true
 
+    /** 最近一次核心推送的候选帧与状态（用于 setOneHand/旋转/外接键盘重建视图后无副作用完整回放） */
+    private var lastCandidateEvent: UiEvent.Candidates? = null
+    private var lastStatusEvent: UiEvent.Status? = null
+
     /** 当前是否处于智能改字 SlotFocus 态（SlotFocus 下禁用中文态英文滑行） */
     private var inSlotFocus = false
+
+    /** 空格真实键帽刻度滑选运行时锁帧快照与状态 */
+    private var spaceRulerActive = false
+    private var spaceRulerCancelled = false
+    private var spaceRulerCurrentSlot = 0
+    private var spaceRulerLockedItems: List<String> = emptyList()
 
     /** 引擎当前是否开启全角模式（来自 UiEvent.Status.fullWidth） */
     private var fullWidth = false
@@ -431,7 +442,14 @@ class WindInputImeService :
                 ).show()
             },
             containerWidthPx = { oneHandRow?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels },
-        )
+        ).also { strip ->
+            strip.candidateRail.listener = this
+            strip.candidateRail.onNeedMore = { onNeedMoreCandidates() }
+            strip.onVerticalCollapsedChanged = { collapsed ->
+                barView?.setVerticalRailState(verticalRailConfigured(), collapsed)
+                syncVerticalRailCandidates()
+            }
+        }
         applyOneHand()
 
         keyboardWindow = KeyboardWindow(
@@ -479,6 +497,7 @@ class WindInputImeService :
             it.onWindowChanged = { window ->
                 val keyboardMode = window === keyboardWindow
                 if (!keyboardMode) {
+                    clearSpaceRulerUi()
                     keyboardWindow?.keyboardView?.cancelTransientUi()
                     inputRoot?.cancelKeyPreview()
                 }
@@ -492,11 +511,13 @@ class WindInputImeService :
             kv.onShowKeyPreview = root::showKeyPreview
             kv.onReleaseKeyPreview = root::releaseKeyPreview
             kv.onCancelKeyPreview = root::cancelKeyPreview
+            kv.onSpaceRulerEvent = ::handleSpaceRulerEvent
             kv.onCursorGestureStart = {
                 cursorBoundaryHit = false
                 lastCursorBoundaryDir = 0
             }
             val mode = oneHandMode()
+            kv.oneHandMode = mode
             val sideGapPx = (userConfig.getInt("ui.android.keyboard_side_gap", 0) * resources.displayMetrics.density).toInt()
             kv.oneHandFullWidthPx = if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
                 (resources.displayMetrics.widthPixels - 2 * sideGapPx).coerceAtLeast(0)
@@ -505,6 +526,7 @@ class WindInputImeService :
             }
             kv.hexMode = isHexLayoutEnabled()
         }
+        syncSpaceRulerEligibility()
         bar.setPreparing((session as? DeferredSession)?.ready == false)
         root.post {
             android.util.Log.i(
@@ -652,9 +674,15 @@ class WindInputImeService :
         return hardKeyboardOnly || super.onShowInputRequested(flags, configChange)
     }
 
-    /** 只露条区时收起面板区（键盘、单手条都在里面） */
+    /** 只露条区时收起面板区（键盘、单手条都在里面），若条区高度口径变化则完整重建回放 */
     private fun applyHardKeyboardOnly() {
         oneHandRow?.visibility = if (hardKeyboardOnly) View.GONE else View.VISIBLE
+        if (inputRoot != null && barDims() != (KeyboardDimens.barPreeditDp to KeyboardDimens.barMainRowDp)) {
+            rebuildAndRehydrateInputView()
+            return
+        }
+        barView?.setVerticalRailState(verticalRailConfigured(), oneHandStrip?.isVerticalCollapsed == true)
+        syncVerticalRailCandidates()
     }
 
     /**
@@ -746,17 +774,27 @@ class WindInputImeService :
     /**
      * 条区两段高度（编码行, 候选/工具栏行）。
      * 同一模式下高度恒定（工具栏、短词横排、长句竖排共用同一总高），打字过程不跳动；
-     * 切换候选栏排布模式（smart / horizontal / vertical）或 inline_preedit 时重建输入视图生效。
+     * 切换候选栏排布模式（smart / horizontal / vertical）、inline_preedit 或单手竖排候选时重建输入视图生效。
      */
     private fun barDims(): Pair<Float, Float> {
         val inline = userConfig.getBoolean("ui.android.inline_preedit", false)
         val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        return CandidateBarLayout.barDims(candidateBarMode(), inlinePreedit = inline, landscape = landscape)
+        return CandidateBarLayout.barDims(
+            mode = candidateBarMode(),
+            inlinePreedit = inline,
+            landscape = landscape,
+            oneHandVertical = verticalRailConfigured(),
+        )
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        clearSpaceRulerUi()
         syncHexRuntimeState(forceRefresh = false)
+        if (barDims() != (KeyboardDimens.barPreeditDp to KeyboardDimens.barMainRowDp)) {
+            rebuildAndRehydrateInputView()
+            return
+        }
         applyOneHand()
     }
 
@@ -780,6 +818,8 @@ class WindInputImeService :
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
         lastInlinePreedit = ""
         currentAmendUi = AmendUiState.NONE
+        lastCandidateEvent = null
+        clearSpaceRulerUi()
         setSlotFocusState(false)
         barView?.resetSentenceEditor()
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
@@ -821,19 +861,44 @@ class WindInputImeService :
         } else {
             inputRoot?.applyKeyPreviewTheme()
             barView?.applyTheme()
+            oneHandStrip?.applyTheme()
         }
+        rehydrateInputView(info, fromStartInputView = true)
+    }
+
+    private fun rebuildAndRehydrateInputView() {
+        keyboardWindow?.keyboardView?.cancelSpaceRuler()
+        keyboardWindow?.keyboardView?.cancelTransientUi()
+        clearSpaceRulerUi()
+        setInputView(onCreateInputView())
+        rehydrateInputView(currentInputEditorInfo, fromStartInputView = false)
+    }
+
+    private fun rehydrateInputView(info: EditorInfo?, fromStartInputView: Boolean) {
         session.candidateComments = userConfig.getBoolean("ui.android.candidate_comment", true)
-        applyOneHand() // 设置页改了单手模式：弹键盘时按新配置摆
-        KeyHaptics.init(this)
-        KeyHaptics.configure(userConfig)
-        KeyHaptics.warmUp()
+        applyOneHand()
+        if (fromStartInputView) {
+            KeyHaptics.init(this)
+            KeyHaptics.configure(userConfig)
+            KeyHaptics.warmUp()
+        }
         backspaceSwipeOn = userConfig.getBoolean("ui.android.gesture_backspace_select", true)
         longPressDelayMs = userConfig.getInt("ui.android.long_press_delay", 300)
         keyPreviewSetting = userConfig.getBoolean("ui.android.key_preview", true)
         glideTypingEnabled = userConfig.getBoolean(KEY_GLIDE_TYPING, true)
         chineseGlideEnabled = userConfig.getBoolean(KEY_CHINESE_GLIDE_TYPING, true)
-        cursorBoundaryHit = false
-        lastCursorBoundaryDir = 0
+        if (fromStartInputView) {
+            cursorBoundaryHit = false
+            lastCursorBoundaryDir = 0
+        }
+        val inputType = info?.inputType ?: 0
+        val clazz = inputType and InputType.TYPE_MASK_CLASS
+        val numericScene = clazz == InputType.TYPE_CLASS_NUMBER ||
+            clazz == InputType.TYPE_CLASS_PHONE ||
+            clazz == InputType.TYPE_CLASS_DATETIME
+        val phone = clazz == InputType.TYPE_CLASS_PHONE
+        val legalMask = if (composing && !latinInput) lastCandidateEvent?.nextKeyLegalMask ?: 0 else 0
+        val hexOn = isHexLayoutEnabled()
         keyboardWindow?.keyboardView?.apply {
             soundEnabled = userConfig.getBoolean("ui.android.sound", false)
             previewEnabled = keyPreviewSetting && !directInput
@@ -851,34 +916,105 @@ class WindInputImeService :
             glideTrailEnabled = userConfig.getBoolean(KEY_GLIDE_TRAIL, true)
             glidePreviewEnabled = userConfig.getBoolean(KEY_GLIDE_PREVIEW, true)
             enterLabel = enterActionLabel(info)
+            enterLongPressNewlineEnabled = enterPerformsAction(info) && !directInput && !numericScene
+            oneHandMode = oneHandMode()
+            numberPad9 = !hexOn
+            composing = this@WindInputImeService.composing
+            latinInput = this@WindInputImeService.latinInput
+            nextKeyLegalMask = legalMask
+            hexOddTailBrake = lastCandidateEvent?.let { ev ->
+                HexGeometry.isOddTailBrakeActive(
+                    composing = ev.composing,
+                    englishMode = this@WindInputImeService.latinInput,
+                    inSlotFocus = this@WindInputImeService.inSlotFocus,
+                    preedit = ev.preedit,
+                    preeditSegmentDisplays = ev.preeditSegments.map { it.display },
+                    nextKeyLegalMask = legalMask,
+                )
+            } ?: false
+            sideSymbols = if (phone) {
+                PHONE_SIDE_SYMBOLS
+            } else {
+                NumberSideSymbols.parse(userConfig.readAll()[NumberSideSymbols.CONFIG_KEY] as? String)
+            }
+            lastStatusEvent?.let { st ->
+                chinesePunct = st.chineseMode && st.chinesePunct
+            }
         }
-        barView?.candidateBarMode = candidateBarMode()
-        barView?.setCandidateTextSizeSp(userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat())
-        barView?.setCandidateShowDividers(userConfig.getBoolean("ui.android.candidate_divider", true))
-        barView?.showPageNo = userConfig.getBoolean("ui.android.candidate_page_no", false)
-        barView?.iconChip = userConfig.getBoolean("ui.android.toolbar_icon_chip", false)
-        // 输入视图可能刚重建（配色变了），无痕标记跟着重设
-        barView?.setIncognito(manualIncognito || fieldSuspendsLearning)
-        barView?.setPinned(visiblePins())
+        barView?.let(::applyBarSettings)
         inlinePreedit = userConfig.getBoolean("ui.android.inline_preedit", false)
         autoCapEnabled = userConfig.getBoolean("ui.android.auto_cap", true)
         autoSpaceEnabled = userConfig.getBoolean("ui.android.auto_space", true)
-        session.setAutoSpace(autoSpaceEnabled)
-        session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
-        refreshPanguSpacing()
-        refreshDeveloperPack()
-        clearGlideState(cancelCommits = true)
-        englishSpaceFsm.onCursorMovedOrReset()
-        resetEnglishCursorTracking()
         applyGaps()
-        windowManager?.showKeyboard()
-        applyEditorScene(info)
-        refreshSchemaKeys()
-        syncHexRuntimeState(forceRefresh = true)
-        loadTouchCalibration()
-        maybePrewarmGlide()
-        maybeShowClipboardSuggestion()
-        maybeShowFirstRunPicker()
+        if (fromStartInputView) {
+            session.setAutoSpace(autoSpaceEnabled)
+            session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
+            refreshPanguSpacing()
+            refreshDeveloperPack()
+            clearGlideState(cancelCommits = true)
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            windowManager?.showKeyboard()
+            applyEditorScene(info)
+            refreshSchemaKeys()
+            syncHexRuntimeState(forceRefresh = true)
+            loadTouchCalibration()
+            maybePrewarmGlide()
+            maybeShowClipboardSuggestion()
+            maybeShowFirstRunPicker()
+        } else {
+            keyboardWindow?.keyboardView?.setLayer(if (numericScene) KeyboardLayer.NUMBER else KeyboardLayer.LETTERS)
+            refreshSchemaKeys()
+            syncHexRuntimeState(forceRefresh = true)
+            syncCalibrationToKeyboard()
+            lastStatusEvent?.let { st ->
+                quickPanelWindow?.updateStatus(st)
+                keyboardSelectWindow?.updateStatus(st)
+            }
+            replayLastCandidatesToViews()
+            syncSpaceRulerEligibility()
+        }
+    }
+
+    private fun replayLastCandidatesToViews() {
+        val bar = barView ?: return
+        val ev = lastCandidateEvent
+        when {
+            glideCandidatesInBar && loadedCandidates.isNotEmpty() -> {
+                bar.setCandidateFrame(
+                    items = loadedCandidates,
+                    preedit = "",
+                    modeLabel = "",
+                    page = 1,
+                    totalPages = 1,
+                    allowExpand = false,
+                    highlightFirst = glidePreviewActive,
+                )
+                oneHandStrip?.candidateRail?.setCandidates(emptyList())
+            }
+            symbolHistoryInBar && loadedCandidates.isNotEmpty() -> {
+                bar.setCandidateFrame(loadedCandidates, preedit = "", modeLabel = "", page = 1, totalPages = 1)
+                oneHandStrip?.candidateRail?.setCandidates(emptyList())
+            }
+            ev != null && (ev.composing || loadedCandidates.isNotEmpty()) -> {
+                bar.setCandidateFrame(
+                    items = loadedCandidates,
+                    comments = loadedComments,
+                    segments = loadedSegments,
+                    preedit = ev.preedit,
+                    modeLabel = ev.modeLabel,
+                    page = ev.page,
+                    totalPages = ev.totalPages,
+                    preeditSegments = ev.preeditSegments,
+                    amendUi = ev.amendUi,
+                )
+                syncVerticalRailCandidates()
+                expandedCandidatesWindow?.setCandidates(loadedCandidates, loadedComments, loadedSegments)
+            }
+            else -> {
+                oneHandStrip?.candidateRail?.setCandidates(emptyList())
+            }
+        }
     }
 
     /** 光标动了（上屏、删除、点击挪光标）：重新判断要不要句首大写，光标前文报给核心 */
@@ -1041,6 +1177,7 @@ class WindInputImeService :
      */
     override fun onFinishInputView(finishingInput: Boolean) {
         activeDragWidthPercent = null
+        clearSpaceRulerUi()
         keyboardWindow?.keyboardView?.cancelTransientUi()
         inputRoot?.cancelKeyPreview()
         barView?.dismissClipboardSuggestion()
@@ -1084,6 +1221,8 @@ class WindInputImeService :
         englishSpaceFsm.onCursorMovedOrReset()
         resetEnglishCursorTracking()
         currentAmendUi = AmendUiState.NONE
+        lastCandidateEvent = null
+        clearSpaceRulerUi()
         setSlotFocusState(false)
         keyboardWindow?.keyboardView?.let { kv ->
             kv.nextKeyLegalMask = 0
@@ -1170,6 +1309,8 @@ class WindInputImeService :
         englishSpaceFsm.onCursorMovedOrReset()
         resetEnglishCursorTracking()
         currentAmendUi = AmendUiState.NONE
+        lastCandidateEvent = null
+        clearSpaceRulerUi()
         setSlotFocusState(false)
         currentFieldScene = EditorFieldScene.NORMAL
         keyboardWindow?.keyboardView?.let { kv ->
@@ -1386,6 +1527,11 @@ class WindInputImeService :
                 candidateTotal = page.total
                 val composingChanged = composing != event.composing
                 composing = event.composing
+                lastCandidateEvent = if (event.composing || loadedCandidates.isNotEmpty()) event else null
+                if (!event.composing || loadedCandidates.isEmpty()) {
+                    clearSpaceRulerUi()
+                }
+                syncSpaceRulerEligibility()
                 // Stage-2 async neural refinement only pushes UiEvent.Candidates (no EditOp.SetComposition);
                 // sync host inline composing text when segmentation changes.
                 if (inlinePreedit &&
@@ -1427,6 +1573,16 @@ class WindInputImeService :
                     preeditSegments = event.preeditSegments,
                     amendUi = event.amendUi,
                 )
+                if (verticalRailEffective() && event.preedit.isNotEmpty()) {
+                    oneHandStrip?.candidateRail?.setCandidates(
+                        items = loadedCandidates,
+                        itemComments = loadedComments,
+                        itemSegments = loadedSegments,
+                        highlightFirst = true,
+                    )
+                } else {
+                    oneHandStrip?.candidateRail?.setCandidates(emptyList())
+                }
                 expandedCandidatesWindow?.setCandidates(loadedCandidates, loadedComments, loadedSegments)
                 if (loadedCandidates.isEmpty() &&
                     windowManager?.current === expandedCandidatesWindow
@@ -1435,6 +1591,7 @@ class WindInputImeService :
                 }
             }
             is UiEvent.Status -> {
+                lastStatusEvent = event
                 modeLabel = event.iconLabel.ifEmpty { if (event.chineseMode) "虎" else "英" }
                 val wasLatin = latinInput
                 val wasFullWidth = fullWidth
@@ -1998,6 +2155,140 @@ class WindInputImeService :
     private fun oneHandWidthPercent(): Int =
         OneHandStrip.clampWidthPercent(userConfig.getInt(KEY_ONE_HAND_WIDTH, OneHandStrip.DEFAULT_WIDTH_PERCENT))
 
+    private fun oneHandVerticalEnabled(): Boolean =
+        userConfig.getBoolean(OneHandStrip.KEY_VERTICAL_CANDIDATES, true)
+
+    private fun verticalRailConfigured(): Boolean =
+        OneHandStrip.isVerticalConfigured(
+            mode = oneHandMode(),
+            verticalSettingEnabled = oneHandVerticalEnabled(),
+            landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
+            hardKeyboardOnly = hardKeyboardOnly,
+        )
+
+    private fun verticalRailEffective(): Boolean =
+        verticalRailConfigured() && oneHandStrip?.isVerticalCollapsed != true
+
+    private fun applyBarSettings(bar: BarView) {
+        val textSp = userConfig.getInt("ui.android.candidate_text_sp", 21).toFloat()
+        val showDividers = userConfig.getBoolean("ui.android.candidate_divider", true)
+        bar.candidateBarMode = candidateBarMode()
+        bar.setCandidateTextSizeSp(textSp)
+        bar.setCandidateShowDividers(showDividers)
+        bar.showPageNo = userConfig.getBoolean("ui.android.candidate_page_no", false)
+        bar.iconChip = userConfig.getBoolean("ui.android.toolbar_icon_chip", false)
+        bar.setVerticalRailState(verticalRailConfigured(), oneHandStrip?.isVerticalCollapsed == true)
+        bar.setIncognito(manualIncognito || fieldSuspendsLearning)
+        bar.setPinned(visiblePins())
+        oneHandStrip?.candidateRail?.let { rail ->
+            rail.showDividers = showDividers
+            rail.textSizeSp = (textSp * 0.85f).coerceIn(13f, 20f)
+        }
+    }
+
+    private fun syncSpaceRulerEligibility() {
+        val kv = keyboardWindow?.keyboardView ?: return
+        val count = if (composing && !glideCandidatesInBar && !symbolHistoryInBar) loadedCandidates.size else 0
+        kv.spaceRulerEligible = composing && count >= 2 && !glideCandidatesInBar && !symbolHistoryInBar
+        kv.spaceRulerCandidateCount = count
+        kv.oneHandMode = oneHandMode()
+    }
+
+    private fun setSpaceRulerLockAndHighlight(locked: Boolean, highlightIndex: Int) {
+        barView?.setCandidateFrameLocked(locked)
+        oneHandStrip?.candidateRail?.setFrameLocked(locked)
+        barView?.setCandidateExternalHighlight(highlightIndex)
+        oneHandStrip?.candidateRail?.setExternalHighlight(highlightIndex)
+    }
+
+    private fun clearSpaceRulerUi() {
+        spaceRulerActive = false
+        spaceRulerCancelled = false
+        spaceRulerCurrentSlot = 0
+        spaceRulerLockedItems = emptyList()
+        setSpaceRulerLockAndHighlight(locked = false, highlightIndex = -1)
+        inputRoot?.hideSpaceRulerBanner()
+        keyboardWindow?.keyboardView?.cancelSpaceRuler()
+    }
+
+    private fun handleSpaceRulerEvent(event: SpaceCandidateRuler.Event, spaceRect: android.graphics.RectF?) {
+        val kv = keyboardWindow?.keyboardView
+        when (event) {
+            is SpaceCandidateRuler.Event.Activated -> {
+                spaceRulerActive = true
+                spaceRulerCancelled = false
+                spaceRulerCurrentSlot = event.slotIndex
+                spaceRulerLockedItems = loadedCandidates
+                setSpaceRulerLockAndHighlight(locked = true, highlightIndex = event.slotIndex)
+                if (kv != null && spaceRect != null) {
+                    inputRoot?.showSpaceRulerBanner(
+                        anchorView = kv,
+                        spaceRectInAnchor = spaceRect,
+                        slotIndex = event.slotIndex,
+                        candidateText = spaceRulerLockedItems.getOrNull(event.slotIndex).orEmpty(),
+                        cancelled = false,
+                    )
+                }
+            }
+            is SpaceCandidateRuler.Event.SlotChanged -> {
+                if (!spaceRulerActive) return
+                spaceRulerCurrentSlot = event.slotIndex
+                if (!spaceRulerCancelled) {
+                    setSpaceRulerLockAndHighlight(locked = true, highlightIndex = event.slotIndex)
+                }
+                if (kv != null && spaceRect != null) {
+                    inputRoot?.showSpaceRulerBanner(
+                        anchorView = kv,
+                        spaceRectInAnchor = spaceRect,
+                        slotIndex = event.slotIndex,
+                        candidateText = spaceRulerLockedItems.getOrNull(event.slotIndex).orEmpty(),
+                        cancelled = spaceRulerCancelled,
+                    )
+                }
+            }
+            is SpaceCandidateRuler.Event.CancelStateChanged -> {
+                if (!spaceRulerActive) return
+                spaceRulerCancelled = event.cancelled
+                setSpaceRulerLockAndHighlight(
+                    locked = true,
+                    highlightIndex = if (event.cancelled) -1 else spaceRulerCurrentSlot,
+                )
+                if (kv != null && spaceRect != null) {
+                    inputRoot?.showSpaceRulerBanner(
+                        anchorView = kv,
+                        spaceRectInAnchor = spaceRect,
+                        slotIndex = spaceRulerCurrentSlot,
+                        candidateText = spaceRulerLockedItems.getOrNull(spaceRulerCurrentSlot).orEmpty(),
+                        cancelled = event.cancelled,
+                    )
+                }
+            }
+            SpaceCandidateRuler.Event.HitBoundary -> Unit
+            is SpaceCandidateRuler.Event.Committed -> {
+                val expected = spaceRulerLockedItems.getOrNull(event.slotIndex)
+                clearSpaceRulerUi()
+                if (!expected.isNullOrEmpty()) {
+                    onCandidateSelected(event.slotIndex, expected)
+                }
+            }
+            SpaceCandidateRuler.Event.Cancelled -> clearSpaceRulerUi()
+        }
+    }
+
+    private fun syncVerticalRailCandidates() {
+        val rail = oneHandStrip?.candidateRail ?: return
+        if (verticalRailEffective() && composing && !glideCandidatesInBar && !symbolHistoryInBar) {
+            rail.setCandidates(
+                items = loadedCandidates,
+                itemComments = loadedComments,
+                itemSegments = loadedSegments,
+                highlightFirst = true,
+            )
+        } else {
+            rail.setCandidates(emptyList())
+        }
+    }
+
     /**
      * 按配置摆放让出的那一条：右手模式键盘靠右、条在左；左手相反；关着就不放。
      * 用 LinearLayout 权重分配键盘与侧栏宽度，旋转屏幕、分屏、折叠屏与左右留边下始终保持准确比例；
@@ -2011,6 +2302,7 @@ class WindInputImeService :
         applyingOneHand = true
         try {
             val mode = oneHandMode()
+            val verticalConfigured = verticalRailConfigured()
             val isLeft = mode == OneHandStrip.LEFT
             val leftMirrorChanged = lastOneHandLeft != isLeft
             lastOneHandLeft = isLeft
@@ -2026,7 +2318,14 @@ class WindInputImeService :
                 0
             }
             if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
-                strip.updateState(mode, widthPercent)
+                val expectedRailPx = ((fullContainerW * (100 - widthPercent)) / 100f).toInt()
+                strip.updateState(
+                    mode = mode,
+                    widthPercent = widthPercent,
+                    verticalEnabled = verticalConfigured,
+                    expectedWidthPx = expectedRailPx,
+                )
+                barView?.setVerticalRailState(verticalConfigured, strip.isVerticalCollapsed)
                 val panelLp = (panel.layoutParams as? LinearLayout.LayoutParams)
                     ?: LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, widthPercent.toFloat())
                 panelLp.width = 0
@@ -2048,6 +2347,8 @@ class WindInputImeService :
                 }
             } else {
                 activeDragWidthPercent = null
+                strip.updateState(mode, widthPercent, verticalEnabled = false)
+                barView?.setVerticalRailState(configured = false, collapsed = false)
                 if (strip.parent === row) row.removeView(strip)
                 val panelLp = (panel.layoutParams as? LinearLayout.LayoutParams)
                     ?: LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -2055,7 +2356,9 @@ class WindInputImeService :
                 panelLp.weight = 1f
                 panel.layoutParams = panelLp
             }
+            syncVerticalRailCandidates()
             keyboardWindow?.keyboardView?.let { kv ->
+                kv.oneHandMode = mode
                 kv.oneHandFullWidthPx = fullContainerW
                 if (leftMirrorChanged && isHexLayoutEnabled()) {
                     kv.refreshLayout()
@@ -2064,6 +2367,7 @@ class WindInputImeService :
                     kv.invalidate()
                 }
             }
+            syncSpaceRulerEligibility()
             val newPosture = GripPosture.fromOneHandMode(mode)
             if (newPosture != lastCalibPosture) {
                 discardCalibrationPending()
@@ -2077,8 +2381,15 @@ class WindInputImeService :
 
     private fun setOneHand(mode: String) {
         activeDragWidthPercent = null
+        clearSpaceRulerUi()
+        keyboardWindow?.keyboardView?.cancelTransientUi()
         userConfig.put(KEY_ONE_HAND, mode)
         if (mode != OneHandStrip.OFF) userConfig.put(KEY_ONE_HAND_LAST, mode)
+        if (barDims() != (KeyboardDimens.barPreeditDp to KeyboardDimens.barMainRowDp)) {
+            rebuildAndRehydrateInputView()
+            quickPanelWindow?.refresh()
+            return
+        }
         applyOneHand()
         quickPanelWindow?.refresh()
     }
@@ -2087,6 +2398,7 @@ class WindInputImeService :
         val clamped = OneHandStrip.clampWidthPercent(percent)
         when (phase) {
             OneHandStrip.ResizePhase.DRAGGING -> {
+                clearSpaceRulerUi()
                 keyboardWindow?.keyboardView?.cancelTransientUi()
                 inputRoot?.cancelKeyPreview()
                 activeDragWidthPercent = clamped
@@ -2207,6 +2519,7 @@ class WindInputImeService :
     }
 
     override fun onCandidateSelected(index: Int, expectedText: String) {
+        keyboardWindow?.keyboardView?.cancelSpaceRuler()
         if (glideCandidatesInBar) {
             if (!glidePreviewActive) onGlideAlternativeSelected(index)
             return
@@ -2262,7 +2575,11 @@ class WindInputImeService :
             loadedSegments = segments
             candidateTotal = total
             if (rev != 0L) candidateRevision = rev
+            syncSpaceRulerEligibility()
             barView?.replaceCandidates(items, comments, segments)
+            if (verticalRailEffective() && composing) {
+                oneHandStrip?.candidateRail?.replaceCandidates(items, comments, segments)
+            }
             expandedCandidatesWindow?.replaceCandidates(items, comments, segments)
             return
         }
@@ -2291,7 +2608,11 @@ class WindInputImeService :
         }
         candidateTotal = page.total
         if (page.revision != 0L) candidateRevision = page.revision
+        syncSpaceRulerEligibility()
         barView?.appendCandidates(page.items, page.comments, mergedMore)
+        if (verticalRailEffective() && composing) {
+            oneHandStrip?.candidateRail?.appendCandidates(page.items, page.comments, mergedMore)
+        }
         expandedCandidatesWindow?.appendCandidates(page.items, page.comments, mergedMore)
     }
 
@@ -3170,11 +3491,15 @@ class WindInputImeService :
             loadedSegments = emptyList()
             candidateTotal = recent.size
             barView?.setCandidateFrame(recent, preedit = "", modeLabel = "", page = 1, totalPages = 1)
+            oneHandStrip?.candidateRail?.setCandidates(emptyList())
+            syncSpaceRulerEligibility()
         } else if (symbolHistoryInBar) {
             symbolHistoryInBar = false
             loadedCandidates = emptyList()
             candidateTotal = 0
             barView?.setCandidateFrame(emptyList(), preedit = "", modeLabel = "", page = 1, totalPages = 1)
+            oneHandStrip?.candidateRail?.setCandidates(emptyList())
+            syncSpaceRulerEligibility()
         }
     }
 
@@ -3690,6 +4015,8 @@ class WindInputImeService :
             allowExpand = false,
             highlightFirst = preview,
         )
+        oneHandStrip?.candidateRail?.setCandidates(emptyList())
+        syncSpaceRulerEligibility()
     }
 
     private fun clearGlideBarOnly() {
@@ -3708,6 +4035,7 @@ class WindInputImeService :
                 page = 1,
                 totalPages = 1,
             )
+            syncSpaceRulerEligibility()
         }
     }
 

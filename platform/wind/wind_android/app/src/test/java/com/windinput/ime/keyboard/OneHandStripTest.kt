@@ -150,6 +150,17 @@ class OneHandStripTest {
         assertEquals(OneHandStrip.DragOutcome.None, tracker.onMove(300f, 1000, OneHandStrip.LEFT))
     }
 
+    @Test
+    fun verticalConfiguredGatesRequireOneHandPortraitSettingAndSoftKeyboard() {
+        assertEquals("ui.android.one_hand_vertical_candidates", OneHandStrip.KEY_VERTICAL_CANDIDATES)
+        assertTrue(OneHandStrip.isVerticalConfigured(OneHandStrip.RIGHT, true, landscape = false, hardKeyboardOnly = false))
+        assertTrue(OneHandStrip.isVerticalConfigured(OneHandStrip.LEFT, true, landscape = false, hardKeyboardOnly = false))
+        assertFalse(OneHandStrip.isVerticalConfigured(OneHandStrip.OFF, true, landscape = false, hardKeyboardOnly = false))
+        assertFalse(OneHandStrip.isVerticalConfigured(OneHandStrip.RIGHT, false, landscape = false, hardKeyboardOnly = false))
+        assertFalse(OneHandStrip.isVerticalConfigured(OneHandStrip.RIGHT, true, landscape = true, hardKeyboardOnly = false))
+        assertFalse(OneHandStrip.isVerticalConfigured(OneHandStrip.RIGHT, true, landscape = false, hardKeyboardOnly = true))
+    }
+
     /** P0 回归：60% 单手 + 侧边留空 / 大字体导致弹窗宽于锚点时，水平坐标钉在 minX 不抛空区间异常 */
     @Test
     fun clampHorizontalPopupXHandlesPopupWiderThanNarrowAnchor() {

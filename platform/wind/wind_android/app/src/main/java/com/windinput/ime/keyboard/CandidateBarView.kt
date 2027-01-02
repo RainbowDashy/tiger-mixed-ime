@@ -158,11 +158,19 @@ class CandidateBarView(context: Context) : View(context) {
         }
 
     private val helperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val extStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * density
+        color = Palette.current.accent
+    }
+    private val extFillColor = Palette.current.accentSoft
     private val pillColor = Palette.current.key
     private val horizPillRadius = 11 * density
     private val vertPillRadius = 7 * density
     private val pillInsetH = 2 * density
     private val pillRect = RectF()
+    private var externalHighlightIndex = -1
+    private var frameLocked = false
 
     private var candidates: List<String> = emptyList()
     private var comments: List<String> = emptyList()
@@ -226,6 +234,43 @@ class CandidateBarView(context: Context) : View(context) {
 
     private var loadingMore = false
 
+    /** 供空格刻度滑选期间锁帧，解锁后自动 flush 暂存的 Stage-2 新帧 */
+    fun setFrameLocked(locked: Boolean) {
+        if (frameLocked == locked) return
+        frameLocked = locked
+        if (!locked && !pointerDown) {
+            flushPendingFrame()
+        }
+    }
+
+    /** 设置外部高亮候选（如空格刻度滑选），传 `-1` 清除并自动滚入可视区 */
+    fun setExternalHighlight(index: Int) {
+        val clamped = if (index in candidates.indices) index else -1
+        if (externalHighlightIndex == clamped) return
+        externalHighlightIndex = clamped
+        if (clamped >= 0) {
+            val rect = itemBounds.getOrNull(clamped)
+            if (rect != null) {
+                if (activeVertical) {
+                    val vh = barHeightPx.toFloat()
+                    if (rect.top < scrollOffset) {
+                        scrollOffset = rect.top.coerceIn(0f, maxScroll())
+                    } else if (rect.bottom > scrollOffset + vh) {
+                        scrollOffset = (rect.bottom - vh).coerceIn(0f, maxScroll())
+                    }
+                } else {
+                    val vw = width.toFloat()
+                    if (rect.left < scrollOffset) {
+                        scrollOffset = rect.left.coerceIn(0f, maxScroll())
+                    } else if (rect.right > scrollOffset + vw) {
+                        scrollOffset = (rect.right - vw).coerceIn(0f, maxScroll())
+                    }
+                }
+            }
+        }
+        invalidate()
+    }
+
     /** 新一轮候选（替换全部） */
     fun setCandidates(
         items: List<String>,
@@ -233,7 +278,7 @@ class CandidateBarView(context: Context) : View(context) {
         itemSegments: List<List<TextSegment>> = emptyList(),
         highlightFirst: Boolean = this.highlightFirst,
     ) {
-        if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
+        if ((frameLocked || (pointerDown && pressedIndex >= 0)) && items.isNotEmpty()) {
             pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = false, highlightFirst = highlightFirst)
             return
         }
@@ -242,6 +287,7 @@ class CandidateBarView(context: Context) : View(context) {
         candidates = items
         comments = itemComments
         segments = itemSegments
+        if (externalHighlightIndex !in items.indices) externalHighlightIndex = -1
         pressedIndex = -1
         pressedText = null
         loadingMore = false
@@ -255,7 +301,7 @@ class CandidateBarView(context: Context) : View(context) {
         itemSegments: List<List<TextSegment>> = emptyList(),
         highlightFirst: Boolean = this.highlightFirst,
     ) {
-        if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
+        if ((frameLocked || (pointerDown && pressedIndex >= 0)) && items.isNotEmpty()) {
             pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = true, highlightFirst = highlightFirst)
             return
         }
@@ -264,6 +310,7 @@ class CandidateBarView(context: Context) : View(context) {
         candidates = items
         comments = itemComments
         segments = itemSegments
+        if (externalHighlightIndex !in items.indices) externalHighlightIndex = -1
         pressedIndex = -1
         pressedText = null
         loadingMore = false
@@ -277,6 +324,9 @@ class CandidateBarView(context: Context) : View(context) {
         candidates = frame.items
         comments = frame.comments
         segments = frame.segments
+        if (externalHighlightIndex !in frame.items.indices) {
+            externalHighlightIndex = -1
+        }
         pressedIndex = -1
         pressedText = null
         loadingMore = false
@@ -627,6 +677,12 @@ class CandidateBarView(context: Context) : View(context) {
                 helperPaint.color = pressedColor
                 canvas.drawRoundRect(horizontalPill(screenLeft, screenRight), horizPillRadius, horizPillRadius, helperPaint)
             }
+            if (i == externalHighlightIndex) {
+                val r = horizontalPill(screenLeft, screenRight)
+                helperPaint.color = extFillColor
+                canvas.drawRoundRect(r, horizPillRadius, horizPillRadius, helperPaint)
+                canvas.drawRoundRect(r, horizPillRadius, horizPillRadius, extStrokePaint)
+            }
             if ((if (highlightFirst) i > 1 else i > 0) && showDividers) {
                 helperPaint.color = separatorColor
                 val divX = if (ra) screenRight else screenLeft
@@ -660,6 +716,12 @@ class CandidateBarView(context: Context) : View(context) {
             if (i == pressedIndex) {
                 helperPaint.color = pressedColor
                 canvas.drawRoundRect(verticalPill(screenTop, screenBottom), vertPillRadius, vertPillRadius, helperPaint)
+            }
+            if (i == externalHighlightIndex) {
+                val r = verticalPill(screenTop, screenBottom)
+                helperPaint.color = extFillColor
+                canvas.drawRoundRect(r, vertPillRadius, vertPillRadius, helperPaint)
+                canvas.drawRoundRect(r, vertPillRadius, vertPillRadius, extStrokePaint)
             }
             if ((if (highlightFirst) i > 1 else i > 0) && showDividers) {
                 helperPaint.color = separatorColor
@@ -799,16 +861,16 @@ class CandidateBarView(context: Context) : View(context) {
                             postInvalidateOnAnimation()
                         }
                     }
-                    flushPendingFrame()
+                    if (!frameLocked) flushPendingFrame()
                 } else if (index >= 0 && findIndex(event.x, event.y) == index) {
-                    pendingFrame = null
+                    if (!frameLocked) pendingFrame = null
                     if (tappedText != null) {
                         listener?.onCandidateSelected(index, tappedText)
                     } else {
                         listener?.onCandidateSelected(index)
                     }
                 } else {
-                    flushPendingFrame()
+                    if (!frameLocked) flushPendingFrame()
                 }
                 releaseTracker()
                 invalidate()
@@ -818,7 +880,7 @@ class CandidateBarView(context: Context) : View(context) {
                 pointerDown = false
                 pressedIndex = -1
                 pressedText = null
-                flushPendingFrame()
+                if (!frameLocked) flushPendingFrame()
                 releaseTracker()
                 invalidate()
             }

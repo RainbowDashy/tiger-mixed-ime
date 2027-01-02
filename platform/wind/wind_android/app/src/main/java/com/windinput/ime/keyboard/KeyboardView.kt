@@ -234,6 +234,7 @@ class KeyboardView(context: Context) : View(context) {
     var onShowKeyPreview: ((View, RectF, String) -> Unit)? = null
     var onReleaseKeyPreview: (() -> Unit)? = null
     var onCancelKeyPreview: (() -> Unit)? = null
+    var onSpaceRulerEvent: ((SpaceCandidateRuler.Event, RectF?) -> Unit)? = null
 
     /** 光标移位手势起手回调（通知 Service 重置触边防抖状态） */
     var onCursorGestureStart: (() -> Unit)? = null
@@ -250,6 +251,54 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 空格横滑移光标 / 退格左滑扩选 / 上滑副字符 三个手势的开关（设置项 ui.android.gesture_*） */
     var spaceSwipeEnabled = true
+
+    /** 当前单手模式（决定空格刻度滑选方向：右手/Hex双指向左，左手/QWERTY双指向右） */
+    var oneHandMode: String = OneHandStrip.OFF
+
+    /** 空格真实键帽刻度滑选是否可用（由 Service 按 composing && count>=2 && !glideCandidatesInBar && LETTERS 更新） */
+    var spaceRulerEligible = false
+        set(value) {
+            if (field == value) return
+            field = value
+            syncSpaceRulerOnDataChanged()
+        }
+
+    /** 空格刻度滑选当前可用候选数（上限取 min(5, count)） */
+    var spaceRulerCandidateCount = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            syncSpaceRulerOnDataChanged()
+        }
+
+    private fun syncSpaceRulerOnDataChanged() {
+        when (spaceRuler.phase) {
+            SpaceCandidateRuler.Phase.INACTIVE -> Unit
+            SpaceCandidateRuler.Phase.ARMED -> {
+                if (!spaceRulerEligible || layer != KeyboardLayer.LETTERS || spaceRulerCandidateCount < 2) {
+                    spaceRuler.reset()
+                } else {
+                    spaceRuler.truncateSlots(spaceRulerCandidateCount)
+                }
+            }
+            SpaceCandidateRuler.Phase.ACTIVE,
+            SpaceCandidateRuler.Phase.CANCELLED -> {
+                if (!spaceRulerEligible || layer != KeyboardLayer.LETTERS || spaceRulerCandidateCount < 2) {
+                    cancelSpaceRuler()
+                }
+            }
+        }
+    }
+
+    /** 外部取消空格刻度滑选并同步通知清理根层浮标与候选锁帧 */
+    fun cancelSpaceRuler() {
+        if (spaceRuler.isActiveOrCancelled) {
+            cancelPress()
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+        } else if (spaceRuler.phase == SpaceCandidateRuler.Phase.ARMED) {
+            spaceRuler.reset()
+        }
+    }
 
     /** 长按空格有没有动作（设置项 ui.android.space_long_press ≠ none）；做什么由 Service 决定 */
     var spaceLongPressEnabled = false
@@ -609,6 +658,17 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 空格滑动移光标进行中 */
     private var spaceSwipeActive = false
+    private val spaceRuler = SpaceCandidateRuler()
+    private val rulerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rulerBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f * density
+    }
+    private val rulerBadgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val rulerRect = RectF()
     private var hexCursorGestureNotified = false
     private var lastStepX = 0f
 
@@ -852,6 +912,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelSpaceRuler()
         if (glideActive) listener?.onGlideCancel()
         resetGlideState(clearTrail = true)
         glideCancelledOutOfBounds = false
@@ -1166,6 +1227,7 @@ class KeyboardView(context: Context) : View(context) {
         if (isHexActive) {
             if (highlightKey != null) highlightFrames++
             drawHexKeys(canvas)
+            drawSpaceRulerOverlay(canvas)
             drawGlideTrail(canvas)
             return
         }
@@ -1203,7 +1265,22 @@ class KeyboardView(context: Context) : View(context) {
             }
             // 数字键盘的空格只是一个小功能键，写「空格」；方案名留给字母层和 123 层的长空格
             if (key.action == KeyAction.Space && spaceLabel.isNotEmpty() && layer != KeyboardLayer.NUMBER) {
-                drawCentered(canvas, spaceLabel, rect, smallPaint)
+                val hint = if (layer == KeyboardLayer.LETTERS) upLabelOf(key) else null
+                if (hint != null) {
+                    val savedSize = hintPaint.textSize
+                    val savedAlign = hintPaint.textAlign
+                    hintPaint.textAlign = Paint.Align.CENTER
+                    hintPaint.textSize = 9.5f * density
+                    canvas.drawText(hint, rect.centerX(), rect.top + 11.5f * density, hintPaint)
+                    hintPaint.textSize = savedSize
+                    hintPaint.textAlign = savedAlign
+                    canvas.save()
+                    canvas.translate(0f, 3.5f * density)
+                    drawCentered(canvas, spaceLabel, rect, smallPaint)
+                    canvas.restore()
+                } else {
+                    drawCentered(canvas, spaceLabel, rect, smallPaint)
+                }
                 continue
             }
             // ⇧ / ⌫ 画矢量：字体里这两个符号笔画细、各家字体字形不一，和字母键面放一起很突兀
@@ -1239,7 +1316,66 @@ class KeyboardView(context: Context) : View(context) {
                 }
             }
         }
+        drawSpaceRulerOverlay(canvas)
         drawGlideTrail(canvas)
+    }
+
+    private fun blendColor(base: Int, overlay: Int, ratio: Float): Int {
+        val inv = 1f - ratio
+        val r = (Color.red(base) * inv + Color.red(overlay) * ratio).toInt().coerceIn(0, 255)
+        val g = (Color.green(base) * inv + Color.green(overlay) * ratio).toInt().coerceIn(0, 255)
+        val b = (Color.blue(base) * inv + Color.blue(overlay) * ratio).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun drawSpaceRulerOverlay(canvas: Canvas) {
+        if (!spaceRuler.isActiveOrCancelled) return
+        val cancelled = spaceRuler.phase == SpaceCandidateRuler.Phase.CANCELLED
+        val activeSlot = spaceRuler.activeSlotIndex
+        val slots = spaceRuler.slots
+        if (slots.isEmpty()) return
+
+        val inactiveFill = if (cancelled) {
+            blendColor(palette.keySpecial, palette.background, 0.45f)
+        } else {
+            blendColor(palette.key, palette.accent, 0.20f)
+        }
+        val inactiveBorder = if (cancelled) palette.border else palette.accent
+        val inactiveText = if (cancelled) palette.hint else palette.accentText
+        val eff = if (isHexActive) hexPathEffect else null
+        rulerFillPaint.pathEffect = eff
+        rulerBorderPaint.pathEffect = eff
+        rulerBadgePaint.textSize = 16f * density
+
+        for (i in slots.indices) {
+            val slot = slots[i]
+            val isHit = !cancelled && slot.candidateIndex == activeSlot
+            rulerFillPaint.color = if (isHit) palette.accent else inactiveFill
+            rulerBorderPaint.color = if (isHit) palette.accent else inactiveBorder
+            rulerBadgePaint.color = if (isHit) palette.onAccent else inactiveText
+
+            val badge = if (cancelled && slot.isSpace) {
+                "×"
+            } else {
+                SpaceCandidateRuler.circledBadge(slot.candidateIndex)
+            }
+
+            if (isHexActive) {
+                val path = hexPaths.getOrNull(slot.keyIndex) ?: continue
+                val cell = hexCells.getOrNull(slot.keyIndex) ?: continue
+                canvas.drawPath(path, rulerFillPaint)
+                canvas.drawPath(path, rulerBorderPaint)
+                val by = cell.cy - (rulerBadgePaint.ascent() + rulerBadgePaint.descent()) * 0.5f
+                canvas.drawText(badge, cell.cx, by, rulerBadgePaint)
+            } else {
+                val kb = keyBounds.getOrNull(slot.keyIndex) ?: continue
+                rulerRect.set(kb.rect)
+                canvas.drawRoundRect(rulerRect, keyRadiusPx, keyRadiusPx, rulerFillPaint)
+                canvas.drawRoundRect(rulerRect, keyRadiusPx, keyRadiusPx, rulerBorderPaint)
+                val by = rulerRect.centerY() - (rulerBadgePaint.ascent() + rulerBadgePaint.descent()) * 0.5f
+                canvas.drawText(badge, rulerRect.centerX(), by, rulerBadgePaint)
+            }
+        }
     }
 
     private fun drawGlideTrail(canvas: Canvas) {
@@ -1647,6 +1783,7 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun gestureInProgress(): Boolean =
         glideActive || popupManager.isPopupShown || swipeShown || spaceSwipeActive ||
+            spaceRuler.isActiveOrCancelled ||
             backspaceGesture.isEngaged || hexClassifier.isGestureActive ||
             qwertyGlideGate.isGlideActive || qwertyGlideGate.isSwipePreviewShown || longPressFired
 
@@ -1701,6 +1838,7 @@ class KeyboardView(context: Context) : View(context) {
         hexTapCancelled = false
         glideCancelledOutOfBounds = false
         hexClassifier.reset()
+        spaceRuler.reset()
         resetGlideState(clearTrail = false)
         val hexIndex = if (isHexActive) {
             HexGeometry.nearestHex(
@@ -1736,6 +1874,53 @@ class KeyboardView(context: Context) : View(context) {
                 )
             }
         }
+        val rulerEligible = spaceRulerEligible &&
+            layer == KeyboardLayer.LETTERS &&
+            key?.action == KeyAction.Space &&
+            spaceRulerCandidateCount >= 2
+        var rulerArmed = false
+        if (rulerEligible) {
+            val rowKeys = ArrayList<SpaceCandidateRuler.KeySpan>(8)
+            var rowBottom = bounds.rect.bottom
+            if (isHexActive && pressedHexCell != null) {
+                val targetRow = pressedHexCell!!.row
+                for (i in hexCells.indices) {
+                    val c = hexCells[i]
+                    if (c.row != targetRow) continue
+                    rowKeys += SpaceCandidateRuler.KeySpan(
+                        keyIndex = i,
+                        left = c.bounds.left,
+                        right = c.bounds.right,
+                        isSpace = c.key.action == KeyAction.Space,
+                    )
+                    if (c.bounds.bottom > rowBottom) rowBottom = c.bounds.bottom
+                }
+            } else {
+                val spaceCy = bounds.rect.centerY()
+                val rowTol = rowHeightPx * 0.5f
+                for (i in keyBounds.indices) {
+                    val kb = keyBounds[i]
+                    if (abs(kb.rect.centerY() - spaceCy) > rowTol) continue
+                    rowKeys += SpaceCandidateRuler.KeySpan(
+                        keyIndex = i,
+                        left = kb.rect.left,
+                        right = kb.rect.right,
+                        isSpace = kb.key.action == KeyAction.Space,
+                    )
+                    if (kb.rect.bottom > rowBottom) rowBottom = kb.rect.bottom
+                }
+            }
+            rulerArmed = spaceRuler.onDown(
+                x = x,
+                y = y,
+                rowKeys = rowKeys,
+                direction = SpaceCandidateRuler.resolveDirection(isHexActive, oneHandMode),
+                candidateCount = spaceRulerCandidateCount,
+                rowBottom = rowBottom,
+                viewHeight = height.toFloat(),
+                density = density,
+            )
+        }
         if (isHexActive && key != null && key.action != KeyAction.Backspace) {
             hexClassifier.onDown(
                 x = x,
@@ -1746,11 +1931,12 @@ class KeyboardView(context: Context) : View(context) {
                 glideEligible = glideEligible,
                 isSpaceKey = key.action == KeyAction.Space,
                 lrGesture = hexLrGesture,
-                spaceCursorEnabled = spaceSwipeEnabled,
+                spaceCursorEnabled = if (rulerArmed) false else spaceSwipeEnabled,
                 swipeSymbolsEnabled = swipeSymbolsEnabled,
                 tapMarginPx = TapHit.margin(hexGapPx, touchSlopPx.toFloat()),
                 hasSwipeDownCap = isHexLetters && !inSlotFocus && isLowerAsciiLetterKey(key),
                 ratchetEnabled = isHexLetters,
+                suppressRatchet = rulerArmed,
             )
         }
         // 高亮立刻改指新键（连击时上一键的延迟清除不会误伤：clearHighlight 已撤销）
@@ -1802,6 +1988,41 @@ class KeyboardView(context: Context) : View(context) {
         val dy = downY - y
         val dx = x - downX
 
+        // 全局统一空格按真实键帽刻度滑选（出现上滑预览气泡后让位给 amend_jump）
+        if (spaceRuler.phase != SpaceCandidateRuler.Phase.INACTIVE && !swipeShown) {
+            val rEvents = spaceRuler.onMove(x, y)
+            if (rEvents.isNotEmpty()) {
+                for (ev in rEvents) {
+                    when (ev) {
+                        is SpaceCandidateRuler.Event.Activated -> {
+                            cancelTimers()
+                            popupManager.dismissAll()
+                            onCancelKeyPreview?.invoke()
+                            hexClassifier.reset()
+                            swipeShown = false
+                            swipeArmed = false
+                            clearHexHighlight()
+                            if (ev.slotIndex > 0) {
+                                KeyHaptics.tap(this, KeyHaptics.FeedbackKind.TICK)
+                            }
+                        }
+                        is SpaceCandidateRuler.Event.SlotChanged -> {
+                            KeyHaptics.tap(this, KeyHaptics.FeedbackKind.TICK)
+                        }
+                        SpaceCandidateRuler.Event.HitBoundary -> {
+                            KeyHaptics.tap(this, KeyHaptics.FeedbackKind.BOUNDARY)
+                        }
+                        is SpaceCandidateRuler.Event.CancelStateChanged,
+                        is SpaceCandidateRuler.Event.Committed,
+                        SpaceCandidateRuler.Event.Cancelled -> Unit
+                    }
+                    onSpaceRulerEvent?.invoke(ev, pressedRect)
+                }
+                invalidate()
+            }
+            if (spaceRuler.isActiveOrCancelled) return
+        }
+
         // 蜂巢统一手势分类器（排除退格键）：统一处理上滑数字/符号、英文滑行无缝交接、
         // 任意位置画圈棘轮旋钮与左右直滑（cursor / delete_restore / off）。
         if (isHexActive && key.action != KeyAction.Backspace) {
@@ -1837,8 +2058,8 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
 
-        // 空格横向滑动：移动光标 / 句中改字游标（步进制，进入后不再出空格）。
-        if (key.action == KeyAction.Space && spaceSwipeEnabled) {
+        // 空格横向滑动：移动光标 / 句中改字游标（步进制，进入后不再出空格；刻度滑选激活资格存在时让位）。
+        if (key.action == KeyAction.Space && spaceSwipeEnabled && spaceRuler.phase == SpaceCandidateRuler.Phase.INACTIVE) {
             if (!spaceSwipeActive && !swipeShown && abs(dx) > swipeActivatePx && abs(dx) > abs(dy)) {
                 spaceSwipeActive = true
                 cancelTimers()
@@ -2243,6 +2464,16 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         val key = pressedKey
+        if (spaceRuler.isActiveOrCancelled) {
+            val rEvents = spaceRuler.onUp()
+            val spaceRect = pressedRect
+            cancelPress()
+            for (ev in rEvents) {
+                onSpaceRulerEvent?.invoke(ev, spaceRect)
+            }
+            invalidate()
+            return
+        }
         if (key?.action == KeyAction.Backspace) {
             resetGlideState(clearTrail = false)
             backspaceGesture.up()
@@ -2458,6 +2689,7 @@ class KeyboardView(context: Context) : View(context) {
 
     /** 正常点击抬手：保留根层预览气泡进入驻留 + 柔和淡出。 */
     private fun finishTapPress() {
+        spaceRuler.reset()
         swipeShown = false
         swipeArmed = false
         backspaceGesture.cancel()
@@ -2472,8 +2704,10 @@ class KeyboardView(context: Context) : View(context) {
         clearPressed()
     }
 
-    /** 手势接管或取消：0ms 秒撤根层预览气泡并清空瞬态按压。 */
+    /** 手势接管或取消：0ms 秒撤根层预览气泡、刻度浮标并清空瞬态按压。 */
     private fun cancelPress() {
+        val hadRuler = spaceRuler.isActiveOrCancelled
+        spaceRuler.reset()
         swipeShown = false
         swipeArmed = false
         backspaceGesture.cancel()
@@ -2485,6 +2719,10 @@ class KeyboardView(context: Context) : View(context) {
         cancelTimers()
         popupManager.dismissAll()
         onCancelKeyPreview?.invoke()
+        if (hadRuler) {
+            onSpaceRulerEvent?.invoke(SpaceCandidateRuler.Event.Cancelled, null)
+            invalidate()
+        }
         clearPressed()
     }
 
@@ -2595,6 +2833,7 @@ class KeyboardView(context: Context) : View(context) {
     fun refreshLayout() = reloadLayout()
 
     private fun reloadLayout() {
+        cancelSpaceRuler()
         updateHexPathEffect()
         rows = layoutProvider(layer)
         requestLayout()

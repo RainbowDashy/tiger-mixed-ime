@@ -27,8 +27,10 @@ class InputRootView(context: Context) : LinearLayout(context) {
 
     private val bottomSpacer = View(context)
     private val keyPreview = KeyPreviewRenderer(resources.displayMetrics.density)
+    private val spaceRulerBanner = SpaceRulerBannerOverlay(resources.displayMetrics.density)
     private val previewKeyRect = Rect()
     private val previewAnchorRect = Rect()
+    private val rulerAnchorRectF = RectF()
 
     /**
      * 当前的避让高度。**不能从 0 起步**：系统的 insets 要等窗口第一次布局之后才派发，
@@ -114,10 +116,12 @@ class InputRootView(context: Context) : LinearLayout(context) {
         if (keyPreview.draw(canvas, SystemClock.uptimeMillis())) {
             postInvalidateOnAnimation()
         }
+        spaceRulerBanner.draw(canvas)
     }
 
     override fun onDetachedFromWindow() {
         keyPreview.cancel()
+        spaceRulerBanner.hide()
         super.onDetachedFromWindow()
     }
 
@@ -174,10 +178,53 @@ class InputRootView(context: Context) : LinearLayout(context) {
         }
     }
 
-    /** 主题切换后刷新根层预览气泡画笔配色并重绘。 */
+    /** 主题切换后刷新根层预览气泡与空格刻度浮标画笔配色并重绘。 */
     fun applyKeyPreviewTheme() {
-        keyPreview.applyTheme(resources.displayMetrics.density)
+        val d = resources.displayMetrics.density
+        keyPreview.applyTheme(d)
+        spaceRulerBanner.applyTheme(d)
         invalidate()
+    }
+
+    /** 在根层空格键正上方展示空格刻度选词预览胶囊。 */
+    fun showSpaceRulerBanner(
+        anchorView: View,
+        spaceRectInAnchor: RectF,
+        slotIndex: Int,
+        candidateText: String,
+        cancelled: Boolean,
+    ) {
+        if (anchorView.width <= 0 || anchorView.height <= 0 || width <= 0) {
+            hideSpaceRulerBanner()
+            return
+        }
+        previewKeyRect.set(
+            spaceRectInAnchor.left.toInt(),
+            spaceRectInAnchor.top.toInt(),
+            ceil(spaceRectInAnchor.right.toDouble()).toInt(),
+            ceil(spaceRectInAnchor.bottom.toDouble()).toInt(),
+        )
+        try {
+            offsetDescendantRectToMyCoords(anchorView, previewKeyRect)
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        rulerAnchorRectF.set(previewKeyRect)
+        spaceRulerBanner.show(
+            spaceRectInRoot = rulerAnchorRectF,
+            rootWidthPx = width.toFloat(),
+            slotIndex = slotIndex,
+            candidateText = candidateText,
+            cancelled = cancelled,
+        )
+        invalidate()
+    }
+
+    /** 隐藏根层空格刻度选词预览胶囊。 */
+    fun hideSpaceRulerBanner() {
+        if (spaceRulerBanner.hide()) {
+            invalidate()
+        }
     }
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {

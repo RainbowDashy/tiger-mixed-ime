@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -21,9 +22,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 单手模式让出来的那一条：键盘收窄靠向一侧，空出的一侧放三个控件——
- * 「换边」把键盘挪到另一侧、「↔ 宽度%」左右拖动实时调宽、「退出」回到满宽。
- * 外观同功能键（键帽底色、圆角），并随侧栏宽度和键盘高度自适应缩放，读屏与开关控制可用。
+ * 单手模式侧栏容器，支持双形态切换：
+ * - 竖排候选生效且未折叠（`verticalModeActive && !isVerticalCollapsed`）：
+ *   上部 [VerticalCandidateRailView]（`weight = 1f`）+ 底部紧凑横排 `Mini Dock`（`46dp`：`⇄` / `↔ XX%` / `⤢`）；
+ * - 关闭开关或侧栏窄于 `58dp`（`62dp` 滞回展开）：平滑切回原有竖排 3 按钮形态。
  */
 class OneHandStrip(
     context: Context,
@@ -32,7 +34,7 @@ class OneHandStrip(
     private val onWidthChange: (percent: Int, phase: ResizePhase) -> Unit = { _, _ -> },
     private val onResizeTapHint: () -> Unit = {},
     private val containerWidthPx: () -> Int = { context.resources.displayMetrics.widthPixels },
-) : LinearLayout(context) {
+) : FrameLayout(context) {
 
     enum class ResizePhase { DRAGGING, COMMITTED, CANCELLED }
 
@@ -43,20 +45,40 @@ class OneHandStrip(
 
     private var currentMode: String = RIGHT
     private var currentWidthPercent: Int = DEFAULT_WIDTH_PERCENT
+    private var verticalModeActive: Boolean = false
     private var lastBtnW = Int.MIN_VALUE
     private var lastBtnH = Int.MIN_VALUE
     private var lastCompact: Boolean = false
+    private var activeResizeDrag: Boolean = false
+    private var pendingModeSwap: Boolean = false
+    private val collapsedChangedRunnable = Runnable {
+        onVerticalCollapsedChanged?.invoke(isVerticalCollapsed)
+    }
 
+    /** 竖排候选是否因侧栏窄于 `58dp` 而滞回折叠 */
+    var isVerticalCollapsed: Boolean = false
+        private set
+
+    /** 滞回折叠状态翻转时通知宿主（切顶栏原地横向兜底，不改 BarView 总高） */
+    var onVerticalCollapsedChanged: ((collapsed: Boolean) -> Unit)? = null
+
+    /** 侧边竖排候选箱（仅在 `verticalModeActive && !isVerticalCollapsed` 时可见） */
+    val candidateRail = VerticalCandidateRailView(context)
+
+    private val legacyGroup: LinearLayout
     private val switchBtn: TextView
     private val resizeBtn: TextView
     private val exitBtn: TextView
 
+    private val verticalGroup: LinearLayout
+    private val miniDockDivider: View
+    private val miniDock: LinearLayout
+    private val miniSwitchBtn: TextView
+    private val miniResizeBtn: TextView
+    private val miniExitBtn: TextView
+
     init {
-        orientation = VERTICAL
-        gravity = Gravity.CENTER
         isMotionEventSplittingEnabled = false
-        val padV = dp(PAD_V_DP)
-        setPadding(0, padV, 0, padV)
         setBackgroundColor(Palette.current.background)
 
         switchBtn = button("换边", "单手模式换边", onSwitchSide)
@@ -65,26 +87,143 @@ class OneHandStrip(
 
         val defaultH = dp(DEFAULT_BTN_H_DP)
         val gap = dp(GAP_V_DP)
-        addView(switchBtn, LayoutParams(LayoutParams.MATCH_PARENT, defaultH))
-        addView(resizeBtn, LayoutParams(LayoutParams.MATCH_PARENT, defaultH).apply { topMargin = gap })
-        addView(exitBtn, LayoutParams(LayoutParams.MATCH_PARENT, defaultH).apply { topMargin = gap })
+        val padV = dp(PAD_V_DP)
+        legacyGroup = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isMotionEventSplittingEnabled = false
+            setPadding(0, padV, 0, padV)
+            addView(switchBtn, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, defaultH))
+            addView(resizeBtn, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, defaultH).apply { topMargin = gap })
+            addView(exitBtn, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, defaultH).apply { topMargin = gap })
+        }
+
+        miniDockDivider = View(context).apply {
+            setBackgroundColor(Palette.current.separator)
+        }
+        miniSwitchBtn = miniButton("⇄", "单手模式换边", onSwitchSide)
+        miniResizeBtn = createMiniResizeButton()
+        miniExitBtn = miniButton("⤢", "退出单手模式", onExit)
+        miniDock = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isMotionEventSplittingEnabled = false
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            val sidePad = dp(2)
+            val dockPadV = dp(4)
+            setPadding(sidePad, dockPadV, sidePad, dockPadV)
+            addView(miniSwitchBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            addView(miniResizeBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1.55f))
+            addView(miniExitBtn, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        }
+
+        verticalGroup = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            isMotionEventSplittingEnabled = false
+            addView(candidateRail, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(miniDockDivider, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, maxOf(1, dp(0.75f))))
+            addView(
+                miniDock,
+                LinearLayout.LayoutParams(
+                    LayoutParams.MATCH_PARENT,
+                    dp(VerticalCandidateLayout.MINI_DOCK_HEIGHT_DP),
+                ),
+            )
+            visibility = GONE
+        }
+
+        addView(verticalGroup, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(legacyGroup, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         applyButtonStyle(compact = false)
+        applyMiniButtonStyle()
         lastCompact = false
         refreshResizeLabel()
     }
 
-    /** 同步当前单手方向与键盘宽度比例（Service 切边或读取配置后调用） */
-    fun updateState(mode: String, widthPercent: Int) {
+    /** 同步单手方向、键盘宽度占比与是否开启侧边竖排候选 */
+    fun updateState(
+        mode: String,
+        widthPercent: Int,
+        verticalEnabled: Boolean = verticalModeActive,
+        expectedWidthPx: Int = 0,
+    ) {
         currentMode = mode
         currentWidthPercent = clampWidthPercent(widthPercent)
+        val verticalChanged = verticalModeActive != verticalEnabled
+        verticalModeActive = verticalEnabled
+        candidateRail.rightAnchored = VerticalCandidateLayout.isRightAnchored(mode)
+        if (!verticalEnabled) {
+            setCollapsedInternal(next = false, fromMeasure = false)
+        } else {
+            val probePx = when {
+                expectedWidthPx > 0 -> expectedWidthPx
+                width > 0 -> width
+                else -> 0
+            }
+            if (probePx > 0) {
+                val next = VerticalCandidateLayout.nextCollapsedState(isVerticalCollapsed, probePx / density)
+                setCollapsedInternal(next = next, fromMeasure = false)
+            } else if (verticalChanged) {
+                syncGroupVisibility()
+            }
+        }
         refreshResizeLabel()
+        if (verticalChanged) {
+            syncGroupVisibility()
+            requestLayout()
+        }
+    }
+
+    fun applyTheme() {
+        val p = Palette.current
+        setBackgroundColor(p.background)
+        applyButtonStyle(lastCompact)
+        applyMiniButtonStyle()
+        miniDockDivider.setBackgroundColor(p.separator)
+        candidateRail.applyTheme()
+    }
+
+    private fun setCollapsedInternal(next: Boolean, fromMeasure: Boolean) {
+        if (next == isVerticalCollapsed) {
+            if (!activeResizeDrag) syncGroupVisibility()
+            return
+        }
+        isVerticalCollapsed = next
+        if (activeResizeDrag) {
+            // Defer swapping out the active touch target until ACTION_UP/CANCEL.
+            pendingModeSwap = true
+        } else {
+            pendingModeSwap = false
+            syncGroupVisibility()
+        }
+        if (onVerticalCollapsedChanged == null) return
+        if (fromMeasure) {
+            removeCallbacks(collapsedChangedRunnable)
+            post(collapsedChangedRunnable)
+        } else {
+            removeCallbacks(collapsedChangedRunnable)
+            onVerticalCollapsedChanged?.invoke(next)
+        }
+    }
+
+    private fun syncGroupVisibility() {
+        val showVertical = verticalModeActive && !isVerticalCollapsed
+        verticalGroup.visibility = if (showVertical) VISIBLE else GONE
+        legacyGroup.visibility = if (showVertical) GONE else VISIBLE
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val widthMode = MeasureSpec.getMode(widthMeasureSpec)
+        val widthSize = MeasureSpec.getSize(widthMeasureSpec)
+        if (verticalModeActive && widthMode == MeasureSpec.EXACTLY && widthSize > 0) {
+            val next = VerticalCandidateLayout.nextCollapsedState(isVerticalCollapsed, widthSize / density)
+            setCollapsedInternal(next = next, fromMeasure = true)
+            refreshMiniResizeLabel(widthSize)
+        }
         val spec = computeLayoutSpec(
-            widthMode = MeasureSpec.getMode(widthMeasureSpec),
-            widthSize = MeasureSpec.getSize(widthMeasureSpec),
+            widthMode = widthMode,
+            widthSize = widthSize,
             heightMode = MeasureSpec.getMode(heightMeasureSpec),
             heightSize = MeasureSpec.getSize(heightMeasureSpec),
             density = density,
@@ -95,12 +234,14 @@ class OneHandStrip(
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
-        // Android 10+ 屏幕边缘默认归系统返回手势；85%–90% 窄侧栏下调宽键紧贴屏边，
-        // 仅排除调宽键纵段（34dp–56dp，远小于系统 200dp 单边配额），让往内拖动不被返回手势截走。
+        // Android 10+ 统一沿贴屏外缘从底部向上声明单一排斥区（宽 <= 28dp、高 <= 200dp），
+        // 保护底部 Mini Dock 拖宽与中下段竖排横滑，避免超过单边 200dp 配额被系统倒挤底部。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val w = r - l
-            if (w > 0 && resizeBtn.bottom > resizeBtn.top) {
-                exclusionRect.set(0, resizeBtn.top, w, resizeBtn.bottom)
+            val h = b - t
+            val excl = VerticalCandidateLayout.computeExclusionRect(w, h, currentMode, density)
+            if (excl != null) {
+                exclusionRect.set(excl.left, excl.top, excl.right, excl.bottom)
                 systemGestureExclusionRects = listOf(exclusionRect)
             } else {
                 systemGestureExclusionRects = emptyList()
@@ -117,7 +258,7 @@ class OneHandStrip(
             lastBtnW = spec.btnW
             lastBtnH = spec.btnH
             for (btn in listOf(switchBtn, resizeBtn, exitBtn)) {
-                val lp = btn.layoutParams as LayoutParams
+                val lp = btn.layoutParams as LinearLayout.LayoutParams
                 lp.width = spec.btnW
                 lp.height = spec.btnH
                 lp.gravity = Gravity.CENTER_HORIZONTAL
@@ -128,11 +269,11 @@ class OneHandStrip(
     private fun applyButtonStyle(compact: Boolean) {
         val gapH = dp(if (compact) 3 else 5)
         val gapV = dp(if (compact) 2 else 4)
-        // 侧栏按钮高度与宽度按 dp 固定，字号同 KeyboardView 走 dp 而非 sp，避免大字体下折行裁切
         val textDp = if (compact) 10.5f else 12f
         val resizeDp = if (compact) 10f else 11.5f
         for (btn in listOf(switchBtn, resizeBtn, exitBtn)) {
-            btn.background = keyBackground(gapH, gapV)
+            btn.background = keyBackground(gapH, gapV, 8f)
+            btn.setTextColor(Palette.current.text)
         }
         switchBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, textDp)
         resizeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, resizeDp)
@@ -140,18 +281,42 @@ class OneHandStrip(
         exitBtn.text = if (compact) "退出" else "退出\n单手"
     }
 
+    private fun applyMiniButtonStyle() {
+        val gapH = dp(1.5f)
+        val gapV = dp(2)
+        for (btn in listOf(miniSwitchBtn, miniResizeBtn, miniExitBtn)) {
+            btn.background = keyBackground(gapH, gapV, 6f)
+            btn.setTextColor(Palette.current.text)
+        }
+        miniSwitchBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+        miniResizeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+        miniExitBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+    }
+
     private fun refreshResizeLabel() {
         resizeBtn.text = "↔\n${currentWidthPercent}%"
         resizeBtn.contentDescription = "单手键盘宽度 ${currentWidthPercent}%，左右拖动可调节"
+        refreshMiniResizeLabel(width)
     }
 
-    private fun dp(v: Int) = (v * density).toInt()
+    private fun refreshMiniResizeLabel(railWidthPx: Int) {
+        val wideEnough = railWidthPx > 0 && (railWidthPx / density) >= 88f
+        val nextLabel = if (wideEnough) "↔${currentWidthPercent}%" else "${currentWidthPercent}%"
+        if (miniResizeBtn.text?.toString() != nextLabel) {
+            miniResizeBtn.text = nextLabel
+        }
+        miniResizeBtn.contentDescription = "单手键盘宽度 ${currentWidthPercent}%，左右拖动可调节"
+    }
 
-    private fun keyBackground(gapH: Int, gapV: Int): StateListDrawable {
+    private fun dp(v: Int): Int = (v * density).toInt()
+
+    private fun dp(v: Float): Int = (v * density).toInt()
+
+    private fun keyBackground(gapH: Int, gapV: Int, radiusDp: Float): StateListDrawable {
         val p = Palette.current
         fun face(color: Int) = InsetDrawable(
             GradientDrawable().apply {
-                cornerRadius = 8 * density
+                cornerRadius = radiusDp * density
                 setColor(color)
             },
             gapH,
@@ -182,17 +347,35 @@ class OneHandStrip(
             }
         }
 
+    private fun miniButton(label: String, a11yLabel: String, onClick: () -> Unit): TextView =
+        baseButton(label, a11yLabel).apply {
+            isSingleLine = true
+            ellipsize = null
+            setOnClickListener {
+                KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
+                onClick()
+            }
+        }
+
+    private fun createResizeButton(): TextView = baseButton("").also { attachResizeBehavior(it) }
+
+    private fun createMiniResizeButton(): TextView = baseButton("").apply {
+        isSingleLine = true
+        ellipsize = null
+        attachResizeBehavior(this)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun createResizeButton(): TextView = baseButton("").apply {
+    private fun attachResizeBehavior(target: TextView) {
         val tracker = DragTracker(touchSlop)
         var lastBoundaryHit: Int? = null
 
-        setOnClickListener {
+        target.setOnClickListener {
             KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
             onResizeTapHint()
         }
 
-        accessibilityDelegate = object : AccessibilityDelegate() {
+        target.accessibilityDelegate = object : AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = SeekBar::class.java.name
@@ -238,10 +421,19 @@ class OneHandStrip(
             return screenLoc[0] + event.getX(pointerIndex)
         }
 
+        fun finishDrag() {
+            activeResizeDrag = false
+            if (pendingModeSwap) {
+                pendingModeSwap = false
+                syncGroupVisibility()
+            }
+        }
+
         fun dispatchOutcome(v: View, outcome: DragOutcome) {
             when (outcome) {
                 DragOutcome.None -> Unit
                 is DragOutcome.Started -> {
+                    activeResizeDrag = true
                     val atBoundary = outcome.percent == MIN_WIDTH_PERCENT || outcome.percent == MAX_WIDTH_PERCENT
                     if (atBoundary) {
                         lastBoundaryHit = outcome.percent
@@ -275,20 +467,23 @@ class OneHandStrip(
                     currentWidthPercent = outcome.percent
                     refreshResizeLabel()
                     onWidthChange(outcome.percent, ResizePhase.COMMITTED)
+                    finishDrag()
                 }
                 is DragOutcome.Cancelled -> {
                     lastBoundaryHit = null
                     currentWidthPercent = outcome.startPercent
                     refreshResizeLabel()
                     onWidthChange(outcome.startPercent, ResizePhase.CANCELLED)
+                    finishDrag()
                 }
                 DragOutcome.Tapped -> {
+                    finishDrag()
                     v.performClick()
                 }
             }
         }
 
-        setOnTouchListener { v, event ->
+        target.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     lastBoundaryHit = null
@@ -431,16 +626,11 @@ class OneHandStrip(
     }
 
     companion object {
-        /** 默认单手键盘宽度占比（%）：与历史 1 - 0.18 = 82% 一致 */
+        const val KEY_VERTICAL_CANDIDATES = "ui.android.one_hand_vertical_candidates"
+
         const val DEFAULT_WIDTH_PERCENT = 82
-
-        /** 单手键盘最窄占比（%）：兼顾大屏/折叠屏/蜂巢布局，再窄 26 键点不准 */
         const val MIN_WIDTH_PERCENT = 60
-
-        /** 单手键盘最宽占比（%）：保留 10% 给侧栏按钮，再窄按钮点不准 */
         const val MAX_WIDTH_PERCENT = 90
-
-        /** 默认让出一侧占屏宽的比例（1 - DEFAULT_WIDTH_PERCENT / 100） */
         const val WIDTH_FRACTION = 0.18f
 
         const val OFF = "off"
@@ -456,23 +646,25 @@ class OneHandStrip(
         private const val MAX_BTN_W_DP = 76
         private const val COMPACT_WIDTH_DP = 46
 
+        fun isVerticalConfigured(
+            mode: String,
+            verticalSettingEnabled: Boolean,
+            landscape: Boolean,
+            hardKeyboardOnly: Boolean,
+        ): Boolean = verticalSettingEnabled &&
+            (mode == LEFT || mode == RIGHT) &&
+            !landscape &&
+            !hardKeyboardOnly
+
         fun clampWidthPercent(percent: Int): Int =
             percent.coerceIn(MIN_WIDTH_PERCENT, MAX_WIDTH_PERCENT)
 
-        /** 单手模式下键盘占整行宽度的比例（0.60 .. 0.90） */
         fun keyboardFraction(widthPercent: Int): Float =
             clampWidthPercent(widthPercent) / 100f
 
-        /** 单手模式下侧栏让出宽度占整行宽度的比例（0.10 .. 0.40） */
         fun stripFraction(widthPercent: Int): Float =
             (100 - clampWidthPercent(widthPercent)) / 100f
 
-        /**
-         * 纯函数计算侧栏三个按钮的尺寸与紧凑档：
-         * - 仅在宽度非 UNSPECIFIED 时采信宽度，避免 LinearLayout 探测轮把全屏宽误判成非紧凑。
-         * - 仅在高度为 EXACTLY（已拿到键盘实测高度）时按高缩放，AT_MOST/UNSPECIFIED 轮保持紧凑默认高，
-         *   不撑高单手行也不与最终 EXACTLY 轮来回抖动。
-         */
         internal fun computeLayoutSpec(
             widthMode: Int,
             widthSize: Int,
@@ -495,12 +687,6 @@ class OneHandStrip(
             return StripLayoutSpec(btnW = btnW, btnH = btnH, compact = compact)
         }
 
-        /**
-         * 根据水平拖动距离计算新的单手键盘宽度占比（%）。
-         *
-         * - 右手模式（侧栏在左、键盘在右）：向右拖放大侧栏 → 键盘变窄；向左拖 → 键盘变宽。
-         * - 左手模式（键盘在左、侧栏在右）：向右拖 → 键盘变宽；向左拖 → 键盘变窄。
-         */
         fun widthPercentFromDrag(
             startPercent: Int,
             deltaPx: Float,
@@ -518,7 +704,6 @@ class OneHandStrip(
             return clampWidthPercent((base + deltaPercent).roundToInt())
         }
 
-        /** 快捷面板开关：关着时打开到上次的那一侧（没用过 = 右手），开着时关掉 */
         fun toggled(current: String, lastSide: String): String =
             if (current == LEFT || current == RIGHT) OFF else if (lastSide == LEFT) LEFT else RIGHT
 

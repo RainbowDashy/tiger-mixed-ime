@@ -50,6 +50,35 @@ object SentenceEditorLayout {
         return top to bottom
     }
 
+    /** 单行 `42dp` 方案 A 顶栏排布策略（不拆 `20+22` 双行）：`expand` 在远拇指侧，瓦片与 `✓`/`×` 贴近拇指侧 */
+    data class CompactTileBarPlan(
+        val totalHeightDp: Float,
+        val tilesRightAligned: Boolean,
+        val controlsOnRight: Boolean,
+        val expandOnLeft: Boolean,
+    )
+
+    fun compactTileBarPlan(oneHandMode: String): CompactTileBarPlan = when (oneHandMode) {
+        OneHandStrip.RIGHT -> CompactTileBarPlan(
+            totalHeightDp = VerticalCandidateLayout.COMPACT_BAR_TOTAL_DP,
+            tilesRightAligned = true,
+            controlsOnRight = true,
+            expandOnLeft = true,
+        )
+        OneHandStrip.LEFT -> CompactTileBarPlan(
+            totalHeightDp = VerticalCandidateLayout.COMPACT_BAR_TOTAL_DP,
+            tilesRightAligned = false,
+            controlsOnRight = false,
+            expandOnLeft = false,
+        )
+        else -> CompactTileBarPlan(
+            totalHeightDp = VerticalCandidateLayout.COMPACT_BAR_TOTAL_DP,
+            tilesRightAligned = false,
+            controlsOnRight = true,
+            expandOnLeft = false,
+        )
+    }
+
     fun alignmentFor(oneHandMode: String): AlignmentPlan = when (oneHandMode) {
         OneHandStrip.RIGHT -> AlignmentPlan(
             tilesRightAligned = true,
@@ -183,6 +212,17 @@ class SentenceTileStripView(context: Context) : View(context) {
             invalidate()
         }
 
+    /** 单行 `42dp` 模式：瓦片底部绘细编码线（约 `8–9dp`），上方大汉字主区约 `26–28dp` */
+    var compactCodeLine: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            updateTextSizesForHeight(height)
+            recomputeLayout()
+            autoScrollToFocusOrTail()
+            invalidate()
+        }
+
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
 
@@ -228,6 +268,14 @@ class SentenceTileStripView(context: Context) : View(context) {
         textSize = 14.5f * density
         isFakeBoldText = true
     }
+    private val codeLinePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Palette.current.hint
+        textSize = 8f * density
+    }
+    private val pinnedCodeLinePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Palette.current.accentText
+        textSize = 8f * density
+    }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -251,9 +299,11 @@ class SentenceTileStripView(context: Context) : View(context) {
     private data class LaidOutTile(
         val segment: PreeditSegment,
         val label: String,
+        val codeLabel: String,
         val left: Float,
         val right: Float,
         val textWidth: Float,
+        val codeWidth: Float,
     )
 
     private val laidOut = mutableListOf<LaidOutTile>()
@@ -265,14 +315,40 @@ class SentenceTileStripView(context: Context) : View(context) {
     private var dragging = false
     private var pressedTileIdx = -1
 
+    fun applyTheme() {
+        val p = Palette.current
+        normalTextPaint.color = p.text
+        pinnedTextPaint.color = p.accentText
+        focusTextPaint.color = p.onAccent
+        editTextPaint.color = editTextColor
+        codeLinePaint.color = p.hint
+        pinnedCodeLinePaint.color = p.accentText
+        suspectUnderlinePaint.color = AmendUiPresenter.withAlpha(p.accent, 175)
+        invalidate()
+    }
+
     private fun updateTextSizesForHeight(h: Int) {
-        val effH = if (h > 0) h.toFloat() else 30f * density
-        val normalPx = (effH * 0.56f).coerceIn(11f * density, 16.5f * density)
-        val focusPx = (effH * 0.52f).coerceIn(10.5f * density, 15.5f * density)
-        normalTextPaint.textSize = normalPx
-        pinnedTextPaint.textSize = normalPx
-        focusTextPaint.textSize = focusPx
-        editTextPaint.textSize = focusPx
+        val effH = if (h > 0) h.toFloat() else (if (compactCodeLine) 42f else 30f) * density
+        if (compactCodeLine) {
+            val codeZoneH = (9f * density).coerceAtMost(effH * 0.28f)
+            val mainZoneH = (effH - codeZoneH).coerceAtLeast(16f * density)
+            val normalPx = (mainZoneH * 0.62f).coerceIn(13f * density, 18f * density)
+            val focusPx = (effH * 0.42f).coerceIn(12f * density, 16f * density)
+            val codePx = (codeZoneH * 0.86f).coerceIn(7f * density, 8.8f * density)
+            normalTextPaint.textSize = normalPx
+            pinnedTextPaint.textSize = normalPx
+            focusTextPaint.textSize = focusPx
+            editTextPaint.textSize = focusPx
+            codeLinePaint.textSize = codePx
+            pinnedCodeLinePaint.textSize = codePx
+        } else {
+            val normalPx = (effH * 0.56f).coerceIn(11f * density, 16.5f * density)
+            val focusPx = (effH * 0.52f).coerceIn(10.5f * density, 15.5f * density)
+            normalTextPaint.textSize = normalPx
+            pinnedTextPaint.textSize = normalPx
+            focusTextPaint.textSize = focusPx
+            editTextPaint.textSize = focusPx
+        }
         editTextPaint.color = editTextColor
     }
 
@@ -320,10 +396,17 @@ class SentenceTileStripView(context: Context) : View(context) {
             val isMagnifier =
                 seg.focusKind == PreeditFocusKind.SLOT_FOCUS ||
                     seg.focusKind == PreeditFocusKind.EDITING_RAW
+            val codeLabel = if (compactCodeLine && !isMagnifier && seg.display.isNotEmpty() && seg.display != label) {
+                seg.display
+            } else {
+                ""
+            }
+            val codePaint = if (seg.focusKind == PreeditFocusKind.PINNED) pinnedCodeLinePaint else codeLinePaint
+            val codeW = if (codeLabel.isNotEmpty()) codePaint.measureText(codeLabel) else 0f
             val pad = if (isMagnifier) magnifierPadH else tilePadH
             val minW = if (isMagnifier) minTileWidthPx * 1.45f else minTileWidthPx
-            val tileW = (textW + pad * 2f).coerceAtLeast(minW)
-            laidOut += LaidOutTile(seg, label, x, x + tileW, textW)
+            val tileW = (maxOf(textW, codeW) + pad * 2f).coerceAtLeast(minW)
+            laidOut += LaidOutTile(seg, label, codeLabel, x, x + tileW, textW, codeW)
             x += tileW + tileGap
         }
         contentWidth = (x - tileGap + edgePadH).coerceAtLeast(0f)
@@ -386,6 +469,11 @@ class SentenceTileStripView(context: Context) : View(context) {
             if (right < 0f || left > vw) return@forEachIndexed
             val seg = item.segment
             val paint = paintFor(seg)
+            val tileH = bottom - top
+            val tileW = right - left
+            val hasCodeLine = compactCodeLine && item.codeLabel.isNotEmpty()
+            val codeZoneH = if (hasCodeLine) (9f * density).coerceAtMost(tileH * 0.28f) else 0f
+            val mainBottom = bottom - codeZoneH
             tileRect.set(left, top, right, bottom)
 
             when (seg.focusKind) {
@@ -406,15 +494,15 @@ class SentenceTileStripView(context: Context) : View(context) {
                 PreeditFocusKind.PINNED -> {
                     fillPaint.color = Palette.current.accentSoft
                     canvas.drawRoundRect(tileRect, radius, radius, fillPaint)
-                    // Subtle accent check underline + corner dot
+                    // Subtle accent check underline sits above bottom code line in compact mode.
                     val barW = ((right - left) * 0.42f).coerceAtLeast(6f * density)
                     val barCx = (left + right) / 2f
                     fillPaint.color = Palette.current.accent
                     canvas.drawRoundRect(
                         barCx - barW / 2f,
-                        bottom - 2.2f * density,
+                        mainBottom - 2.2f * density,
                         barCx + barW / 2f,
-                        bottom - 0.6f * density,
+                        mainBottom - 0.6f * density,
                         density,
                         density,
                         fillPaint,
@@ -433,7 +521,7 @@ class SentenceTileStripView(context: Context) : View(context) {
                     strokePaint.color = AmendUiPresenter.withAlpha(Palette.current.border, 180)
                     canvas.drawRoundRect(tileRect, radius, radius, strokePaint)
                     if (seg.suspectLevel >= 1) {
-                        val underlineY = bottom - 1.5f * density
+                        val underlineY = if (hasCodeLine) mainBottom - 0.8f * density else bottom - 1.5f * density
                         canvas.drawLine(
                             left + 3f * density,
                             underlineY,
@@ -445,9 +533,20 @@ class SentenceTileStripView(context: Context) : View(context) {
                 }
             }
 
-            val baseline = (top + bottom) / 2f - (paint.ascent() + paint.descent()) / 2f
-            val textX = left + ((right - left) - item.textWidth) / 2f
-            canvas.drawText(item.label, textX, baseline, paint)
+            if (hasCodeLine) {
+                val mainBaseline = (top + mainBottom) / 2f - (paint.ascent() + paint.descent()) / 2f
+                val mainX = left + (tileW - item.textWidth) / 2f
+                canvas.drawText(item.label, mainX, mainBaseline, paint)
+
+                val cp = if (seg.focusKind == PreeditFocusKind.PINNED) pinnedCodeLinePaint else codeLinePaint
+                val codeBaseline = (mainBottom + bottom) / 2f - (cp.ascent() + cp.descent()) / 2f - 0.5f * density
+                val codeX = left + (tileW - item.codeWidth) / 2f
+                canvas.drawText(item.codeLabel, codeX, codeBaseline, cp)
+            } else {
+                val baseline = (top + bottom) / 2f - (paint.ascent() + paint.descent()) / 2f
+                val textX = left + (tileW - item.textWidth) / 2f
+                canvas.drawText(item.label, textX, baseline, paint)
+            }
         }
     }
 

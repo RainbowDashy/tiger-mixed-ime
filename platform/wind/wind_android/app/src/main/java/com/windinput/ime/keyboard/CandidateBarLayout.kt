@@ -39,11 +39,20 @@ object CandidateBarLayout {
      * 不同模式对应的条区两段高度（编码行 dp, 候选/工具栏行 dp）。
      *
      * 同一模式下高度恒定（工具栏、短词横排、长句竖排共用同一总高），切态不引起 IME 窗口高度跳动。
+     * - `oneHandVertical && !landscape`：方案 A 单行恒定 `0 + 42dp`（打字态/改字态统一单行大字瓦片）。
      * - `horizontal`：沿用原高度（19 + 38 = 57dp；inline 为 0 + 42dp）。
      * - `smart`：竖屏 17 + 52 = 69dp（2 行竖排每行 26dp）；横屏 16 + 44 = 60dp（每行 22dp）。
      * - `vertical`：竖屏 17 + 81 = 98dp（3 行竖排每行 27dp）；横屏 16 + 52 = 68dp（2 行每行 26dp）。
      */
-    fun barDims(mode: String, inlinePreedit: Boolean, landscape: Boolean): Pair<Float, Float> {
+    fun barDims(
+        mode: String,
+        inlinePreedit: Boolean,
+        landscape: Boolean,
+        oneHandVertical: Boolean = false,
+    ): Pair<Float, Float> {
+        if (oneHandVertical && !landscape) {
+            return 0f to VerticalCandidateLayout.COMPACT_BAR_TOTAL_DP
+        }
         return when (normalizeMode(mode)) {
             MODE_HORIZONTAL -> if (inlinePreedit) 0f to 42f else 19f to 38f
             MODE_VERTICAL -> when {

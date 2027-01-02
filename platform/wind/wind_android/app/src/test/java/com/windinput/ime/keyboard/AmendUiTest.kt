@@ -265,6 +265,27 @@ class AmendUiTest {
         assertTrue(off.normalChipOnRight)
     }
 
+    @Test
+    fun compactTileBarPlanUsesSingleLine42dpWithMirroredAlignment() {
+        val right = SentenceEditorLayout.compactTileBarPlan(OneHandStrip.RIGHT)
+        assertEquals(42f, right.totalHeightDp, 1e-4f)
+        assertTrue(right.tilesRightAligned)
+        assertTrue(right.controlsOnRight)
+        assertTrue(right.expandOnLeft)
+
+        val left = SentenceEditorLayout.compactTileBarPlan(OneHandStrip.LEFT)
+        assertEquals(42f, left.totalHeightDp, 1e-4f)
+        assertFalse(left.tilesRightAligned)
+        assertFalse(left.controlsOnRight)
+        assertFalse(left.expandOnLeft)
+
+        val off = SentenceEditorLayout.compactTileBarPlan(OneHandStrip.OFF)
+        assertEquals(42f, off.totalHeightDp, 1e-4f)
+        assertFalse(off.tilesRightAligned)
+        assertTrue(off.controlsOnRight)
+        assertFalse(off.expandOnLeft)
+    }
+
     // ── SentenceEditorController (dockedEditorStrip lifecycle) ──
 
     @Test
