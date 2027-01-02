@@ -1,5 +1,7 @@
 package com.windinput.ime.keyboard
 
+import com.windinput.ime.service.EditorFieldScene
+
 /**
  * 在 TOML 布局之上按设置做的两处改写（纯函数，JVM 单测直接跑）：
  * 字母层底行的逗号 / 句号 / 符号键怎么排，和九宫数字页作默认时两页之间的切换键。
@@ -86,4 +88,104 @@ object LayoutTweaks {
     private fun numberToggle(row: List<KeyDef>): List<KeyDef> = row.map {
         if (it.action == KeyAction.SymbolPage) it.copy(label = "123", action = KeyAction.NumberPad) else it
     }
+
+    /**
+     * 按输入框场景（网址 / 邮箱）覆写字母层底行的标点键（支持 QWERTY split / merged_punct 与 Hex，
+     * 兼容左手镜像前后调用）。覆写后的点按与长按项均使用 [KeyAction.Commit] + [KeyDef.longPressItems]，
+     * 确保即使手动切回中文，点按 `/`、`@`、`.`、`.com` 等仍始终输出半角 ASCII。
+     */
+    fun applyFieldScene(
+        rows: List<List<KeyDef>>,
+        layer: KeyboardLayer,
+        scene: EditorFieldScene,
+        isHex: Boolean,
+    ): List<List<KeyDef>> {
+        if (layer != KeyboardLayer.LETTERS || scene == EditorFieldScene.NORMAL || rows.isEmpty()) {
+            return rows
+        }
+        return rows.mapIndexed { i, row ->
+            if (i == rows.lastIndex) fieldSceneBottomRow(row, scene, isHex) else row
+        }
+    }
+
+    private fun fieldSceneBottomRow(
+        row: List<KeyDef>,
+        scene: EditorFieldScene,
+        isHex: Boolean,
+    ): List<KeyDef> = row.map { key ->
+        val isMerged = key.id == "merged_punct"
+        val isComma = !isMerged && (key.id == "comma" || (key.action as? KeyAction.Text)?.char == ',')
+        val isPeriod = !isMerged && (key.id == "period" || (key.action as? KeyAction.Text)?.char == '.')
+        when (scene) {
+            EditorFieldScene.NORMAL -> key
+            EditorFieldScene.URI -> when {
+                isMerged -> key.overrideCommit(
+                    tap = ".",
+                    swipeUp = '/',
+                    items = listOf(".", "/", ".com", ".cn", ".org", ".net", ":", "?"),
+                )
+                isComma && isHex -> key.overrideCommit(
+                    tap = "/",
+                    swipeUp = ':',
+                    items = listOf("/", ":", "?", "&", "=", "-", "_"),
+                )
+                isComma -> key.overrideCommit(
+                    tap = "/",
+                    swipeUp = null,
+                    items = listOf("/", ":", "?", "&", "=", "-", "_"),
+                )
+                isPeriod && isHex -> key.overrideCommit(
+                    tap = ".",
+                    swipeUp = '?',
+                    items = listOf(".", ".com", ".cn", ".org", ".net", ".io"),
+                )
+                isPeriod -> key.overrideCommit(
+                    tap = ".",
+                    swipeUp = null,
+                    items = listOf(".", ".com", ".cn", ".org", ".net", ".io", "/"),
+                )
+                else -> key
+            }
+            EditorFieldScene.EMAIL -> when {
+                isMerged -> key.overrideCommit(
+                    tap = "@",
+                    swipeUp = '.',
+                    items = listOf("@", ".", ".com", ".cn", "_", "-"),
+                )
+                isComma && isHex -> key.overrideCommit(
+                    tap = "@",
+                    swipeUp = '_',
+                    items = listOf("@", "_", "-", "+", ","),
+                )
+                isComma -> key.overrideCommit(
+                    tap = "@",
+                    swipeUp = null,
+                    items = listOf("@", "_", "-", ".", "+"),
+                )
+                isPeriod && isHex -> key.overrideCommit(
+                    tap = ".",
+                    swipeUp = '-',
+                    items = listOf(".", ".com", ".cn", ".net", ".org", "@gmail.com", "@qq.com"),
+                )
+                isPeriod -> key.overrideCommit(
+                    tap = ".",
+                    swipeUp = null,
+                    items = listOf(".", ".com", ".cn", ".net", ".org", "@qq.com", "@gmail.com", "@163.com"),
+                )
+                else -> key
+            }
+        }
+    }
+
+    private fun KeyDef.overrideCommit(tap: String, swipeUp: Char?, items: List<String>): KeyDef = copy(
+        label = tap,
+        action = KeyAction.Commit(tap),
+        swipeUp = swipeUp,
+        longPress = "",
+        longPressInitial = 0,
+        enText = null,
+        enSwipeUp = null,
+        upFunc = null,
+        longPressItems = items,
+    )
 }

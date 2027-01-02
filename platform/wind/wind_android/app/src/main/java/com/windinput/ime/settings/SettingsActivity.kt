@@ -643,9 +643,18 @@ private fun KeyboardPage(
         ToggleLine("上滑输入副字符", null, bool("ui.android.gesture_swipe_symbols", true)) {
             onPut("ui.android.gesture_swipe_symbols", it)
         }
-        ToggleLine("空格横滑移光标", null, bool("ui.android.gesture_space_cursor", true)) {
+        val spaceCursorOn = bool("ui.android.gesture_space_cursor", true)
+        val hexCursorOn = bool("ui.android.hex_layout", false) &&
+            str(HexLrGesture.CONFIG_KEY, HexLrGesture.CURSOR.configValue) == HexLrGesture.CURSOR.configValue
+        ToggleLine("空格横滑移光标", null, spaceCursorOn) {
             onPut("ui.android.gesture_space_cursor", it)
         }
+        DropdownRow(
+            title = "空格移光标灵敏度",
+            options = listOf("fine" to "精细", "standard" to "标准", "fast" to "快速"),
+            value = str("ui.android.cursor_sensitivity", "standard"),
+            enabled = spaceCursorOn || hexCursorOn,
+        ) { onPut("ui.android.cursor_sensitivity", it) }
         DropdownRow(
             title = "蜂巢左右直滑",
             options = listOf(
@@ -678,7 +687,7 @@ private fun KeyboardPage(
         SliderRow("长按判定时长", null, int("ui.android.long_press_delay", 300), 180, 600, 20, "ms") {
             onPut("ui.android.long_press_delay", it)
         }
-        ToggleLine("按键预览气泡", null, bool("ui.android.key_preview", false)) {
+        ToggleLine("按键预览气泡", null, bool("ui.android.key_preview", true)) {
             onPut("ui.android.key_preview", it)
         }
         ToggleLine("触屏分号进快捷输入", null, bool("ui.android.touch_quick_input", false)) {
@@ -689,7 +698,30 @@ private fun KeyboardPage(
             onPut("ui.android.haptic", it)
             KeyHaptics.preview(context, view)
         }
-        SliderRow("振动强度", null, int("ui.android.haptic_strength", KeyHaptics.DEFAULT_STRENGTH), 5, 100, 5, "%", enabled = hapticOn) {
+        val hapticStyle = str("ui.android.haptic_style", KeyHaptics.HapticStyle.CRISP.id)
+        DropdownRow(
+            title = "触感风格",
+            options = listOf(
+                KeyHaptics.HapticStyle.CRISP.id to "清脆",
+                KeyHaptics.HapticStyle.SOFT.id to "柔和",
+                KeyHaptics.HapticStyle.SYSTEM.id to "跟随系统",
+            ),
+            value = hapticStyle,
+            enabled = hapticOn,
+        ) {
+            onPut("ui.android.haptic_style", it)
+            KeyHaptics.preview(context, view)
+        }
+        SliderRow(
+            "振动强度",
+            null,
+            int("ui.android.haptic_strength", KeyHaptics.DEFAULT_STRENGTH),
+            5,
+            100,
+            5,
+            "%",
+            enabled = hapticOn && hapticStyle != KeyHaptics.HapticStyle.SYSTEM.id,
+        ) {
             onPut("ui.android.haptic_strength", it)
             KeyHaptics.preview(context, view)
         }

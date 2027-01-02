@@ -1,17 +1,20 @@
 package com.windinput.ime.keyboard
 
 import android.graphics.RectF
-import android.util.Log
 import android.graphics.drawable.GradientDrawable
+import android.util.Log
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
+import kotlin.math.ceil
 
 /**
- * 按键气泡：按下预览（单字符放大）、长按多字符选择（横移换焦点，抬手上屏）、
+ * 按键气泡：长按多字符/词组选择（横移换焦点，抬手上屏）、
  * 功能键长按的竖排菜单、上滑副字符的一体式气泡。
+ * （按下预览已迁移至 [InputRootView] 根层自绘，此处不再维护逐键预览弹窗。）
  * PopupWindow 关闭裁剪以便伸出 IME 窗口顶部（fcitx5 PopupComponent 同思路）。
  */
 class KeyPopupManager(private val anchor: View) {
@@ -33,35 +36,19 @@ class KeyPopupManager(private val anchor: View) {
 
         /** 气泡外圈圆角（dp）；选中项底的圆角 = 它减去留白，两道圆弧同心 */
         const val BUBBLE_RADIUS_DP = 14f
-    }
 
-    // ── 预览气泡 ─────────────────────────────────────────────────
-    private var preview: PopupWindow? = null
-    private var previewLabel: TextView? = null
-
-    fun showPreview(keyRect: RectF, label: String) {
-        dismissPreview()
-        val w = (52 * density).toInt()
-        val h = (56 * density).toInt()
-        val tv = bubbleText(label, 26f)
-        previewLabel = tv
-        val pos = positionAbove(keyRect, w, h)
-        preview = popupWindow(tv, w, h).also {
-            it.showAtLocation(anchor, Gravity.NO_GRAVITY, pos[0], pos[1])
-        }
-    }
-
-    fun dismissPreview() {
-        preview?.dismiss()
-        preview = null
-        previewLabel = null
+        /** 长按候选格最小宽度与水平内边距（dp） */
+        const val POPUP_CELL_MIN_W_DP = 44f
+        const val POPUP_CELL_PAD_H_DP = 10f
+        const val POPUP_CELL_MIN_TEXT_DP = 10.5f
     }
 
     // ── 长按选择气泡 ─────────────────────────────────────────────
     private var popup: PopupWindow? = null
     private var popupItems: List<TextView> = emptyList()
+    private var popupItemLefts: IntArray = IntArray(0)
+    private var popupItemRights: IntArray = IntArray(0)
     private var popupLeft = 0
-    private var itemWidthPx = 0
     private var selectedIndex = 0
     private var popupInitial = 0
     private var popupAnchorX = 0f
@@ -73,33 +60,83 @@ class KeyPopupManager(private val anchor: View) {
 
     val isPopupShown: Boolean get() = popup != null
 
-    /** [initial] 非 0 时气泡把该项摆在键中心正上方，选中也按手指相对键中心的横移算（边缘键被挤偏也不乱跳） */
-    fun showPopup(keyRect: RectF, chars: List<String>, initial: Int = 0) {
+    /**
+     * 长按横排选择气泡：同时兼容单字符与多字符项（如 `.com`、`@gmail.com`、`……`、`——`）。
+     * 每格最小宽 `44dp` + 水平内边距 `10dp` 自适应宽度、单行不折行；字号一律用 `dp` 防止系统大字溢出。
+     * [initial] 非 0 时气泡把该项摆在键中心正上方，选中也按手指相对键中心的横移算（边缘键被挤偏也不乱跳）。
+     */
+    fun showPopup(keyRect: RectF, items: List<String>, initial: Int = 0) {
         dismissAll()
-        if (chars.isEmpty()) return
+        if (items.isEmpty()) return
         val h = (52 * density).toInt()
         val inset = (BUBBLE_INSET_DP * density).toInt()
-        // 项多（九宫格 7 / 9 键：PQRS 7 pqrs）时整条不能宽过键盘，否则下面夹位置的区间为空。
-        // 每格收窄到放得下为止
-        itemWidthPx = minOf((44 * density).toInt(), (anchor.width - 2 * inset) / chars.size).coerceAtLeast(1)
-        val w = itemWidthPx * chars.size + 2 * inset
+        val minCellW = (POPUP_CELL_MIN_W_DP * density).toInt()
+        val padH = (POPUP_CELL_PAD_H_DP * density).toInt()
+        val maxContentW = (anchor.width - 2 * inset).coerceAtLeast(1)
+
+        val baseTextSizes = FloatArray(items.size) { i -> popupItemTextSizeDp(items[i]) }
+        val views = items.mapIndexed { i, label ->
+            bubbleText(label, baseTextSizes[i]).apply {
+                background = null
+                maxLines = 1
+                isSingleLine = true
+                setPadding(padH, 0, padH, 0)
+            }
+        }
+        val rawWidths = IntArray(views.size) { i ->
+            maxOf(minCellW, ceil(views[i].paint.measureText(items[i])).toInt() + 2 * padH)
+        }
+        val rawTotal = rawWidths.sum()
+        val widths = if (rawTotal <= maxContentW || rawTotal <= 0) {
+            rawWidths
+        } else {
+            val scale = maxContentW.toFloat() / rawTotal.toFloat()
+            val scaled = IntArray(rawWidths.size) { i -> (rawWidths[i] * scale).toInt().coerceAtLeast(1) }
+            var diff = scaled.sum() - maxContentW
+            while (diff > 0) {
+                val widest = scaled.indices.maxByOrNull { scaled[it] } ?: break
+                if (scaled[widest] <= 1) break
+                scaled[widest]--
+                diff--
+            }
+            val scaledPad = (padH * scale).toInt().coerceAtLeast(0)
+            for (i in views.indices) {
+                val tv = views[i]
+                tv.setPadding(scaledPad, 0, scaledPad, 0)
+                tv.setTextSize(
+                    TypedValue.COMPLEX_UNIT_DIP,
+                    (baseTextSizes[i] * scale).coerceAtLeast(POPUP_CELL_MIN_TEXT_DP),
+                )
+            }
+            scaled
+        }
+
+        val itemLefts = IntArray(widths.size)
+        val itemRights = IntArray(widths.size)
         val row = LinearLayout(anchor.context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(inset, inset, inset, inset)
         }
-        popupItems = chars.map { ch ->
-            bubbleText(ch, 22f).also {
-                it.background = null
-                row.addView(it, LinearLayout.LayoutParams(itemWidthPx, h))
-            }
+        var cursor = 0
+        for (i in views.indices) {
+            itemLefts[i] = cursor
+            cursor += widths[i]
+            itemRights[i] = cursor
+            row.addView(views[i], LinearLayout.LayoutParams(widths[i], h))
         }
         row.background = bubbleBackground()
+
+        val w = cursor + 2 * inset
+        popupItems = views
+        popupItemLefts = itemLefts
+        popupItemRights = itemRights
         val pos = positionAbove(keyRect, w, h + 2 * inset)
-        val start = initial.coerceIn(0, chars.size - 1)
+        val start = initial.coerceIn(0, items.size - 1)
         if (start != 0) {
             val loc = IntArray(2)
             anchor.getLocationInWindow(loc)
-            val want = (loc[0] + keyRect.centerX() - inset - itemWidthPx * (start + 0.5f)).toInt()
+            val startCenter = (itemLefts[start] + itemRights[start]) * 0.5f
+            val want = (loc[0] + keyRect.centerX() - inset - startCenter).toInt()
             pos[0] = want.coerceIn(loc[0], maxOf(loc[0], loc[0] + anchor.width - w))
             // q / p 一类边缘键：气泡被屏幕夹偏，不再对着键中心，改按各格的真实位置命中，
             // 否则够不着靠边那一侧的选项
@@ -115,6 +152,23 @@ class KeyPopupManager(private val anchor: View) {
         popup = popupWindow(row, w, h + 2 * inset).also {
             it.showAtLocation(anchor, Gravity.NO_GRAVITY, pos[0], pos[1])
         }
+    }
+
+    private fun popupItemTextSizeDp(label: String): Float {
+        val count = label.codePointCount(0, label.length)
+        return when {
+            count <= 1 -> 22f
+            count == 2 -> 18f
+            else -> 16f
+        }
+    }
+
+    private fun itemIndexAt(localX: Float): Int {
+        if (popupItemRights.isEmpty()) return 0
+        for (i in popupItemRights.indices) {
+            if (localX < popupItemRights[i]) return i
+        }
+        return popupItemRights.lastIndex
     }
 
     /**
@@ -202,15 +256,15 @@ class KeyPopupManager(private val anchor: View) {
                 popupMoved = true
                 val loc = IntArray(2)
                 anchor.getLocationInWindow(loc)
-                ((x + loc[0] - popupLeft) / itemWidthPx).toInt().coerceIn(0, popupItems.size - 1)
+                itemIndexAt(x + loc[0] - popupLeft)
             }
         } else if (popupInitial != 0) {
-            (popupInitial + Math.floorDiv((x - popupAnchorX + itemWidthPx / 2f).toInt(), itemWidthPx))
-                .coerceIn(0, popupItems.size - 1)
+            val startCenter = (popupItemLefts[popupInitial] + popupItemRights[popupInitial]) * 0.5f
+            itemIndexAt(startCenter + (x - popupAnchorX))
         } else {
             val loc = IntArray(2)
             anchor.getLocationInWindow(loc)
-            ((x + loc[0] - popupLeft) / itemWidthPx).toInt().coerceIn(0, popupItems.size - 1)
+            itemIndexAt(x + loc[0] - popupLeft)
         }
         highlight()
     }
@@ -223,6 +277,8 @@ class KeyPopupManager(private val anchor: View) {
         popup?.dismiss()
         popup = null
         popupItems = emptyList()
+        popupItemLefts = IntArray(0)
+        popupItemRights = IntArray(0)
         menuRowH = 0
         popupInitial = 0
         popupClamped = false
@@ -282,7 +338,7 @@ class KeyPopupManager(private val anchor: View) {
         val p = Palette.current
         swipeTop?.apply {
             setTextColor(if (armed) p.accentText else p.popupText)
-            textSize = if (armed) 30f else 24f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (armed) 30f else 24f)
             typeface = if (armed) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
         }
     }
@@ -294,7 +350,6 @@ class KeyPopupManager(private val anchor: View) {
     }
 
     fun dismissAll() {
-        dismissPreview()
         dismissPopup()
         dismissSwipeBubble()
     }
@@ -335,10 +390,10 @@ class KeyPopupManager(private val anchor: View) {
             isTouchable = false
         }
 
-    private fun bubbleText(label: String, size: Float): TextView =
+    private fun bubbleText(label: String, sizeDp: Float): TextView =
         TextView(anchor.context).apply {
             text = label
-            textSize = size
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
             gravity = Gravity.CENTER
             setTextColor(Palette.current.popupText)
             background = bubbleBackground()

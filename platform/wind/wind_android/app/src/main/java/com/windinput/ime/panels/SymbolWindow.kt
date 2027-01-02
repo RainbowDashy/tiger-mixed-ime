@@ -61,7 +61,8 @@ class SymbolWindow(
 
     private companion object {
         const val COLUMNS = 10
-        const val GRID_ROWS = 3
+        const val NARROW_COLUMNS = 7
+        const val NARROW_WIDTH_DP = 280f
         const val COMMON_LABEL = "常用"
 
         /**
@@ -77,6 +78,7 @@ class SymbolWindow(
     override val keepsBar: Boolean get() = true
 
     private val categories by lazy(categoriesProvider)
+    private var rootView: View? = null
     private var tabsRow: LinearLayout? = null
     private var grid: RecyclerView? = null
     private var scrollThumb: ScrollThumb? = null
@@ -104,34 +106,60 @@ class SymbolWindow(
                 PanelScaffold.keyboardHeightPx(context),
             )
         }
+        rootView = root
 
+        val initialSpan = spanCountForWidth(context.resources.displayMetrics.widthPixels, density)
+        val gridLayoutManager = GridLayoutManager(context, initialSpan)
         grid = RecyclerView(context).apply {
-            layoutManager = GridLayoutManager(context, COLUMNS)
+            layoutManager = gridLayoutManager
             adapter = this@SymbolWindow.adapter
             // 脚本按 content-desc 找到符号区（格子本身是 TextView，文字即符号）
             contentDescription = "symbol-grid"
             scrollThumb = ScrollThumb(this)
+            addOnLayoutChangeListener { view, left, _, right, _, _, _, _, _ ->
+                val widthPx = right - left
+                if (widthPx > 0) {
+                    val target = spanCountForWidth(widthPx, density)
+                    if (gridLayoutManager.spanCount != target) {
+                        view.post {
+                            if (gridLayoutManager.spanCount != target) {
+                                gridLayoutManager.spanCount = target
+                            }
+                        }
+                    }
+                }
+            }
         }
-        root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight * GRID_ROWS))
+        root.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val bottom = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         // 底行宽度按主键盘底行的权重（总权重 10）：「返回」占「符号」键的位置和宽度（1.35），
-        // ⌫ 与「换行」同宽（1.4），锁定键一个字母键宽。点进来、点回去手指不用挪
-        val unit = (context.resources.displayMetrics.widthPixels -
-            2 * (KeyboardDimens.EDGE_PAD_DP * density).toInt()) / 10f
+        // ⌫ 与「换行」同宽（1.4），锁定键一个字母键宽。点进来、点回去手指不用挪；
+        // 按实际容器宽度动态计算并限制窄宽（如 60% 单手）下的固定键总占比，避免挤压中间分类 tab。
+        val edge = (KeyboardDimens.EDGE_PAD_DP * density).toInt()
+        val maxUnitPx = 44f * density
+        fun computeUnit(containerWidthPx: Int): Float {
+            if (containerWidthPx <= 0) return 0f
+            val totalFactor = 1.35f + 1.0f + 1.4f
+            return minOf(
+                containerWidthPx / 10f,
+                maxUnitPx,
+                (containerWidthPx * 0.55f) / totalFactor,
+            )
+        }
+        val initialUnit = computeUnit(context.resources.displayMetrics.widthPixels - 2 * edge)
 
-        bottom.addView(
-            keyCell(context, "返回", palette.keySpecial, palette.text).apply {
-                // 功能键底色（与主键盘「符号」「123」同色），矢量返回箭头与面板左上角的返回同一个图标
-                GlyphDrawable.apply(this, PanelIcon.Glyph.BACK, palette.text)
-                contentDescription = "symbol-back"
-                setOnClickListener {
-                    KeyHaptics.tap(it)
-                    listener.onSymbolBack()
-                }
-            },
-            LinearLayout.LayoutParams((unit * 1.35f).toInt(), rowHeight),
-        )
+        val backCell = keyCell(context, "返回", palette.keySpecial, palette.text).apply {
+            // 功能键底色（与主键盘「符号」「123」同色），矢量返回箭头与面板左上角的返回同一个图标
+            GlyphDrawable.apply(this, PanelIcon.Glyph.BACK, palette.text)
+            contentDescription = "symbol-back"
+            setOnClickListener {
+                KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY)
+                listener.onSymbolBack()
+            }
+        }
+        val backLp = LinearLayout.LayoutParams((initialUnit * 1.35f).toInt(), rowHeight)
+        bottom.addView(backCell, backLp)
 
         val tabs = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -169,28 +197,62 @@ class SymbolWindow(
         locked = listener.isSymbolLocked()
         paintLock()
         lockCell.setOnClickListener {
-            KeyHaptics.tap(it)
+            KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY)
             locked = !locked
             listener.onSymbolLockChanged(locked)
             paintLock()
         }
-        bottom.addView(lockCell, LinearLayout.LayoutParams(unit.toInt(), rowHeight))
+        val lockLp = LinearLayout.LayoutParams(initialUnit.toInt(), rowHeight)
+        bottom.addView(lockCell, lockLp)
 
-        bottom.addView(
-            keyCell(context, "⌫", palette.keySpecial, palette.text).apply {
-                contentDescription = "symbol-backspace"
-                KeyIcons.applyBackspace(this, palette.text)
-                val gesture = listener.symbolBackspaceGesture()
-                BackspaceGesture(gesture, gesture::longPressDelayMs, feedback = { KeyHaptics.tap(this) })
-                    .attach(this)
-            },
-            LinearLayout.LayoutParams((unit * 1.4f).toInt(), rowHeight),
-        )
+        val backspaceCell = keyCell(context, "⌫", palette.keySpecial, palette.text).apply {
+            contentDescription = "symbol-backspace"
+            KeyIcons.applyBackspace(this, palette.text)
+            val gesture = listener.symbolBackspaceGesture()
+            BackspaceGesture(gesture, gesture::longPressDelayMs, feedback = { KeyHaptics.tap(this, KeyHaptics.FeedbackKind.TICK) })
+                .attach(this)
+        }
+        val backspaceLp = LinearLayout.LayoutParams((initialUnit * 1.4f).toInt(), rowHeight)
+        bottom.addView(backspaceCell, backspaceLp)
+
+        bottom.addOnLayoutChangeListener { view, left, _, right, _, _, _, _, _ ->
+            val widthPx = right - left
+            if (widthPx > 0) {
+                val u = computeUnit(widthPx)
+                if (backLp.width != (u * 1.35f).toInt() || lockLp.width != u.toInt() || backspaceLp.width != (u * 1.4f).toInt()) {
+                    view.post {
+                        val latestW = view.width
+                        if (latestW <= 0) return@post
+                        val lu = computeUnit(latestW)
+                        val targetBackW = (lu * 1.35f).toInt()
+                        val targetLockW = lu.toInt()
+                        val targetBsW = (lu * 1.4f).toInt()
+                        if (backLp.width != targetBackW || lockLp.width != targetLockW || backspaceLp.width != targetBsW) {
+                            backLp.width = targetBackW
+                            lockLp.width = targetLockW
+                            backspaceLp.width = targetBsW
+                            backCell.layoutParams = backLp
+                            lockCell.layoutParams = lockLp
+                            backspaceCell.layoutParams = backspaceLp
+                        }
+                    }
+                }
+            }
+        }
         root.addView(bottom, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowHeight))
         return root
     }
 
     override fun onAttached() {
+        rootView?.let { root ->
+            val targetHeight = PanelScaffold.keyboardHeightPx(root.context)
+            val lp = root.layoutParams
+            if (lp != null && lp.height != targetHeight) {
+                lp.height = targetHeight
+                root.layoutParams = lp
+                root.requestLayout()
+            }
+        }
         selectTab(0)
         listener.onSymbolPageShown(true)
     }
@@ -198,6 +260,9 @@ class SymbolWindow(
     override fun onDetached() {
         listener.onSymbolPageShown(false)
     }
+
+    private fun spanCountForWidth(widthPx: Int, density: Float): Int =
+        if (density > 0f && widthPx / density < NARROW_WIDTH_DP) NARROW_COLUMNS else COLUMNS
 
     private fun commonSymbols(): List<String> = COMMON_DEFAULTS
 

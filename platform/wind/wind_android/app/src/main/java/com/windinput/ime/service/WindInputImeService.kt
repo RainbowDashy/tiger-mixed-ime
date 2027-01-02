@@ -99,6 +99,22 @@ class WindInputImeService :
     /** 密码等敏感场景：绕过会话直输 */
     private var directInput = false
 
+    /** 按键预览气泡用户开关（设置项 ui.android.key_preview，默认开启） */
+    private var keyPreviewSetting = true
+
+    /** 30s 剪贴板建议胶囊状态追踪器与当前展示签名 */
+    private val clipboardTracker = ClipboardSuggestionTracker()
+    private var activeClipboardSignature: String? = null
+
+    /** 网址 / 邮箱场景自动适配状态机、当前输入框场景与切英文前记住的中文方案 ID */
+    private val editorSceneState = EditorSceneStateMachine()
+    private var currentFieldScene: EditorFieldScene = EditorFieldScene.NORMAL
+    private var sceneSavedChineseSchemaId: String? = null
+
+    /** 光标移位触边震动防抖（首次触边轻震，换方向或重新起手后重置） */
+    private var cursorBoundaryHit = false
+    private var lastCursorBoundaryDir = 0
+
     /** 引擎侧是否有未上屏的编码（来自候选帧的 preedit 非空） */
     private var composing = false
 
@@ -268,6 +284,9 @@ class WindInputImeService :
                 refreshPanguSpacing()
                 refreshDeveloperPack()
                 refreshSchemaKeys()
+                if (currentInputConnection != null && !directInput && isInputViewShown) {
+                    applyEditorSceneLanguage()
+                }
                 maybePrewarmGlide()
                 if (isInputViewShown) maybeShowFirstRunPicker()
             },
@@ -422,18 +441,30 @@ class WindInputImeService :
                 val leftHand = oneHandMode() == OneHandStrip.LEFT
                 when {
                     hexActive && layer == KeyboardLayer.LETTERS -> {
-                        val base = layoutRepository.hexRows()
+                        val base = LayoutTweaks.applyFieldScene(
+                            layoutRepository.hexRows(),
+                            layer,
+                            currentFieldScene,
+                            isHex = true,
+                        )
                         if (leftHand) HexGeometry.mirrorRowsForLeftHand(base) else base
                     }
                     hexActive && layer == KeyboardLayer.NUMBER -> {
                         val base = layoutRepository.hexNumberRows()
                         if (leftHand) HexGeometry.mirrorRowsForLeftHand(base) else base
                     }
-                    else -> LayoutTweaks.apply(
-                        layoutRepository.rows(layer), layer,
-                        bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
-                        numberPage = LayoutTweaks.NUMBER_PAD9,
-                    )
+                    hexActive && layer == KeyboardLayer.SYMBOLS -> {
+                        val base = layoutRepository.hexSymbolsRows()
+                        if (leftHand) HexGeometry.mirrorRowsForLeftHand(base) else base
+                    }
+                    else -> {
+                        val tweaked = LayoutTweaks.apply(
+                            layoutRepository.rows(layer), layer,
+                            bottomRow = userConfig.getString("ui.android.bottom_row", LayoutTweaks.BOTTOM_SPLIT),
+                            numberPage = LayoutTweaks.NUMBER_PAD9,
+                        )
+                        LayoutTweaks.applyFieldScene(tweaked, layer, currentFieldScene, isHex = false)
+                    }
                 }
             },
         )
@@ -447,6 +478,10 @@ class WindInputImeService :
         windowManager = InputWindowManager(panelContainer, keyboardWindow!!).also {
             it.onWindowChanged = { window ->
                 val keyboardMode = window === keyboardWindow
+                if (!keyboardMode) {
+                    keyboardWindow?.keyboardView?.cancelTransientUi()
+                    inputRoot?.cancelKeyPreview()
+                }
                 bar.visibility =
                     if (keyboardMode || window.keepsBar) View.VISIBLE else View.GONE
                 bar.setExpanded(window === expandedCandidatesWindow)
@@ -454,6 +489,13 @@ class WindInputImeService :
             it.attachInitial()
         }
         keyboardWindow?.keyboardView?.let { kv ->
+            kv.onShowKeyPreview = root::showKeyPreview
+            kv.onReleaseKeyPreview = root::releaseKeyPreview
+            kv.onCancelKeyPreview = root::cancelKeyPreview
+            kv.onCursorGestureStart = {
+                cursorBoundaryHit = false
+                lastCursorBoundaryDir = 0
+            }
             val mode = oneHandMode()
             val sideGapPx = (userConfig.getInt("ui.android.keyboard_side_gap", 0) * resources.displayMetrics.density).toInt()
             kv.oneHandFullWidthPx = if (mode == OneHandStrip.LEFT || mode == OneHandStrip.RIGHT) {
@@ -776,6 +818,9 @@ class WindInputImeService :
         ) {
             UiTrace.add(UiTrace.REBUILD, "输入视图按设置/配色变化重建")
             setInputView(onCreateInputView())
+        } else {
+            inputRoot?.applyKeyPreviewTheme()
+            barView?.applyTheme()
         }
         session.candidateComments = userConfig.getBoolean("ui.android.candidate_comment", true)
         applyOneHand() // 设置页改了单手模式：弹键盘时按新配置摆
@@ -784,13 +829,17 @@ class WindInputImeService :
         KeyHaptics.warmUp()
         backspaceSwipeOn = userConfig.getBoolean("ui.android.gesture_backspace_select", true)
         longPressDelayMs = userConfig.getInt("ui.android.long_press_delay", 300)
+        keyPreviewSetting = userConfig.getBoolean("ui.android.key_preview", true)
         glideTypingEnabled = userConfig.getBoolean(KEY_GLIDE_TYPING, true)
         chineseGlideEnabled = userConfig.getBoolean(KEY_CHINESE_GLIDE_TYPING, true)
+        cursorBoundaryHit = false
+        lastCursorBoundaryDir = 0
         keyboardWindow?.keyboardView?.apply {
             soundEnabled = userConfig.getBoolean("ui.android.sound", false)
-            previewEnabled = userConfig.getBoolean("ui.android.key_preview", false)
+            previewEnabled = keyPreviewSetting && !directInput
             longPressDelayMs = this@WindInputImeService.longPressDelayMs
             spaceSwipeEnabled = userConfig.getBoolean("ui.android.gesture_space_cursor", true)
+            setCursorStepDp(cursorStepDpFromConfig(userConfig.getString("ui.android.cursor_sensitivity", "standard")))
             spaceLongPressEnabled = userConfig.getString("ui.android.space_long_press", "none") != "none"
             backspaceSwipeEnabled = backspaceSwipeOn
             swipeSymbolsEnabled = userConfig.getBoolean("ui.android.gesture_swipe_symbols", true)
@@ -828,6 +877,7 @@ class WindInputImeService :
         syncHexRuntimeState(forceRefresh = true)
         loadTouchCalibration()
         maybePrewarmGlide()
+        maybeShowClipboardSuggestion()
         maybeShowFirstRunPicker()
     }
 
@@ -991,6 +1041,12 @@ class WindInputImeService :
      */
     override fun onFinishInputView(finishingInput: Boolean) {
         activeDragWidthPercent = null
+        keyboardWindow?.keyboardView?.cancelTransientUi()
+        inputRoot?.cancelKeyPreview()
+        barView?.dismissClipboardSuggestion()
+        activeClipboardSignature = null
+        cursorBoundaryHit = false
+        lastCursorBoundaryDir = 0
         candidateMenu?.dismiss()
         schemaPicker?.dismiss()
         discardCalibrationPending()
@@ -1103,12 +1159,19 @@ class WindInputImeService :
     }
 
     override fun onFinishInput() {
+        barView?.dismissClipboardSuggestion()
+        activeClipboardSignature = null
         consumedHardKeys.clear()
+        keyboardWindow?.keyboardView?.cancelTransientUi()
+        inputRoot?.cancelKeyPreview()
+        cursorBoundaryHit = false
+        lastCursorBoundaryDir = 0
         clearGlideState(cancelCommits = true)
         englishSpaceFsm.onCursorMovedOrReset()
         resetEnglishCursorTracking()
         currentAmendUi = AmendUiState.NONE
         setSlotFocusState(false)
+        currentFieldScene = EditorFieldScene.NORMAL
         keyboardWindow?.keyboardView?.let { kv ->
             kv.nextKeyLegalMask = 0
             kv.hexOddTailBrake = false
@@ -1120,17 +1183,48 @@ class WindInputImeService :
         super.onFinishInput()
     }
 
-    private fun isPasswordField(info: EditorInfo?): Boolean {
-        val inputType = info?.inputType ?: 0
-        return (inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
-            (inputType and InputType.TYPE_MASK_VARIATION) in setOf(
-                InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            )
+    private fun isPasswordField(info: EditorInfo?): Boolean =
+        isPasswordInputType(info?.inputType ?: 0)
+
+    private fun cursorStepDpFromConfig(value: String?): Float = when (value) {
+        "fine" -> 16f
+        "fast" -> 8f
+        else -> 12f
     }
 
-    /** EditorInfo 场景感知：密码框直输、数字/电话框初始切符号层 */
+    /** 场景自动切换中英：不改写用户的持久化方案设置。 */
+    private fun switchLanguageForScene(toEnglish: Boolean) {
+        settleBeforeSwitch()
+        if (toEnglish) {
+            if (!latinInput) {
+                sceneSavedChineseSchemaId = session.schemas()
+                    .firstOrNull { it.active && it.id != ENGLISH_SCHEMA_ID }?.id
+                session.runCommand(EngineCmd.English)
+            }
+            return
+        }
+        val schemas = session.schemas()
+        val savedId = sceneSavedChineseSchemaId
+        sceneSavedChineseSchemaId = null
+        val lastId = statePrefs.getString(KEY_LAST_CHINESE, null)
+        val target = savedId?.let { id -> schemas.firstOrNull { it.id == id } }
+            ?: schemas.firstOrNull { it.active && it.id != ENGLISH_SCHEMA_ID }
+            ?: schemas.firstOrNull { it.id == lastId }
+            ?: schemas.firstOrNull { it.id == DEFAULT_CHINESE_SCHEMA_ID }
+            ?: schemas.firstOrNull { it.id != ENGLISH_SCHEMA_ID }
+            ?: return
+        session.runCommand(EngineCmd.SelectSchema(target.index))
+    }
+
+    private fun applyEditorSceneLanguage() {
+        when (editorSceneState.onFieldStart(currentFieldScene, isCurrentlyEnglish = latinInput, editorSession = editorSession)) {
+            EditorSceneStateMachine.LangTransition.SWITCH_TO_ENGLISH -> switchLanguageForScene(toEnglish = true)
+            EditorSceneStateMachine.LangTransition.RESTORE_CHINESE -> switchLanguageForScene(toEnglish = false)
+            EditorSceneStateMachine.LangTransition.NONE -> Unit
+        }
+    }
+
+    /** EditorInfo 场景感知：密码框直输、网址/邮箱自动切英文与改标点、数字/电话框初始切数字层 */
     private fun applyEditorScene(info: EditorInfo?) {
         val inputType = info?.inputType ?: 0
         val clazz = inputType and InputType.TYPE_MASK_CLASS
@@ -1151,12 +1245,22 @@ class WindInputImeService :
             session.reset()
         }
 
+        val nextScene = if (directInput) EditorFieldScene.NORMAL else detectFieldScene(inputType)
+        val sceneChanged = nextScene != currentFieldScene
+        currentFieldScene = nextScene
+        if (!directInput && (session as? DeferredSession)?.ready != false) {
+            applyEditorSceneLanguage()
+        }
+
         val numericScene = clazz == InputType.TYPE_CLASS_NUMBER ||
             clazz == InputType.TYPE_CLASS_PHONE ||
             clazz == InputType.TYPE_CLASS_DATETIME
         keyboardWindow?.keyboardView?.let { kv ->
+            kv.previewEnabled = keyPreviewSetting && !directInput
             kv.glideTypingEnabled = glideTypingEnabled && !directInput
+            kv.enterLongPressNewlineEnabled = enterPerformsAction(info) && !directInput && !numericScene
             kv.setLayer(if (numericScene) KeyboardLayer.NUMBER else KeyboardLayer.LETTERS)
+            if (sceneChanged) kv.refreshLayout()
             val phone = clazz == InputType.TYPE_CLASS_PHONE
             kv.sideSymbols = if (phone) {
                 PHONE_SIDE_SYMBOLS
@@ -1165,6 +1269,49 @@ class WindInputImeService :
             }
             kv.resetSideScroll()
         }
+    }
+
+    /** 仅在非密码框、非组码/改字态时安全读取一次剪贴板，展示 30s 一键粘贴胶囊。 */
+    private fun maybeShowClipboardSuggestion() {
+        val bar = barView
+        bar?.dismissClipboardSuggestion()
+        activeClipboardSignature = null
+        if (bar == null || directInput || composing || inSlotFocus) return
+        val clip = try {
+            getSystemService(android.content.ClipboardManager::class.java)?.primaryClip
+        } catch (_: SecurityException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        } ?: return
+        if (clip.itemCount <= 0) return
+        val desc = clip.description ?: return
+        val isPlainOrHtml = desc.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            desc.hasMimeType(android.content.ClipDescription.MIMETYPE_TEXT_HTML)
+        if (!isPlainOrHtml) return
+        val item = clip.getItemAt(0) ?: return
+        val rawCharSeq = try {
+            item.text ?: if (item.uri == null) item.coerceToText(this) else null
+        } catch (_: RuntimeException) {
+            null
+        } ?: return
+        if (rawCharSeq.length > ClipboardSuggestionTracker.MAX_CLIPBOARD_CHARS) return
+        val rawText = rawCharSeq.toString()
+        val isSensitive = desc.extras?.let { extras ->
+            if (Build.VERSION.SDK_INT >= 33) {
+                extras.getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, false)
+            } else {
+                extras.getBoolean("android.content.extra.IS_SENSITIVE", false)
+            }
+        } ?: false
+        val suggestion = clipboardTracker.evaluate(
+            rawText = rawText,
+            timestampMs = desc.timestamp,
+            nowMs = System.currentTimeMillis(),
+            isSensitive = isSensitive,
+        ) ?: return
+        activeClipboardSignature = suggestion.signature
+        bar.showClipboardSuggestion(suggestion.preview, suggestion.fullText, suggestion.isSensitive)
     }
 
     /**
@@ -1939,7 +2086,11 @@ class WindInputImeService :
     private fun setOneHandWidth(percent: Int, phase: OneHandStrip.ResizePhase) {
         val clamped = OneHandStrip.clampWidthPercent(percent)
         when (phase) {
-            OneHandStrip.ResizePhase.DRAGGING -> activeDragWidthPercent = clamped
+            OneHandStrip.ResizePhase.DRAGGING -> {
+                keyboardWindow?.keyboardView?.cancelTransientUi()
+                inputRoot?.cancelKeyPreview()
+                activeDragWidthPercent = clamped
+            }
             OneHandStrip.ResizePhase.COMMITTED -> {
                 activeDragWidthPercent = null
                 userConfig.put(KEY_ONE_HAND_WIDTH, clamped)
@@ -2153,6 +2304,8 @@ class WindInputImeService :
      * 仍退回系统英文模式。
      */
     private fun toggleLanguage() {
+        editorSceneState.onManualLangSwitch(editorSession)
+        sceneSavedChineseSchemaId = null
         // 有编码时先把字母原文上屏再切（两家相同）：用户在中文里打了半截想改打英文，
         // 码不该被吞掉。九宫格例外，见 [settleBeforeSwitch]。
         settleBeforeSwitch()
@@ -2281,6 +2434,19 @@ class WindInputImeService :
      * 切方案走 [DeferredSession] 的后台线程（首次切到拼音要现编词库），不卡主线程。
      */
     override fun onKeyLongPress(action: KeyAction) {
+        if (action == KeyAction.Enter) {
+            if (keyboardWindow?.keyboardView?.enterLongPressNewlineEnabled == true) {
+                if (composing && !directInput) {
+                    engineKey(KeyAction.Enter, shifted = false, source = KeySource.TOUCH)
+                }
+                clearGlidePostCommitUi()
+                deleteUndo.invalidate()
+                englishSpaceFsm.onCursorMovedOrReset()
+                resetEnglishCursorTracking()
+                currentInputConnection?.commitText("\n", 1)
+            }
+            return
+        }
         if (action == KeyAction.Space) {
             // 长按空格：切输入法（Gboard 的习惯）或语音（豆包、搜狗的习惯），见设置「长按空格」。
             // 有编码时先丢掉——不然弹出系统选择框回来，编码还悬在条区上
@@ -2371,6 +2537,8 @@ class WindInputImeService :
         target: SchemaEntry,
         settle: Boolean = true,
     ) {
+        editorSceneState.onManualLangSwitch(editorSession)
+        sceneSavedChineseSchemaId = null
         if (target.id != ENGLISH_SCHEMA_ID) {
             statePrefs.edit().putString(KEY_LAST_CHINESE, target.id).apply()
         } else {
@@ -2408,7 +2576,7 @@ class WindInputImeService :
         }
     }
 
-    /** 空格 / 蜂巢网格横向滑动：组码态移动句中改字游标并展开编辑器，空闲态移动宿主文本光标 */
+    /** 空格 / 蜂巢网格横向滑动：组码态移动句中改字游标并展开编辑器，空闲态移动宿主文本光标并按真实位移分级震动 */
     override fun onCursorMove(delta: Int) {
         if (delta == 0) return
         clearGlidePostCommitUi()
@@ -2416,16 +2584,55 @@ class WindInputImeService :
         recentGlideCommittedAtMs = 0L
         englishSpaceFsm.onCursorMovedOrReset()
         resetEnglishCursorTracking()
+        val dir = if (delta > 0) 1 else -1
+        var moved = false
         if (composing && !directInput) {
-            val action = if (delta > 0) KeyAction.Right else KeyAction.Left
+            val action = if (dir > 0) KeyAction.Right else KeyAction.Left
             repeat(kotlin.math.abs(delta)) {
-                if (composing) engineKey(action, shifted = false, source = KeySource.TOUCH)
+                if (composing) {
+                    val beforeSpan = currentAmendUi.focusSpanIndex
+                    val beforePhase = currentAmendUi.phase
+                    val beforeRaw = currentAmendUi.focusRawCode
+                    engineKey(action, shifted = false, source = KeySource.TOUCH)
+                    if (currentAmendUi.focusSpanIndex != beforeSpan ||
+                        currentAmendUi.phase != beforePhase ||
+                        currentAmendUi.focusRawCode != beforeRaw
+                    ) {
+                        moved = true
+                    }
+                }
             }
-            return
+        } else {
+            val ic = currentInputConnection
+            val keyCode = if (dir > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+            if (ic != null) {
+                var hasSel = hasNonEmptySelection(ic)
+                repeat(kotlin.math.abs(delta)) {
+                    val adjacent = if (dir > 0) {
+                        ic.getTextAfterCursor(1, 0)
+                    } else {
+                        ic.getTextBeforeCursor(1, 0)
+                    }
+                    if (hasSel || adjacent == null || adjacent.isNotEmpty()) {
+                        moved = true
+                        hasSel = false
+                        sendDownUpKeyEvents(keyCode)
+                    }
+                }
+            } else {
+                repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(keyCode) }
+            }
         }
-        val keyCode =
-            if (delta > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-        repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(keyCode) }
+        val kv = keyboardWindow?.keyboardView
+        if (moved) {
+            cursorBoundaryHit = false
+            lastCursorBoundaryDir = 0
+            kv?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK) }
+        } else if (!cursorBoundaryHit || lastCursorBoundaryDir != dir) {
+            cursorBoundaryHit = true
+            lastCursorBoundaryDir = dir
+            kv?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.BOUNDARY) }
+        }
     }
 
     override fun onHexDeleteLeft() {
@@ -2716,6 +2923,30 @@ class WindInputImeService :
             BarView.ToolbarAction.QUICK_PANEL -> quickPanelWindow?.let { wm.show(it) }
             BarView.ToolbarAction.HIDE_IME -> requestHideSelf(0)
         }
+    }
+
+    override fun onClipboardPaste(text: String) {
+        if (directInput) {
+            activeClipboardSignature = null
+            return
+        }
+        activeClipboardSignature?.let { clipboardTracker.markConsumed(it) }
+        activeClipboardSignature = null
+        clearGlidePostCommitUi()
+        recentGlideCommittedText = ""
+        recentGlideCommittedAtMs = 0L
+        if (::glideEngine.isInitialized) glideEngine.clearWorkerContext()
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
+        deleteUndo.invalidate()
+        currentInputConnection?.commitText(text, 1)
+        reportPrecedingText()
+        updateAutoCaps()
+    }
+
+    override fun onClipboardDismiss() {
+        activeClipboardSignature?.let { clipboardTracker.markDismissed(it) }
+        activeClipboardSignature = null
     }
 
     // ── 快捷功能面板 ─────────────────────────────────────────────

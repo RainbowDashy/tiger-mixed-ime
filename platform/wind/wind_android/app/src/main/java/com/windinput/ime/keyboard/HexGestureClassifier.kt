@@ -136,6 +136,7 @@ class HexGestureClassifier(
     private var lrGesture = HexLrGesture.CURSOR
     private var spaceCursorEnabled = true
     private var swipeSymbolsEnabled = true
+    private var ratchetEnabled = true
     private var tapMarginPx = 0f
 
     private var swipePreviewShown = false
@@ -147,6 +148,17 @@ class HexGestureClassifier(
 
     private var cursorAnchorX = 0f
     private var activeCursorStepPx = 0f
+    private var dynamicSpaceCursorStepPx: Float = config.spaceCursorStepPx
+    private var dynamicGridCursorStepPx: Float = config.cursorStepPx
+
+    /** 运行时动态更新光标移动步长（空格键 / 网格键），保持 [Config] 默认值不变。 */
+    fun updateCursorStepPx(spaceStepPx: Float, gridStepPx: Float) {
+        dynamicSpaceCursorStepPx = if (spaceStepPx.isFinite()) spaceStepPx.coerceAtLeast(0f) else config.spaceCursorStepPx
+        dynamicGridCursorStepPx = if (gridStepPx.isFinite()) gridStepPx.coerceAtLeast(0f) else config.cursorStepPx
+        if (mode == Mode.CURSOR) {
+            activeCursorStepPx = if (isSpaceKey) dynamicSpaceCursorStepPx else dynamicGridCursorStepPx
+        }
+    }
 
     private var turnAnchorX = 0f
     private var turnAnchorY = 0f
@@ -186,6 +198,7 @@ class HexGestureClassifier(
         swipeSymbolsEnabled: Boolean = true,
         tapMarginPx: Float = config.touchSlopPx,
         hasSwipeDownCap: Boolean = false,
+        ratchetEnabled: Boolean = true,
     ) {
         downX = x
         downY = y
@@ -198,6 +211,7 @@ class HexGestureClassifier(
         this.lrGesture = lrGesture
         this.spaceCursorEnabled = spaceCursorEnabled
         this.swipeSymbolsEnabled = swipeSymbolsEnabled
+        this.ratchetEnabled = ratchetEnabled
         this.tapMarginPx = tapMarginPx
 
         mode = Mode.UNDECIDED
@@ -208,7 +222,7 @@ class HexGestureClassifier(
         previewCancelledInKey = false
         tapCancelled = false
         cursorAnchorX = x
-        activeCursorStepPx = if (isSpaceKey) config.spaceCursorStepPx else config.cursorStepPx
+        activeCursorStepPx = if (isSpaceKey) dynamicSpaceCursorStepPx else dynamicGridCursorStepPx
 
         turnAnchorX = x
         turnAnchorY = y
@@ -479,7 +493,8 @@ class HexGestureClassifier(
         val ratchetDeg = if (mode == Mode.CURSOR) config.ratchetCursorDeg else config.ratchetNormalDeg
         val ratchetPath = if (mode == Mode.CURSOR) config.ratchetCursorPathPx else config.ratchetNormalPathPx
         val ratchetMaxStr = if (mode == Mode.CURSOR) config.ratchetCursorMaxStraightness else config.ratchetNormalMaxStraightness
-        if (abs(signedTurnDeg) >= ratchetDeg &&
+        if (ratchetEnabled &&
+            abs(signedTurnDeg) >= ratchetDeg &&
             effPathLen >= ratchetPath &&
             straightness <= ratchetMaxStr
         ) {

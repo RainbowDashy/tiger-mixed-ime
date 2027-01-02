@@ -32,6 +32,7 @@ class HexGeometryTest {
             assertEquals("row $r swipeUp", builtin[r].map { it.swipeUp }, bundled[r].map { it.swipeUp })
             assertEquals("row $r enSwipeUp", builtin[r].map { it.enSwipeUp }, bundled[r].map { it.enSwipeUp })
             assertEquals("row $r longPress", builtin[r].map { it.longPress }, bundled[r].map { it.longPress })
+            assertEquals("row $r longPressItems", builtin[r].map { it.longPressItems }, bundled[r].map { it.longPressItems })
             assertEquals("row $r longPressInitial", builtin[r].map { it.longPressInitial }, bundled[r].map { it.longPressInitial })
             assertEquals("row $r enText", builtin[r].map { it.enText }, bundled[r].map { it.enText })
             assertEquals("row $r rowSpan", builtin[r].map { it.rowSpan }, bundled[r].map { it.rowSpan })
@@ -139,6 +140,7 @@ class HexGeometryTest {
         // 缺失文件回退内置
         assertEquals(KeyboardLayouts.hex, repo.hexRows())
         assertEquals(KeyboardLayouts.hexNumber, repo.hexNumberRows())
+        assertEquals(KeyboardLayouts.hexSymbols, repo.hexSymbolsRows())
         repo.prewarm()
 
         // 写入覆盖文件后读取并缓存
@@ -155,6 +157,13 @@ class HexGeometryTest {
         val numSecond = repo.hexNumberRows()
         assertSame(numFirst, numSecond)
         assertEquals(KeyboardLayouts.hexNumber, numFirst)
+
+        val symFile = File(dir, "layouts/hex_symbols.toml").apply { parentFile!!.mkdirs() }
+        symFile.writeText(File("src/main/assets/data/layouts/hex_symbols.toml").readText())
+        val symFirst = repo.hexSymbolsRows()
+        val symSecond = repo.hexSymbolsRows()
+        assertSame(symFirst, symSecond)
+        assertEquals(KeyboardLayouts.hexSymbols, symFirst)
     }
 
     // ── 等高 7×5 数字层 + 左手镜像 + 锁定高度 + 保守 Voronoi ──
@@ -171,6 +180,7 @@ class HexGeometryTest {
             assertEquals("row $r special", KeyboardLayouts.hexNumber[r].map { it.isSpecial }, bundled[r].map { it.isSpecial })
             assertEquals("row $r accent", KeyboardLayouts.hexNumber[r].map { it.isAccent }, bundled[r].map { it.isAccent })
             assertEquals("row $r id", KeyboardLayouts.hexNumber[r].map { it.id }, bundled[r].map { it.id })
+            assertEquals("row $r upFunc", KeyboardLayouts.hexNumber[r].map { it.upFunc }, bundled[r].map { it.upFunc })
         }
 
         // 所有数字与常用符号均为 KeyAction.Commit（原样上屏）
@@ -179,10 +189,11 @@ class HexGeometryTest {
             assertTrue("hex_number 缺少 commit '$sym'", sym in commits)
         }
 
-        // 控制键与 hex.toml 严格同位
+        // 控制键与 hex.toml 严格同位（R5C4 点按切 hex_symbols，上滑开全量 SymbolWindow）
         assertEquals(KeyAction.Space, bundled[3][4].action)
         assertEquals(KeyAction.Backspace, bundled[4][4].action)
-        assertEquals(KeyAction.SymbolPage, bundled[5][4].action)
+        assertEquals(KeyAction.NumberPad, bundled[5][4].action)
+        assertEquals("symbol_page", bundled[5][4].upFunc)
         assertEquals(KeyAction.SwitchSymbols, bundled[6][0].action)
         assertTrue(bundled[6][0].isAccent)
         assertEquals(KeyAction.Enter, bundled[6][4].action)
@@ -191,6 +202,73 @@ class HexGeometryTest {
         val hLetters = HexGeometry.measureHeightPx(1080f, KeyboardLayouts.hex.size, 3f, 12f, 9f, 12f, 9f)
         val hNumber = HexGeometry.measureHeightPx(1080f, bundled.size, 3f, 12f, 9f, 12f, 9f)
         assertEquals(hLetters, hNumber)
+    }
+
+    @Test
+    fun hexSymbolsMatchesHeightCoversAll32AsciiPunctAndMirrorsCorrectly() {
+        val bundled = LayoutParser.parse(File("src/main/assets/data/layouts/hex_symbols.toml").readText())
+        val builtin = KeyboardLayouts.hexSymbols
+        assertEquals(7, bundled.size)
+        assertEquals(builtin.size, bundled.size)
+        for (r in bundled.indices) {
+            assertEquals("row $r size", 5, bundled[r].size)
+            assertEquals("row $r actions", builtin[r].map { it.action }, bundled[r].map { it.action })
+            assertEquals("row $r labels", builtin[r].map { it.label }, bundled[r].map { it.label })
+            assertEquals("row $r swipeUp", builtin[r].map { it.swipeUp }, bundled[r].map { it.swipeUp })
+            assertEquals("row $r longPress", builtin[r].map { it.longPress }, bundled[r].map { it.longPress })
+            assertEquals("row $r longPressItems", builtin[r].map { it.longPressItems }, bundled[r].map { it.longPressItems })
+            assertEquals("row $r special", builtin[r].map { it.isSpecial }, bundled[r].map { it.isSpecial })
+            assertEquals("row $r accent", builtin[r].map { it.isAccent }, bundled[r].map { it.isAccent })
+            assertEquals("row $r id", builtin[r].map { it.id }, bundled[r].map { it.id })
+            assertEquals("row $r upFunc", builtin[r].map { it.upFunc }, bundled[r].map { it.upFunc })
+        }
+
+        // 等高 0px 差
+        val hLetters = HexGeometry.measureHeightPx(1080f, KeyboardLayouts.hex.size, 3f, 12f, 9f, 12f, 9f)
+        val hSymbols = HexGeometry.measureHeightPx(1080f, bundled.size, 3f, 12f, 9f, 12f, 9f)
+        assertEquals(hLetters, hSymbols)
+
+        // 覆盖全部 32 个 ASCII 标点（点按或上滑）
+        val reachable = mutableSetOf<Char>()
+        for (k in bundled.flatten()) {
+            (k.action as? KeyAction.Text)?.char?.let { reachable += it }
+            k.swipeUp?.let { reachable += it }
+        }
+        val allAsciiPunct = ('!'..'~').filter { !it.isLetterOrDigit() }.toSet()
+        assertEquals(32, allAsciiPunct.size)
+        assertTrue("hex_symbols 缺少 ASCII 标点: ${allAsciiPunct - reachable}", reachable.containsAll(allAsciiPunct))
+
+        // R1 中文显示与长按变体
+        assertEquals(listOf("“", "‘", "…", "—", "～"), bundled[1].map { Punct.display((it.action as KeyAction.Text).char, chinese = true) })
+        assertEquals(listOf("^", "……", "…"), bundled[1][2].longPressItems)
+        assertEquals("", bundled[1][2].longPress)
+        assertEquals(listOf("_", "——", "—", "–"), bundled[1][3].longPressItems)
+        assertEquals("", bundled[1][3].longPress)
+        assertEquals("【〔〖[", bundled[2][2].longPress)
+        assertEquals("】〕〗]", bundled[2][3].longPress)
+
+        // 控制键对齐
+        assertEquals(KeyAction.Space, bundled[3][4].action)
+        assertEquals(KeyAction.Backspace, bundled[4][4].action)
+        assertEquals(KeyAction.SwitchLang, bundled[5][3].action)
+        assertEquals(KeyAction.SymbolPage, bundled[5][4].action)
+        assertEquals(KeyAction.SwitchSymbols, bundled[6][0].action)
+        assertTrue(bundled[6][0].isAccent)
+        assertEquals(KeyAction.NumberPad, bundled[6][1].action)
+        assertEquals(KeyAction.Enter, bundled[6][4].action)
+
+        // 左手镜像：R0–R2 保序，R3–R5 控制键移至左墙，R6 翻转为 [换行, ,, ., 123, 返回]
+        val mirroredHex = HexGeometry.mirrorRowsForLeftHand(KeyboardLayouts.hex)
+        val mirroredSym = HexGeometry.mirrorRowsForLeftHand(bundled)
+        assertEquals(listOf("?", "!", ":", ";", "\\"), mirroredSym[0].map { it.label })
+        assertEquals(listOf("\"", "'", "^", "_", "~"), mirroredSym[1].map { it.label })
+        assertEquals(listOf("(", ")", "[", "]", "-"), mirroredSym[2].map { it.label })
+        assertEquals(listOf("space", "x3c", "x3e", "x7b", "x7d"), mirroredSym[3].map { it.id })
+        assertEquals(listOf("backspace", "x40", "x23", "x2f", "x3d"), mirroredSym[4].map { it.id })
+        assertEquals(listOf("symbol_page", "switch_lang", "x24", "x25", "x26"), mirroredSym[5].map { it.id })
+        assertEquals(listOf("enter", "comma", "period", "number_pad", "switch_symbols"), mirroredSym[6].map { it.id })
+        assertEquals(KeyAction.NumberPad, mirroredHex[6][4].action)
+        assertEquals(KeyAction.SwitchSymbols, mirroredSym[6][4].action)
     }
 
     @Test
@@ -227,7 +305,8 @@ class HexGeometryTest {
         val mirroredNum = HexGeometry.mirrorRowsForLeftHand(KeyboardLayouts.hexNumber)
         assertEquals(KeyAction.Space, mirroredNum[3][0].action)
         assertEquals(KeyAction.Backspace, mirroredNum[4][0].action)
-        assertEquals(KeyAction.SymbolPage, mirroredNum[5][0].action)
+        assertEquals(KeyAction.NumberPad, mirroredNum[5][0].action)
+        assertEquals("symbol_page", mirroredNum[5][0].upFunc)
         assertEquals(KeyAction.Enter, mirroredNum[6][0].action)
         assertEquals(KeyAction.SwitchSymbols, mirroredNum[6][4].action)
         assertEquals(mirroredHex[6][4].action, KeyAction.NumberPad)

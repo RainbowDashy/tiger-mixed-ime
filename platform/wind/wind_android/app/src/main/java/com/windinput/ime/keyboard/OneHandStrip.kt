@@ -177,7 +177,7 @@ class OneHandStrip(
     private fun button(label: String, a11yLabel: String, onClick: () -> Unit): TextView =
         baseButton(label, a11yLabel).apply {
             setOnClickListener {
-                KeyHaptics.tap(it)
+                KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
                 onClick()
             }
         }
@@ -185,9 +185,10 @@ class OneHandStrip(
     @SuppressLint("ClickableViewAccessibility")
     private fun createResizeButton(): TextView = baseButton("").apply {
         val tracker = DragTracker(touchSlop)
+        var lastBoundaryHit: Int? = null
 
         setOnClickListener {
-            KeyHaptics.tap(it)
+            KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
             onResizeTapHint()
         }
 
@@ -220,7 +221,12 @@ class OneHandStrip(
                 if (next != currentWidthPercent) {
                     currentWidthPercent = next
                     refreshResizeLabel()
-                    KeyHaptics.tap(host)
+                    val kind = if (next == MIN_WIDTH_PERCENT || next == MAX_WIDTH_PERCENT) {
+                        KeyHaptics.FeedbackKind.BOUNDARY
+                    } else {
+                        KeyHaptics.FeedbackKind.TICK
+                    }
+                    KeyHaptics.tap(host, kind)
                     onWidthChange(next, ResizePhase.COMMITTED)
                 }
                 return true
@@ -236,7 +242,14 @@ class OneHandStrip(
             when (outcome) {
                 DragOutcome.None -> Unit
                 is DragOutcome.Started -> {
-                    KeyHaptics.tap(v)
+                    val atBoundary = outcome.percent == MIN_WIDTH_PERCENT || outcome.percent == MAX_WIDTH_PERCENT
+                    if (atBoundary) {
+                        lastBoundaryHit = outcome.percent
+                        KeyHaptics.tap(v, KeyHaptics.FeedbackKind.BOUNDARY)
+                    } else {
+                        lastBoundaryHit = null
+                        KeyHaptics.tap(v, KeyHaptics.FeedbackKind.TICK)
+                    }
                     if (outcome.percent != currentWidthPercent) {
                         currentWidthPercent = outcome.percent
                         refreshResizeLabel()
@@ -244,19 +257,27 @@ class OneHandStrip(
                     }
                 }
                 is DragOutcome.Moved -> {
-                    if (outcome.percent == MIN_WIDTH_PERCENT || outcome.percent == MAX_WIDTH_PERCENT) {
-                        KeyHaptics.tap(v)
+                    val atBoundary = outcome.percent == MIN_WIDTH_PERCENT || outcome.percent == MAX_WIDTH_PERCENT
+                    if (atBoundary) {
+                        if (lastBoundaryHit != outcome.percent) {
+                            lastBoundaryHit = outcome.percent
+                            KeyHaptics.tap(v, KeyHaptics.FeedbackKind.BOUNDARY)
+                        }
+                    } else {
+                        lastBoundaryHit = null
                     }
                     currentWidthPercent = outcome.percent
                     refreshResizeLabel()
                     onWidthChange(outcome.percent, ResizePhase.DRAGGING)
                 }
                 is DragOutcome.Committed -> {
+                    lastBoundaryHit = null
                     currentWidthPercent = outcome.percent
                     refreshResizeLabel()
                     onWidthChange(outcome.percent, ResizePhase.COMMITTED)
                 }
                 is DragOutcome.Cancelled -> {
+                    lastBoundaryHit = null
                     currentWidthPercent = outcome.startPercent
                     refreshResizeLabel()
                     onWidthChange(outcome.startPercent, ResizePhase.CANCELLED)
@@ -270,6 +291,7 @@ class OneHandStrip(
         setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    lastBoundaryHit = null
                     val pointerId = event.getPointerId(0)
                     tracker.onDown(pointerId, pointerScreenX(v, event, 0), currentWidthPercent)
                     v.isPressed = true

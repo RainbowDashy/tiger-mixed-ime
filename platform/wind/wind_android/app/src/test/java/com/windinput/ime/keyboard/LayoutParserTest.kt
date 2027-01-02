@@ -102,6 +102,7 @@ class LayoutParserTest {
             assertEquals("$file row $i swipe", builtin[i].map { it.swipeUp }, bundled[i].map { it.swipeUp })
             assertEquals("$file row $i enSwipe", builtin[i].map { it.enSwipeUp }, bundled[i].map { it.enSwipeUp })
             assertEquals("$file row $i longPress", builtin[i].map { it.longPress }, bundled[i].map { it.longPress })
+            assertEquals("$file row $i longPressItems", builtin[i].map { it.longPressItems }, bundled[i].map { it.longPressItems })
             assertEquals("$file row $i longPressInitial", builtin[i].map { it.longPressInitial }, bundled[i].map { it.longPressInitial })
             assertEquals("$file row $i enText", builtin[i].map { it.enText }, bundled[i].map { it.enText })
             assertEquals("$file row $i rowSpan", builtin[i].map { it.rowSpan }, bundled[i].map { it.rowSpan })
@@ -128,6 +129,9 @@ class LayoutParserTest {
 
     @Test
     fun bundledHexNumberMatchesBuiltin() = assertBundledMatchesBuiltin("hex_number.toml", KeyboardLayouts.hexNumber)
+
+    @Test
+    fun bundledHexSymbolsMatchesBuiltin() = assertBundledMatchesBuiltin("hex_symbols.toml", KeyboardLayouts.hexSymbols)
 
     @Test
     fun switchSchemeActionParses() {
@@ -207,7 +211,7 @@ class LayoutParserTest {
 
     @Test
     fun idsAreUniqueNonBlankInEveryBundledLayout() {
-        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml", "hex.toml", "hex_number.toml")) {
+        for (f in listOf("qwerty.toml", "symbols.toml", "number.toml", "hex.toml", "hex_number.toml", "hex_symbols.toml")) {
             val all = ids(f)
             assertTrue("$f 有空 id", all.none { it.isBlank() })
             assertEquals("$f id 重复", all.size, all.toSet().size)

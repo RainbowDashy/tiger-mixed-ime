@@ -41,6 +41,9 @@ class LayoutRepository(private val resolve: (String) -> File?) {
     /** Hex 5·5 等高数字键盘的文件 id（见 [hexNumberRows]） */
     private val hexNumberId = "hex_number"
 
+    /** Hex 5·5 等高符号层的文件 id（见 [hexSymbolsRows]） */
+    private val hexSymbolsId = "hex_symbols"
+
     fun rows(layer: KeyboardLayer): List<List<KeyDef>> =
         rowsOf(layerToId.getValue(layer)) { KeyboardLayouts.rows(layer) }
 
@@ -49,6 +52,9 @@ class LayoutRepository(private val resolve: (String) -> File?) {
 
     /** Hex 5·5 等高数字键盘的键位（`layouts/hex_number.toml`，缺失或解析失败回落到内置） */
     fun hexNumberRows(): List<List<KeyDef>> = rowsOf(hexNumberId) { KeyboardLayouts.hexNumber }
+
+    /** Hex 5·5 等高符号层的键位（`layouts/hex_symbols.toml`，缺失或解析失败回落到内置） */
+    fun hexSymbolsRows(): List<List<KeyDef>> = rowsOf(hexSymbolsId) { KeyboardLayouts.hexSymbols }
 
     @Synchronized
     private fun rowsOf(id: String, builtin: () -> List<List<KeyDef>>): List<List<KeyDef>> {
@@ -60,11 +66,12 @@ class LayoutRepository(private val resolve: (String) -> File?) {
         return load(id, file, builtin).also { cache[id] = Parsed(file?.path, modified, length, it) }
     }
 
-    /** 把各层与蜂巢主布局、蜂巢数字层都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
+    /** 把各层与蜂巢主布局、蜂巢数字层、蜂巢符号层都解析进缓存（服务启动时在后台线程调，首次弹键盘就不用在主线程解析） */
     fun prewarm() {
         for (layer in KeyboardLayer.entries) rows(layer)
         hexRows()
         hexNumberRows()
+        hexSymbolsRows()
     }
 
     private fun load(id: String, file: File?, builtin: () -> List<List<KeyDef>>): List<List<KeyDef>> {
@@ -142,6 +149,12 @@ object LayoutParser {
             val rowSpan = number(entry, "row_span")?.toInt() ?: 1
             val accent = entry.getBoolean("accent") ?: false
             val longPress = entry.getString("long_press") ?: ""
+            val longPressItemsArray = entry.getArray("long_press_items")
+            val longPressItems = if (longPressItemsArray != null) {
+                (0 until longPressItemsArray.size()).map { li -> longPressItemsArray.getString(li) }
+            } else {
+                emptyList()
+            }
             val longPressInitial = number(entry, "long_press_initial")?.toInt() ?: 0
             val swipeUp = entry.getString("swipe_up")?.firstOrNull()
             val upFunc = if (swipeUp == null) {
@@ -165,9 +178,12 @@ object LayoutParser {
                         KeyAction.Commit(commit),
                         width,
                         isSpecial = entry.getBoolean("special") ?: false,
+                        longPress = longPress,
+                        longPressInitial = longPressInitial,
                         enText = entry.getString("en_text")?.firstOrNull(),
                         rowSpan = rowSpan,
                         id = entry.getString("id") ?: "",
+                        longPressItems = longPressItems,
                     ),
                 )
                 continue
@@ -187,6 +203,7 @@ object LayoutParser {
                         enText = entry.getString("en_text")?.firstOrNull(),
                         enSwipeUp = entry.getString("en_swipe_up")?.firstOrNull(),
                         id = entry.getString("id") ?: "",
+                        longPressItems = longPressItems,
                     ),
                 )
                 continue

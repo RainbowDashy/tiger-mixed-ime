@@ -36,6 +36,7 @@ class BundledSchemasTest {
             "layouts/number.toml",
             "layouts/hex.toml",
             "layouts/hex_number.toml",
+            "layouts/hex_symbols.toml",
             "symbol_pages.toml",
         )
         for (rel in requiredFiles) {

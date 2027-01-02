@@ -58,7 +58,7 @@ key = [
   { commit = ";" },
   { commit = "&" },
   { commit = "$" },
-  { label = "符号", action = "symbol_page", special = true },
+  { label = "符号", action = "number_pad", special = true, up_func = "symbol_page" },
 ]
 
 [[rows]]

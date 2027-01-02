@@ -2,7 +2,16 @@ package com.windinput.ime.keyboard
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.StateListDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -35,7 +44,8 @@ import com.windinput.ime.core.TextSegment
  * 留一条细行写编码、候选行紧贴其下，工具栏态则整块条区归图标——条区比单行候选高一点，
  * 换来的是什么都不挡。
  *
- * 主行三态优先级：候选 > 剪贴板建议 > 工具栏；建议条 30s 超时自动消失。
+ * 主行优先级：候选 / 句中改字（CANDIDATES / SENTENCE_EDITOR）> 剪贴板建议（CLIPBOARD）> 工具栏（TOOLBAR）；
+ * 建议条默认 30s 超时自动消失。
  *
  * **候选展开态**（下方铺开全部候选）主行强制切工具栏：候选已在网格里，条上再画一遍
  * 纯属重复；同时尾格由「收起键盘」变「返回」——展开面板自己没有返回栏，
@@ -72,6 +82,12 @@ class BarView(
         /** 句中改字「×」取消按钮：放弃当前 `SlotFocus` 未提交编辑或收起 `SENTENCE_EDITOR` 停靠条回 `Normal` */
         fun onCancelAmend() = Unit
 
+        /** 剪贴板建议胶囊点击：粘贴原始全文 */
+        fun onClipboardPaste(text: String) {}
+
+        /** 剪贴板建议胶囊手动关闭或超时自动隐藏 */
+        fun onClipboardDismiss() {}
+
     }
 
     enum class ToolbarAction { QUICK_PANEL, HIDE_IME }
@@ -100,11 +116,16 @@ class BarView(
         /** 圆托直径：比工具栏行（38dp）略小，上下各留 2dp */
         const val TOOLBAR_CHIP_DP = 34f
 
+        /** 剪贴板建议胶囊高度、关闭按钮宽度与默认超时 */
+        private const val CLIPBOARD_PILL_HEIGHT_DP = 34f
+        private const val CLIPBOARD_DISMISS_WIDTH_DP = 44
+        const val DEFAULT_CLIPBOARD_TIMEOUT_MS = 30_000L
+
         /** ViewGroup.LayoutParams.MATCH_PARENT 的短名（类内无法裸用继承来的常量） */
         private const val MATCH = android.view.ViewGroup.LayoutParams.MATCH_PARENT
     }
 
-    private enum class State { TOOLBAR, CANDIDATES, SENTENCE_EDITOR }
+    private enum class State { TOOLBAR, CANDIDATES, SENTENCE_EDITOR, CLIPBOARD }
 
     val candidateBar = CandidateBarView(context).apply {
         listener = candidateListener
@@ -440,6 +461,7 @@ class BarView(
         applyCandidateLineOrder(mode)
         applyPreeditOrder(mode)
         applyEditorTopOrder(plan)
+        applyClipboardOrder(mode)
     }
 
     private fun applyCandidateLineOrder(mode: String) {
@@ -551,6 +573,151 @@ class BarView(
 
     private var incognito = false
 
+    // ── 剪贴板建议胶囊（State.CLIPBOARD，严格复用 TOTAL_DP 恒定高度） ──
+    private var clipboardFullText: String? = null
+    private var clipboardVisible = false
+    private val clipboardTimeoutRunnable = Runnable {
+        if (clipboardVisible || state == State.CLIPBOARD) {
+            hideClipboardInternal(notifyDismiss = true)
+        }
+    }
+
+    private val clipboardIconDrawable = ClipboardIconDrawable(density, Palette.current.accentText)
+
+    private val clipboardPill = TextView(context).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+        includeFontPadding = false
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER_VERTICAL
+        setTextColor(Palette.current.text)
+        setCompoundDrawablesRelative(clipboardIconDrawable, null, null, null)
+        compoundDrawablePadding = dp(6)
+        setPadding(dp(12), 0, dp(14), 0)
+        background = makeClipboardPillBackground()
+        setHapticClick {
+            val text = clipboardFullText
+            cancelClipboardTimer()
+            clipboardFullText = null
+            clipboardVisible = false
+            if (state == State.CLIPBOARD) {
+                applyState(State.TOOLBAR)
+            }
+            if (text != null) {
+                listener.onClipboardPaste(text)
+            }
+        }
+    }
+
+    private val clipboardPillSlot = FrameLayout(context).apply {
+        addView(
+            clipboardPill,
+            FrameLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                dp(CLIPBOARD_PILL_HEIGHT_DP),
+                Gravity.CENTER,
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            },
+        )
+    }
+
+    private val clipboardDismissBtn = TextView(context).apply {
+        text = "×"
+        contentDescription = "关闭剪贴板建议"
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+        includeFontPadding = false
+        gravity = Gravity.CENTER
+        setTextColor(Palette.current.hint)
+        background = makeClipboardDismissBackground()
+        setHapticClick { hideClipboardInternal(notifyDismiss = true) }
+    }
+
+    private val clipboardRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_LTR
+        setBackgroundColor(Palette.current.barBackground)
+    }
+
+    private fun applyClipboardOrder(mode: String) {
+        clipboardRow.removeAllViews()
+        val pillH = dp(CLIPBOARD_PILL_HEIGHT_DP)
+        val dismissW = dp(CLIPBOARD_DISMISS_WIDTH_DP)
+        val pillGravity = when (mode) {
+            OneHandStrip.RIGHT -> Gravity.END or Gravity.CENTER_VERTICAL
+            OneHandStrip.LEFT -> Gravity.START or Gravity.CENTER_VERTICAL
+            else -> Gravity.CENTER
+        }
+        (clipboardPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            lp.gravity = pillGravity
+            lp.height = pillH
+            clipboardPill.layoutParams = lp
+        } ?: run {
+            clipboardPill.layoutParams = FrameLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                pillH,
+                pillGravity,
+            ).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+        }
+        when (mode) {
+            OneHandStrip.RIGHT -> {
+                clipboardRow.setPadding(dp(4), 0, dp(TOOLBAR_SIDE_PAD_DP), 0)
+                clipboardRow.addView(clipboardDismissBtn, LayoutParams(dismissW, LayoutParams.MATCH_PARENT))
+                clipboardRow.addView(clipboardPillSlot, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+            }
+            OneHandStrip.LEFT -> {
+                clipboardRow.setPadding(dp(TOOLBAR_SIDE_PAD_DP), 0, dp(4), 0)
+                clipboardRow.addView(clipboardPillSlot, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                clipboardRow.addView(clipboardDismissBtn, LayoutParams(dismissW, LayoutParams.MATCH_PARENT))
+            }
+            else -> {
+                clipboardRow.setPadding(dp(TOOLBAR_SIDE_PAD_DP), 0, dp(4), 0)
+                clipboardRow.addView(clipboardPillSlot, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+                clipboardRow.addView(clipboardDismissBtn, LayoutParams(dismissW, LayoutParams.MATCH_PARENT))
+            }
+        }
+    }
+
+    private fun makeClipboardPillBackground(): StateListDrawable {
+        val p = Palette.current
+        val radius = (CLIPBOARD_PILL_HEIGHT_DP / 2f) * density
+        val strokePx = dp(1f).coerceAtLeast(1)
+        val normal = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(p.surface)
+            setStroke(strokePx, p.border)
+        }
+        val pressed = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radius
+            setColor(p.keyPressed)
+            setStroke(strokePx, p.border)
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun makeClipboardDismissBackground(): StateListDrawable {
+        val pressedShape = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 8f * density
+            setColor(Palette.current.keyPressed)
+        }
+        val pressed = InsetDrawable(pressedShape, dp(5), dp(6), dp(5), dp(6))
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), GradientDrawable().apply { setColor(0) })
+        }
+    }
+
     // ── 主行 ─────────────────────────────────────────────────────
     private val mainRow: FrameLayout
     private val candidateRow: View
@@ -640,7 +807,7 @@ class BarView(
                     gravity = Gravity.CENTER
                     setTextColor(Palette.current.icon)
                     setOnClickListener {
-                        KeyHaptics.tap(it)
+                        KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
                         listener.onToolbarItem(item)
                     }
                 }
@@ -720,6 +887,9 @@ class BarView(
             addView(editorCandidateBar, LayoutParams(MATCH, 0, 1f))
         }
 
+        // ── 剪贴板建议态 ──
+        applyClipboardOrder(oneHandMode)
+
         // ── 主行：工具栏 ──
         toolbar = buildToolbar()
 
@@ -727,10 +897,23 @@ class BarView(
             addView(toolbar, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(candidateRow, FrameLayout.LayoutParams(MATCH, MATCH))
             addView(sentenceEditorRow, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(clipboardRow, FrameLayout.LayoutParams(MATCH, MATCH))
         }
 
         addView(mainRow, LayoutParams(MATCH, MATCH))
         applyState(State.TOOLBAR)
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelClipboardTimer()
+        if (clipboardVisible || state == State.CLIPBOARD) {
+            clipboardFullText = null
+            clipboardVisible = false
+            if (state == State.CLIPBOARD) {
+                applyState(State.TOOLBAR)
+            }
+        }
+        super.onDetachedFromWindow()
     }
 
     /** 条区自身高度写死为 [TOTAL_DP]——它是"总高恒定"这条规矩的落点 */
@@ -856,7 +1039,7 @@ class BarView(
             expanded -> State.TOOLBAR
             wantsSentenceEditor -> State.SENTENCE_EDITOR
             wantsCandidateRow -> State.CANDIDATES
-            else -> State.TOOLBAR
+            else -> if (clipboardVisible) State.CLIPBOARD else State.TOOLBAR
         }
         applyState(target)
     }
@@ -879,11 +1062,114 @@ class BarView(
         amendControls.visibility = VISIBLE
     }
 
+    /**
+     * 在主行展示剪贴板粘贴胶囊；若当前处于 `CANDIDATES` / `SENTENCE_EDITOR`（或候选展开态）
+     * 则不打断。若处于 `TOOLBAR` 或 `CLIPBOARD`，展示胶囊并启动自动隐藏定时器。
+     */
+    fun showClipboardSuggestion(
+        preview: String,
+        fullText: String,
+        isSensitive: Boolean,
+        timeoutMs: Long = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+    ) {
+        if (expanded || (state != State.TOOLBAR && state != State.CLIPBOARD)) return
+        cancelClipboardTimer()
+        clipboardFullText = fullText
+        clipboardVisible = true
+        val displayText = if (isSensitive) "密码 ••••" else preview
+        clipboardPill.text = displayText
+        clipboardPill.contentDescription = if (isSensitive) "粘贴敏感内容" else "粘贴：$displayText"
+        applyState(State.CLIPBOARD)
+        if (timeoutMs > 0L) {
+            postDelayed(clipboardTimeoutRunnable, timeoutMs)
+        }
+    }
+
+    /** 主动收起剪贴板建议胶囊并取消定时器（不触发 [Listener.onClipboardDismiss]）。 */
+    fun dismissClipboardSuggestion() {
+        cancelClipboardTimer()
+        val wasClipboard = clipboardVisible || state == State.CLIPBOARD
+        clipboardFullText = null
+        clipboardVisible = false
+        if (wasClipboard && state == State.CLIPBOARD) {
+            refreshVisibleState()
+        }
+    }
+
+    /** 同步当前 [Palette.current] 配色（含剪贴板建议胶囊与关闭按钮）。 */
+    fun applyTheme() {
+        val p = Palette.current
+        preeditRow.setBackgroundColor(p.barBackground)
+        modeLabel.setTextColor(p.onAccent)
+        (modeLabel.background as? GradientDrawable)?.setColor(p.accent)
+        pagerText.setTextColor(p.hint)
+        amendChip.setTextColor(p.accentText)
+        amendChip.background = makeAmendPillDrawable(
+            isWarning = !currentAmendUi.warning.isNullOrEmpty(),
+            stroked = currentAmendUi.isAmending,
+        )
+        amendConfirmBtn.setTextColor(p.onAccent)
+        (amendConfirmBtn.background as? GradientDrawable)?.setColor(p.accent)
+        amendCancelBtn.setTextColor(p.hint)
+        (amendCancelBtn.background as? GradientDrawable)?.setColor(p.keySpecial)
+        editorTopRow.setBackgroundColor(p.barBackground)
+        editorConfirmBtn.setTextColor(p.onAccent)
+        (editorConfirmBtn.background as? GradientDrawable)?.setColor(p.accent)
+        editorCancelBtn.setTextColor(p.text)
+        (editorCancelBtn.background as? GradientDrawable)?.setColor(p.keySpecial)
+        editorWarningBadge.setTextColor(p.accentText)
+        (editorWarningBadge.background as? GradientDrawable)?.setColor(
+            AmendUiPresenter.withAlpha(p.accent, 36),
+        )
+        candidateRow.setBackgroundColor(p.barBackground)
+        sentenceEditorRow.setBackgroundColor(p.barBackground)
+        toolbar.setBackgroundColor(p.barBackground)
+        incognitoLabel.setTextColor(if (preparing) p.preedit else p.hint)
+        incognitoIcon.tint = p.hint
+        gridIcon.tint = p.icon
+        trailingIcon.tint = p.icon
+        expandButton.tint = p.icon
+        for (i in 0 until pinnedRow.childCount) {
+            when (val child = pinnedRow.getChildAt(i)) {
+                is PanelIcon -> child.tint = p.icon
+                is TextView -> child.setTextColor(p.icon)
+            }
+        }
+        clipboardRow.setBackgroundColor(p.barBackground)
+        clipboardIconDrawable.setTintColor(p.accentText)
+        clipboardPill.setTextColor(p.text)
+        clipboardPill.background = makeClipboardPillBackground()
+        clipboardDismissBtn.setTextColor(p.hint)
+        clipboardDismissBtn.background = makeClipboardDismissBackground()
+    }
+
+    private fun cancelClipboardTimer() {
+        removeCallbacks(clipboardTimeoutRunnable)
+    }
+
+    private fun hideClipboardInternal(notifyDismiss: Boolean) {
+        cancelClipboardTimer()
+        clipboardFullText = null
+        clipboardVisible = false
+        if (state == State.CLIPBOARD) {
+            applyState(State.TOOLBAR)
+        }
+        if (notifyDismiss) {
+            listener.onClipboardDismiss()
+        }
+    }
+
     private fun applyState(newState: State) {
+        if (newState != State.CLIPBOARD) {
+            cancelClipboardTimer()
+            clipboardFullText = null
+            clipboardVisible = false
+        }
         state = newState
         toolbar.visibility = if (newState == State.TOOLBAR) VISIBLE else GONE
         candidateRow.visibility = if (newState == State.CANDIDATES) VISIBLE else GONE
         sentenceEditorRow.visibility = if (newState == State.SENTENCE_EDITOR) VISIBLE else GONE
+        clipboardRow.visibility = if (newState == State.CLIPBOARD) VISIBLE else GONE
     }
 
     private fun dp(value: Float): Int = (value * density).toInt()
@@ -910,4 +1196,71 @@ class BarView(
             this.glyph = glyph
             setHapticClick { onClick() }
         }
+
+    /** 24×24 网格下的线性剪贴板图标，避免依赖额外 SVG 资源。 */
+    private class ClipboardIconDrawable(
+        density: Float,
+        tintColor: Int,
+    ) : Drawable() {
+        private val sizePx = (16f * density).toInt().coerceAtLeast(1)
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = 2f
+            color = tintColor
+        }
+        private val boardPath = Path().apply {
+            moveTo(16f, 4f)
+            lineTo(17f, 4f)
+            quadTo(19f, 4f, 19f, 6f)
+            lineTo(19f, 19f)
+            quadTo(19f, 21f, 17f, 21f)
+            lineTo(7f, 21f)
+            quadTo(5f, 21f, 5f, 19f)
+            lineTo(5f, 6f)
+            quadTo(5f, 4f, 7f, 4f)
+            lineTo(8f, 4f)
+        }
+        private val clipRect = RectF(8f, 2f, 16f, 6f)
+
+        init {
+            setBounds(0, 0, sizePx, sizePx)
+        }
+
+        fun setTintColor(color: Int) {
+            paint.color = color
+            invalidateSelf()
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+
+        override fun getIntrinsicHeight(): Int = sizePx
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val side = minOf(b.width(), b.height()).toFloat()
+            if (side <= 0f) return
+            val scale = side / 24f
+            canvas.save()
+            canvas.translate(b.left + (b.width() - side) / 2f, b.top + (b.height() - side) / 2f)
+            canvas.scale(scale, scale)
+            canvas.drawRoundRect(clipRect, 1.2f, 1.2f, paint)
+            canvas.drawPath(boardPath, paint)
+            canvas.restore()
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
 }

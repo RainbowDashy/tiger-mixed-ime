@@ -700,4 +700,91 @@ class HexGestureClassifierTest {
         assertTrue(n3.contains(HexGestureClassifier.Event.GlideStart))
         assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), northToSouth.onUp(100f, 190f, 130L, leftStartKey = true))
     }
+
+    // ── 动态光标步长（F5 空格移光标灵敏度） ──
+
+    @Test
+    fun updateCursorStepPxOverridesSpaceAndGridThresholdsWithoutMutatingDefaults() {
+        val c = classifier(density = 1f)
+        val defaultSpace = c.config.spaceCursorStepPx
+        val defaultGrid = c.config.cursorStepPx
+        assertEquals(KeyboardDimens.CURSOR_STEP_DP, defaultSpace, 1e-4f)
+        assertEquals(24f, defaultGrid, 1e-4f)
+
+        // 空格更灵敏（8px），网格键更沉稳（40px）
+        c.updateCursorStepPx(spaceStepPx = 8f, gridStepPx = 40f)
+        assertEquals(defaultSpace, c.config.spaceCursorStepPx, 1e-4f)
+        assertEquals(defaultGrid, c.config.cursorStepPx, 1e-4f)
+
+        // 空格键按新步长 8px 触发
+        c.onDown(200f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = true, lrGesture = HexLrGesture.CURSOR, spaceCursorEnabled = true)
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(1)), c.onMove(220f, 100f, 20L, leftStartKey = true))
+        assertTrue(c.onMove(227f, 100f, 40L, leftStartKey = true).isEmpty())
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(1), HexGestureClassifier.Event.CursorStep(1)), c.onMove(236f, 100f, 60L, leftStartKey = true))
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(-1), HexGestureClassifier.Event.CursorStep(-1)), c.onMove(220f, 100f, 80L, leftStartKey = true))
+
+        // 手势途中动态调大空格步长为 30px，立即生效
+        c.updateCursorStepPx(spaceStepPx = 30f, gridStepPx = 40f)
+        assertTrue(c.onMove(249f, 100f, 100L, leftStartKey = true).isEmpty())
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(1)), c.onMove(250f, 100f, 120L, leftStartKey = true))
+        c.onUp(250f, 100f, 130L, leftStartKey = true)
+
+        // 网格键按新步长 40px 触发
+        c.onDown(200f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR)
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(1)), c.onMove(235f, 100f, 20L, leftStartKey = true))
+        assertTrue(c.onMove(274f, 100f, 40L, leftStartKey = true).isEmpty())
+        assertEquals(listOf(HexGestureClassifier.Event.CursorStep(1)), c.onMove(275f, 100f, 60L, leftStartKey = true))
+        c.onUp(275f, 100f, 70L, leftStartKey = true)
+    }
+
+    @Test
+    fun ratchetDisabledPreventsRatchetAndPreservesCursorMode() {
+        val c = classifier()
+        val cx = 140f
+        val cy = 140f
+        val r = 28f
+        // 直接画圈：ratchetEnabled = false 时不得进入 Mode.RATCHET
+        c.onDown(
+            cx,
+            cy - r,
+            0L,
+            isTopRow = false,
+            hasSwipeUp = false,
+            glideEligible = false,
+            isSpaceKey = false,
+            lrGesture = HexLrGesture.OFF,
+            ratchetEnabled = false,
+        )
+        val circleEvents = feedCircle(c, cx, cy, r, startDeg = -90f, sweepDeg = 300f, steps = 40)
+        assertTrue(
+            "expected no ratchet events when ratchetEnabled=false, got $circleEvents",
+            circleEvents.none { it is HexGestureClassifier.Event.RatchetStart || it is HexGestureClassifier.Event.RatchetStep },
+        )
+        assertTrue(c.mode != HexGestureClassifier.Mode.RATCHET)
+        c.onUp(cx, cy, 450L, leftStartKey = true)
+
+        // 先横滑进 CURSOR 后再画圈：ratchetEnabled = false 时不得打断 CURSOR
+        val c2 = classifier()
+        c2.onDown(
+            100f,
+            100f,
+            0L,
+            isTopRow = false,
+            hasSwipeUp = false,
+            glideEligible = false,
+            isSpaceKey = false,
+            lrGesture = HexLrGesture.CURSOR,
+            ratchetEnabled = false,
+        )
+        val straight = feedLine(c2, 100f, 100f, 145f, 100f, steps = 6, t0 = 0L, t1 = 60L)
+        assertEquals(HexGestureClassifier.Mode.CURSOR, c2.mode)
+        assertTrue(straight.any { it is HexGestureClassifier.Event.CursorStep })
+        val arc = feedCircle(c2, cx = 145f, cy = 136f, radius = 36f, startDeg = -90f, sweepDeg = 280f, steps = 36, t0 = 60L)
+        assertEquals(HexGestureClassifier.Mode.CURSOR, c2.mode)
+        assertTrue(
+            "expected no ratchet preemption when ratchetEnabled=false, got $arc",
+            arc.none { it is HexGestureClassifier.Event.RatchetStart || it is HexGestureClassifier.Event.RatchetStep },
+        )
+        c2.onUp(145f, 136f, 500L, leftStartKey = true)
+    }
 }

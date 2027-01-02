@@ -65,4 +65,52 @@ class KeyHapticsTest {
         }
         assertTrue(!applies("warmup", KeyHaptics.Route.DURATION, amp = false))
     }
+
+    @Test
+    fun hapticStyleParsingAndSystemStyleRoute() {
+        assertEquals(KeyHaptics.HapticStyle.CRISP, KeyHaptics.HapticStyle.fromId(null))
+        assertEquals(KeyHaptics.HapticStyle.CRISP, KeyHaptics.HapticStyle.fromId("unknown"))
+        assertEquals(KeyHaptics.HapticStyle.CRISP, KeyHaptics.HapticStyle.fromId("crisp"))
+        assertEquals(KeyHaptics.HapticStyle.SOFT, KeyHaptics.HapticStyle.fromId("soft"))
+        assertEquals(KeyHaptics.HapticStyle.SYSTEM, KeyHaptics.HapticStyle.fromId("system"))
+        assertEquals(
+            KeyHaptics.Route.SYSTEM,
+            KeyHaptics.resolveRoute(
+                mode = KeyHaptics.Mode.AUTO,
+                hasVibrator = true,
+                primitives = true,
+                amplitude = true,
+                style = KeyHaptics.HapticStyle.SYSTEM,
+            ),
+        )
+    }
+
+    @Test
+    fun feedbackKindsScaleMonotonicallyAndSoftStyleReducesStrength() {
+        val base = 40
+        val action = KeyHaptics.effectiveStrength(base, KeyHaptics.FeedbackKind.ACTION_KEY, KeyHaptics.HapticStyle.CRISP)
+        val text = KeyHaptics.effectiveStrength(base, KeyHaptics.FeedbackKind.TEXT_KEY, KeyHaptics.HapticStyle.CRISP)
+        val tick = KeyHaptics.effectiveStrength(base, KeyHaptics.FeedbackKind.TICK, KeyHaptics.HapticStyle.CRISP)
+        val boundary = KeyHaptics.effectiveStrength(base, KeyHaptics.FeedbackKind.BOUNDARY, KeyHaptics.HapticStyle.CRISP)
+        assertTrue("expected action > text > tick > boundary, got $action, $text, $tick, $boundary", action > text && text > tick && tick > boundary)
+
+        for (kind in KeyHaptics.FeedbackKind.entries) {
+            val crisp = KeyHaptics.effectiveStrength(base, kind, KeyHaptics.HapticStyle.CRISP)
+            val soft = KeyHaptics.effectiveStrength(base, kind, KeyHaptics.HapticStyle.SOFT)
+            assertTrue("$kind soft ($soft) should be lighter than crisp ($crisp)", soft < crisp)
+            assertTrue(KeyHaptics.amplitudeFor(0, kind, KeyHaptics.HapticStyle.SOFT) in 1..255)
+            assertTrue(KeyHaptics.amplitudeFor(100, kind, KeyHaptics.HapticStyle.CRISP) in 1..255)
+            assertTrue(KeyHaptics.durationFor(100, kind, KeyHaptics.HapticStyle.CRISP) in 4L..20L)
+            assertTrue(KeyHaptics.pulseDurationFor(12, kind, KeyHaptics.HapticStyle.SOFT) > KeyHaptics.pulseDurationFor(12, kind, KeyHaptics.HapticStyle.CRISP))
+        }
+    }
+
+    @Test
+    fun preferredPrimitivesMatchFeedbackSemantics() {
+        assertEquals("click", KeyHaptics.preferredPrimitiveName(KeyHaptics.FeedbackKind.TEXT_KEY, "click"))
+        assertEquals("thud", KeyHaptics.preferredPrimitiveName(KeyHaptics.FeedbackKind.TEXT_KEY, "thud"))
+        assertEquals("low_tick", KeyHaptics.preferredPrimitiveName(KeyHaptics.FeedbackKind.ACTION_KEY, "click"))
+        assertEquals("tick", KeyHaptics.preferredPrimitiveName(KeyHaptics.FeedbackKind.TICK, "click"))
+        assertEquals("tick", KeyHaptics.preferredPrimitiveName(KeyHaptics.FeedbackKind.BOUNDARY, "click"))
+    }
 }

@@ -487,7 +487,7 @@ class PreeditStripView(context: Context) : View(context) {
                     if (upIdx == pressed) {
                         val spanIdx = laidOut[pressed].segment.spanIndex
                         if (spanIdx != null) {
-                            KeyHaptics.tap(this)
+                            KeyHaptics.tap(this, KeyHaptics.FeedbackKind.TICK)
                             listener?.onSegmentTapped(spanIdx)
                         }
                     }

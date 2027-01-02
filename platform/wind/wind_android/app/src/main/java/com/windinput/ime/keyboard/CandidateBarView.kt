@@ -58,7 +58,7 @@ class CandidateBarView(context: Context) : View(context) {
             longPressFired = true
             pressedIndex = -1
             pressedText = null
-            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (KeyHaptics.enabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             invalidate()
             if (text != null) {
                 listener?.onCandidateLongPressed(index, text)
@@ -734,7 +734,7 @@ class CandidateBarView(context: Context) : View(context) {
                 pressedText = candidates.getOrNull(pressedIndex)
                 longPressFired = false
                 if (pressedIndex >= 0) {
-                    KeyHaptics.tap(this)
+                    KeyHaptics.tap(this, KeyHaptics.FeedbackKind.TICK)
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 }
                 parent?.requestDisallowInterceptTouchEvent(maxScroll() > 0f)

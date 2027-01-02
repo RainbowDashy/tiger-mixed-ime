@@ -151,7 +151,7 @@ class KeyboardSelectWindow(
             // 读屏念标签，选中的带上「当前」（e2e 也据此认出当前方案）
             contentDescription = if (choice.selected) "${choice.label}·当前" else choice.label
             setOnClickListener {
-                KeyHaptics.tap(it)
+                KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK)
                 onClick()
             }
         }

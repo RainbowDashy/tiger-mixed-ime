@@ -84,6 +84,8 @@ data class KeyDef(
     val id: String = "",
     /** 功能键上滑动作（Hex 5·5：`caps_lock` / `symbol_page` / `symbol_layer` / `amend_jump`） */
     val upFunc: String? = null,
+    /** 多字符长按候选项（如 `.com`、`@gmail.com`）；非空时优先于逐字符的 [longPress] */
+    val longPressItems: List<String> = emptyList(),
 ) {
     /** 按当前模式取点按输出的字符；非字符键为 null */
     fun textFor(english: Boolean): Char? =
@@ -94,7 +96,7 @@ data class KeyDef(
 
     /** 小写字母键（含首行）：长按气泡是 [大写 | 符号 | 小写]，符号取当前模式的上滑字符 */
     private fun isLetterPopupKey(): Boolean =
-        longPress.isEmpty() && (action as? KeyAction.Text)?.char in 'a'..'z'
+        longPress.isEmpty() && longPressItems.isEmpty() && (action as? KeyAction.Text)?.char in 'a'..'z'
 
     /**
      * 长按气泡字符集（每字符一项）。字母键是「大写、符号、小写」，没有上滑字符时退回「小写、大写」的旧样式；
@@ -334,10 +336,67 @@ object KeyboardLayouts {
         listOf(commitKey("@"), commitKey("0"), commitKey("."), commitKey(","),
             KeyDef("⌫", KeyAction.Backspace, isSpecial = true)),
         listOf(commitKey("_"), commitKey(";"), commitKey("&"), commitKey("$"),
-            KeyDef("符号", KeyAction.SymbolPage, isSpecial = true)),
+            KeyDef("符号", KeyAction.NumberPad, isSpecial = true, upFunc = "symbol_page")),
         listOf(
             KeyDef("返回", KeyAction.SwitchSymbols, isSpecial = true, isAccent = true),
             commitKey("¥"), commitKey("?"), commitKey("!"),
+            KeyDef("换行", KeyAction.Enter, isSpecial = true),
+        ),
+    ))
+
+    /**
+     * Hex 5·5 等高符号层（7 行 × 5 键），与 [hex] / [hexNumber] 复用同一六边形网格、0px 高度跳动。
+     * 标点一律使用 ASCII [KeyAction.Text]（经引擎与 [Punct.display] 联动中英形态）；
+     * R4 符号键上滑补齐 `+` `*` `|` `` ` ``，确保全部 32 个 ASCII 标点均直达。
+     */
+    val hexSymbols: List<List<KeyDef>> = LayoutIds.assign(listOf(
+        listOf(
+            KeyDef("?", KeyAction.Text('?'), longPress = "?¿!"),
+            KeyDef("!", KeyAction.Text('!'), longPress = "!¡?"),
+            KeyDef(":", KeyAction.Text(':'), longPress = ":∶;"),
+            KeyDef(";", KeyAction.Text(';'), longPress = ";·:"),
+            KeyDef("\\", KeyAction.Text('\\'), longPress = "\\/|"),
+        ),
+        listOf(
+            KeyDef("\"", KeyAction.Text('"'), longPress = "\"”„"),
+            KeyDef("'", KeyAction.Text('\''), longPress = "'’′"),
+            KeyDef("^", KeyAction.Text('^'), longPressItems = listOf("^", "……", "…")),
+            KeyDef("_", KeyAction.Text('_'), longPressItems = listOf("_", "——", "—", "–")),
+            KeyDef("~", KeyAction.Text('~'), longPress = "~≈"),
+        ),
+        listOf(
+            KeyDef("(", KeyAction.Text('('), longPress = "(〈<"),
+            KeyDef(")", KeyAction.Text(')'), longPress = ")〉>"),
+            KeyDef("[", KeyAction.Text('['), longPress = "【〔〖["),
+            KeyDef("]", KeyAction.Text(']'), longPress = "】〕〗]"),
+            KeyDef("-", KeyAction.Text('-'), longPress = "-–−—"),
+        ),
+        listOf(
+            KeyDef("<", KeyAction.Text('<')),
+            KeyDef(">", KeyAction.Text('>')),
+            KeyDef("{", KeyAction.Text('{')),
+            KeyDef("}", KeyAction.Text('}')),
+            KeyDef("空格", KeyAction.Space, isSpecial = true),
+        ),
+        listOf(
+            KeyDef("@", KeyAction.Text('@'), swipeUp = '+'),
+            KeyDef("#", KeyAction.Text('#'), swipeUp = '*'),
+            KeyDef("/", KeyAction.Text('/'), swipeUp = '|'),
+            KeyDef("=", KeyAction.Text('='), swipeUp = '`'),
+            KeyDef("⌫", KeyAction.Backspace, isSpecial = true),
+        ),
+        listOf(
+            KeyDef("$", KeyAction.Text('$')),
+            KeyDef("%", KeyAction.Text('%')),
+            KeyDef("&", KeyAction.Text('&')),
+            KeyDef("中英", KeyAction.SwitchLang, isSpecial = true),
+            KeyDef("更多", KeyAction.SymbolPage, isSpecial = true),
+        ),
+        listOf(
+            KeyDef("返回", KeyAction.SwitchSymbols, isSpecial = true, isAccent = true),
+            KeyDef("123", KeyAction.NumberPad, isSpecial = true),
+            KeyDef(",", KeyAction.Text(','), swipeUp = '+'),
+            KeyDef(".", KeyAction.Text('.'), swipeUp = '*'),
             KeyDef("换行", KeyAction.Enter, isSpecial = true),
         ),
     ))

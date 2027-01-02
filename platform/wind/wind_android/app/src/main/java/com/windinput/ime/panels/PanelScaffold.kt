@@ -111,7 +111,7 @@ object PanelScaffold {
         }
         backspace?.let { gesture ->
             val btn = headerButton(context, "⌫", isBackspace = true) {}
-            BackspaceGesture(gesture, gesture::longPressDelayMs, feedback = { KeyHaptics.tap(btn) }).attach(btn)
+            BackspaceGesture(gesture, gesture::longPressDelayMs, feedback = { KeyHaptics.tap(btn, KeyHaptics.FeedbackKind.TICK) }).attach(btn)
             header.addView(
                 btn,
                 LinearLayout.LayoutParams(

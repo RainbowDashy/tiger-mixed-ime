@@ -38,6 +38,7 @@ data class Palette(
     val popupBorder: Int = border,
     val popupText: Int = text,
     val popupSelected: Int = accentSoft,
+    val popupShadow: Int = 0x29000000,
     val panelBackground: Int = surface,
 ) {
     companion object {
@@ -57,6 +58,8 @@ data class Palette(
             separator = 0xFFCBD0D9.toInt(),
             icon = 0xFF4A5163.toInt(),
             border = 0xFFE2E5EB.toInt(),
+            popupBorder = 0xFFD1D6E0.toInt(),
+            popupShadow = 0x29000000,
         )
 
         val dark = Palette(
@@ -75,6 +78,9 @@ data class Palette(
             separator = 0xFF2A3040.toInt(),
             icon = 0xFFB4BBC9.toInt(),
             border = 0xFF3A4152.toInt(),
+            popupBackground = 0xFF3A4254.toInt(),
+            popupBorder = 0xFF4D576E.toInt(),
+            popupShadow = 0x73000000,
         )
 
         @Volatile

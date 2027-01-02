@@ -1,0 +1,72 @@
+# Hex 5·5 等高符号层（7 行 × 5 键，与 hex.toml / hex_number.toml 完全同高、0px 跳动）
+#
+# 标点一律写 ASCII，由引擎与 Punct.display 联动中英形态；
+# R4 符号键上滑补齐 + * | `，保证全部 32 个 ASCII 标点均直达（点按或上滑）。
+# 右墙控制键（空格 / ⌫ / 更多 / 换行）与 hex.toml 对齐，左下「返回」与字母层「123」同位。
+
+[meta]
+id = "hex_symbols"
+name = "蜂巢符号"
+
+[[rows]]
+key = [
+  { text = "?", long_press = "?¿!" },
+  { text = "!", long_press = "!¡?" },
+  { text = ":", long_press = ":∶;" },
+  { text = ";", long_press = ";·:" },
+  { text = "\\", long_press = "\\/|" },
+]
+
+[[rows]]
+key = [
+  { text = "\"", long_press = "\"”„" },
+  { text = "'", long_press = "'’′" },
+  { text = "^", long_press_items = ["^", "……", "…"] },
+  { text = "_", long_press_items = ["_", "——", "—", "–"] },
+  { text = "~", long_press = "~≈" },
+]
+
+[[rows]]
+key = [
+  { text = "(", long_press = "(〈<" },
+  { text = ")", long_press = ")〉>" },
+  { text = "[", long_press = "【〔〖[" },
+  { text = "]", long_press = "】〕〗]" },
+  { text = "-", long_press = "-–−—" },
+]
+
+[[rows]]
+key = [
+  { text = "<" },
+  { text = ">" },
+  { text = "{" },
+  { text = "}" },
+  { label = "空格", action = "space", special = true },
+]
+
+[[rows]]
+key = [
+  { text = "@", swipe_up = "+" },
+  { text = "#", swipe_up = "*" },
+  { text = "/", swipe_up = "|" },
+  { text = "=", swipe_up = "`" },
+  { label = "⌫", action = "backspace", special = true },
+]
+
+[[rows]]
+key = [
+  { text = "$" },
+  { text = "%" },
+  { text = "&" },
+  { label = "中英", action = "switch_lang", special = true },
+  { label = "更多", action = "symbol_page", special = true },
+]
+
+[[rows]]
+key = [
+  { label = "返回", action = "switch_symbols", accent = true },
+  { label = "123", action = "number_pad", special = true },
+  { text = ",", swipe_up = "+" },
+  { text = ".", swipe_up = "*" },
+  { label = "换行", action = "enter", special = true },
+]

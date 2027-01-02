@@ -1,12 +1,17 @@
 package com.windinput.ime.keyboard
 
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.view.View
 import android.view.WindowInsets
 import android.widget.LinearLayout
 import com.windinput.ime.core.UiTrace
+import kotlin.math.ceil
 
 /**
  * 输入法根视图：候选条 + 面板区的容器，负责**手势导航条/导航栏避让**。
@@ -21,6 +26,9 @@ import com.windinput.ime.core.UiTrace
 class InputRootView(context: Context) : LinearLayout(context) {
 
     private val bottomSpacer = View(context)
+    private val keyPreview = KeyPreviewRenderer(resources.displayMetrics.density)
+    private val previewKeyRect = Rect()
+    private val previewAnchorRect = Rect()
 
     /**
      * 当前的避让高度。**不能从 0 起步**：系统的 insets 要等窗口第一次布局之后才派发，
@@ -70,6 +78,7 @@ class InputRootView(context: Context) : LinearLayout(context) {
         orientation = VERTICAL
         background = ColorDrawable(Palette.current.background)
         fitsSystemWindows = false
+        setWillNotDraw(false)
         addView(bottomSpacer, LayoutParams(LayoutParams.MATCH_PARENT, insetBottom))
         // 诊断：布局落定后的实测高度。空白是我们垫的（spacer 高）还是系统给的窗口比内容大
         // （根视图高 − 内容高 − spacer 高 > 0），只有实测值分得清。尺寸没变不重复记
@@ -98,6 +107,77 @@ class InputRootView(context: Context) : LinearLayout(context) {
         } else {
             super.addView(child, childCount - 1, params)
         }
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (keyPreview.draw(canvas, SystemClock.uptimeMillis())) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        keyPreview.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    /** 在根层自绘按键预览气泡：实时将 [keyRectInAnchor] 与锚点边界换算到根视图坐标系。 */
+    fun showKeyPreview(anchorView: View, keyRectInAnchor: RectF, label: String) {
+        if (label.isEmpty() || anchorView.width <= 0 || anchorView.height <= 0) {
+            cancelKeyPreview()
+            return
+        }
+        previewKeyRect.set(
+            keyRectInAnchor.left.toInt(),
+            keyRectInAnchor.top.toInt(),
+            ceil(keyRectInAnchor.right.toDouble()).toInt(),
+            ceil(keyRectInAnchor.bottom.toDouble()).toInt(),
+        )
+        previewAnchorRect.set(0, 0, anchorView.width, anchorView.height)
+        try {
+            offsetDescendantRectToMyCoords(anchorView, previewKeyRect)
+            offsetDescendantRectToMyCoords(anchorView, previewAnchorRect)
+        } catch (_: IllegalArgumentException) {
+            return
+        }
+        keyPreview.show(
+            keyRect = KeyPreviewState.Bounds(
+                previewKeyRect.left.toFloat(),
+                previewKeyRect.top.toFloat(),
+                previewKeyRect.right.toFloat(),
+                previewKeyRect.bottom.toFloat(),
+            ),
+            clampBounds = KeyPreviewState.Bounds(
+                previewAnchorRect.left.toFloat(),
+                previewAnchorRect.top.toFloat(),
+                previewAnchorRect.right.toFloat(),
+                previewAnchorRect.bottom.toFloat(),
+            ),
+            label = label,
+            density = resources.displayMetrics.density,
+            nowMs = SystemClock.uptimeMillis(),
+        )
+        invalidate()
+    }
+
+    /** 正常抬手后让预览气泡进入最短驻留 + 淡出。 */
+    fun releaseKeyPreview() {
+        if (keyPreview.release(SystemClock.uptimeMillis())) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    /** 手势接管、取消、切面板、拖动单手条或隐藏键盘时 0ms 瞬时清空气泡。 */
+    fun cancelKeyPreview() {
+        if (keyPreview.cancel()) {
+            invalidate()
+        }
+    }
+
+    /** 主题切换后刷新根层预览气泡画笔配色并重绘。 */
+    fun applyKeyPreviewTheme() {
+        keyPreview.applyTheme(resources.displayMetrics.density)
+        invalidate()
     }
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {

@@ -85,10 +85,56 @@ class BackspaceGesture(
     private var keyRect = RectF()
     private var density = 1f
 
+    private var isCancelling = false
+
+    private val hapticListener = object : Listener {
+        override fun onDelete() = listener.onDelete()
+
+        override fun onSelect(count: Int) {
+            if (!isCancelling) {
+                anchor?.let {
+                    val kind = if (count == 0) KeyHaptics.FeedbackKind.BOUNDARY else KeyHaptics.FeedbackKind.TICK
+                    KeyHaptics.tap(it, kind)
+                }
+            }
+            listener.onSelect(count)
+        }
+
+        override fun onSelectionDelete() {
+            anchor?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY) }
+            listener.onSelectionDelete()
+        }
+
+        override fun onDeleteBeforeCursor() {
+            anchor?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY) }
+            listener.onDeleteBeforeCursor()
+        }
+
+        override fun onClearAll() {
+            anchor?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY) }
+            listener.onClearAll()
+        }
+
+        override fun onRestoreDeleted() {
+            anchor?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.ACTION_KEY) }
+            listener.onRestoreDeleted()
+        }
+
+        override fun swipeEnabled(): Boolean = listener.swipeEnabled()
+
+        override fun canRestoreDeleted(): Boolean = listener.canRestoreDeleted()
+
+        override fun longPressDelayMs(): Long = listener.longPressDelayMs()
+    }
+
     private val timer = object : BackspaceGestureMachine.Timer {
         private val fire = Runnable {
             if (!machine.isPressed) return@Runnable
-            feedback?.invoke()
+            if (feedback != null) {
+                feedback.invoke()
+            } else {
+                anchor?.let { KeyHaptics.tap(it, KeyHaptics.FeedbackKind.TICK) }
+            }
             machine.onTimer()
         }
 
@@ -113,7 +159,7 @@ class BackspaceGesture(
         if (!::machine.isInitialized || machineDensity != density) {
             machineDensity = density
             machine = BackspaceGestureMachine(
-                BackspaceGestureMachine.Config.forDensity(density), listener, timer, ::onBubble,
+                BackspaceGestureMachine.Config.forDensity(density), hapticListener, timer, ::onBubble,
             )
         }
         dismissBubble()
@@ -136,7 +182,14 @@ class BackspaceGesture(
     }
 
     fun cancel() {
-        if (::machine.isInitialized) machine.cancel()
+        if (::machine.isInitialized) {
+            isCancelling = true
+            try {
+                machine.cancel()
+            } finally {
+                isCancelling = false
+            }
+        }
         dismissBubble()
     }
 
@@ -171,7 +224,7 @@ class BackspaceGesture(
                 MotionEvent.ACTION_DOWN -> {
                     pointerId = e.getPointerId(0)
                     v.isPressed = true
-                    KeyHaptics.tap(v)
+                    KeyHaptics.tap(v, KeyHaptics.FeedbackKind.ACTION_KEY)
                     down(v, RectF(0f, 0f, v.width.toFloat(), v.height.toFloat()), e.x, e.y)
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -219,7 +272,9 @@ class BackspaceGesture(
         }
         bubbleView?.visibility = View.VISIBLE
         bubbleShown = true
-        if (wasShown && state != Bubble.IDLE && state != Bubble.RESTORE) KeyHaptics.tap(view)
+        if (wasShown && state != Bubble.IDLE && state != Bubble.RESTORE) {
+            KeyHaptics.tap(view, KeyHaptics.FeedbackKind.TICK)
+        }
     }
 
     private fun hideBubble() {
