@@ -107,20 +107,81 @@ class HexGestureClassifierTest {
         assertTrue("expected CCW ratchet steps with drifting center, got $ccwSteps", ccwSteps.size >= 2 && ccwSteps.all { it.delta == -1 })
     }
 
-    // ── 英文滑行态画圈接管 & 常见滑行词不误触发 ──
+    // ── 英文滑行态锁定不误触棘轮 & 常见折返/兜圈词回归 ──
 
     @Test
-    fun glideModeRatchetTakesOverAndCancelsGlide() {
+    fun glideModeClosedLoopStaysInGlideAndNeverTriggersRatchet() {
         val c = classifier()
         val r = 28f
         val cx = 120f
         val cy = 120f
         c.onDown(cx, cy - r, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR)
-        val events = feedCircle(c, cx, cy, r, startDeg = -90f, sweepDeg = 270f, steps = 40)
-        assertEquals(HexGestureClassifier.Mode.RATCHET, c.mode)
-        assertTrue("should emit GlideCancel before RatchetStart", events.contains(HexGestureClassifier.Event.GlideCancel))
-        assertTrue(events.contains(HexGestureClassifier.Event.RatchetStart(1)))
-        assertTrue(events.indexOf(HexGestureClassifier.Event.GlideCancel) < events.indexOf(HexGestureClassifier.Event.RatchetStart(1)))
+        val events = feedCircle(c, cx, cy, r, startDeg = -90f, sweepDeg = 420f, steps = 60)
+        assertEquals(HexGestureClassifier.Mode.GLIDE, c.mode)
+        assertTrue(
+            "glide mode must never emit ratchet/cursor events on closed loop, got $events",
+            events.none {
+                it is HexGestureClassifier.Event.RatchetStart ||
+                    it is HexGestureClassifier.Event.RatchetStep ||
+                    it is HexGestureClassifier.Event.CursorStep
+            },
+        )
+        assertTrue(events.contains(HexGestureClassifier.Event.GlideStart))
+        assertTrue(events.contains(HexGestureClassifier.Event.GlideMove))
+        assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), c.onUp(cx, cy - r, 620L, leftStartKey = true))
+    }
+
+    @Test
+    fun hexGlideWordYouAndWhyStayInGlideWithoutCursorMovement() {
+        val grid = HexGeometry.layout(KeyboardLayouts.hex, 360f, 1f, 3.4f, 3f, 3.2f)
+        val byChar = grid.cells.mapNotNull { cell ->
+            val ch = (cell.key.action as? KeyAction.Text)?.char ?: return@mapNotNull null
+            if (ch in 'a'..'z') ch to cell else null
+        }.toMap()
+
+        for (word in listOf("you", "why")) {
+            val c = classifier()
+            val pts = word.map { byChar.getValue(it) }
+            c.onDown(
+                pts.first().cx,
+                pts.first().cy,
+                0L,
+                isTopRow = pts.first().row == 0,
+                hasSwipeUp = true,
+                glideEligible = true,
+                isSpaceKey = false,
+                lrGesture = HexLrGesture.CURSOR,
+            )
+            var t = 0L
+            var enteredGlide = false
+            val allEvents = mutableListOf<HexGestureClassifier.Event>()
+            for (i in 0 until pts.lastIndex) {
+                val a = pts[i]
+                val b = pts[i + 1]
+                val evs = feedLine(c, a.cx, a.cy, b.cx, b.cy, steps = 8, t0 = t, t1 = t + 80L)
+                t += 80L
+                allEvents += evs
+                if (evs.contains(HexGestureClassifier.Event.GlideStart)) enteredGlide = true
+                if (enteredGlide) {
+                    assertEquals("word '$word' must stay in Mode.GLIDE", HexGestureClassifier.Mode.GLIDE, c.mode)
+                }
+            }
+            assertTrue("word '$word' must enter GLIDE", enteredGlide)
+            assertEquals("word '$word' must end move in Mode.GLIDE", HexGestureClassifier.Mode.GLIDE, c.mode)
+            assertTrue(
+                "word '$word' must never emit RatchetStart/RatchetStep/CursorStep, got $allEvents",
+                allEvents.none {
+                    it is HexGestureClassifier.Event.RatchetStart ||
+                        it is HexGestureClassifier.Event.RatchetStep ||
+                        it is HexGestureClassifier.Event.CursorStep
+                },
+            )
+            assertEquals(
+                "word '$word' should commit glide",
+                listOf(HexGestureClassifier.Event.GlideCommit),
+                c.onUp(pts.last().cx, pts.last().cy, t + 10L, leftStartKey = true),
+            )
+        }
     }
 
     @Test
@@ -131,22 +192,61 @@ class HexGestureClassifierTest {
             if (ch in 'a'..'z') ch to cell else null
         }.toMap()
 
-        for (word in listOf("you", "around", "cool", "world", "hello", "good", "look", "moon", "loop", "google")) {
+        for (word in listOf("you", "why", "for", "and", "the", "try", "true", "year", "were", "that", "around", "people", "cool", "world", "hello", "good", "look", "moon", "loop", "google")) {
             val c = classifier()
             val pts = word.map { byChar.getValue(it) }
             c.onDown(pts.first().cx, pts.first().cy, 0L, isTopRow = pts.first().row == 0, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR)
             var t = 0L
-            var sawRatchet = false
+            var sawBadEvent = false
             for (i in 0 until pts.lastIndex) {
                 val a = pts[i]
                 val b = pts[i + 1]
                 val evs = feedLine(c, a.cx, a.cy, b.cx, b.cy, steps = 8, t0 = t, t1 = t + 80L)
                 t += 80L
-                if (evs.any { it is HexGestureClassifier.Event.RatchetStart }) sawRatchet = true
+                if (evs.any {
+                        it is HexGestureClassifier.Event.RatchetStart ||
+                            it is HexGestureClassifier.Event.RatchetStep ||
+                            it is HexGestureClassifier.Event.CursorStep
+                    }
+                ) {
+                    sawBadEvent = true
+                }
             }
-            assertFalse("word '$word' must not trigger ratchet (mode=${c.mode})", sawRatchet)
+            assertFalse("word '$word' must not trigger ratchet/cursor (mode=${c.mode})", sawBadEvent)
             val up = c.onUp(pts.last().cx, pts.last().cy, t + 10L, leftStartKey = true)
             assertEquals("word '$word' should commit glide", listOf(HexGestureClassifier.Event.GlideCommit), up)
+        }
+    }
+
+    @Test
+    fun nonGlideKeysKeepRatchetAndCursorPreemption() {
+        // 1. 空格键、2. 非字母键、3. 关闭滑行后的字母键
+        val cases = listOf(
+            Triple("space", true, false),
+            Triple("non-letter", false, true),
+            Triple("glide-disabled", false, true),
+        )
+        for ((label, isSpace, hasSwipeUp) in cases) {
+            val c = classifier()
+            val cx = 140f
+            val cy = 140f
+            val r = 28f
+            c.onDown(cx, cy - r, 0L, isTopRow = false, hasSwipeUp = hasSwipeUp, glideEligible = false, isSpaceKey = isSpace, lrGesture = HexLrGesture.CURSOR, spaceCursorEnabled = true)
+            val evs = feedCircle(c, cx, cy, r, startDeg = -90f, sweepDeg = 270f, steps = 36)
+            assertEquals("$label must enter RATCHET", HexGestureClassifier.Mode.RATCHET, c.mode)
+            assertTrue("$label must emit RatchetStart(1)", evs.contains(HexGestureClassifier.Event.RatchetStart(1)))
+            val steps = evs.filterIsInstance<HexGestureClassifier.Event.RatchetStep>()
+            assertTrue("$label expected >=2 CW steps at 60deg, got $steps", steps.size >= 2 && steps.all { it.delta == 1 })
+
+            // CURSOR -> RATCHET 抢占
+            val c2 = classifier()
+            c2.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = hasSwipeUp, glideEligible = false, isSpaceKey = isSpace, lrGesture = HexLrGesture.CURSOR, spaceCursorEnabled = true)
+            val straight = feedLine(c2, 100f, 100f, 145f, 100f, steps = 6, t0 = 0L, t1 = 60L)
+            assertEquals("$label straight drag must enter CURSOR", HexGestureClassifier.Mode.CURSOR, c2.mode)
+            assertTrue("$label straight drag must emit CursorStep", straight.any { it is HexGestureClassifier.Event.CursorStep })
+            val arc = feedCircle(c2, cx = 145f, cy = 136f, radius = 36f, startDeg = -90f, sweepDeg = 260f, steps = 36, t0 = 60L)
+            assertEquals("$label curve after cursor must preempt into RATCHET", HexGestureClassifier.Mode.RATCHET, c2.mode)
+            assertTrue("$label curve must emit RatchetStart", arc.any { it is HexGestureClassifier.Event.RatchetStart })
         }
     }
 
@@ -359,7 +459,7 @@ class HexGestureClassifierTest {
         assertTrue(nsMoves.any { it is HexGestureClassifier.Event.CursorStep })
     }
 
-    // ── P0-4：英文滑行态预览反悔取消不误触 GlideStart/GlideCommit + 交接去重与 140° 抢占 ──
+    // ── P0-4：英文滑行态预览反悔取消不误触 GlideStart/GlideCommit + 交接去重与锁定 GLIDE ──
 
     @Test
     fun glidePreviewPullbackAndInKeyTimeoutDoNotTriggerGlide() {
@@ -390,21 +490,20 @@ class HexGestureClassifierTest {
     }
 
     @Test
-    fun glideHandoffHasNoDuplicatePointsAndStillSupports140DegRatchetPreemption() {
+    fun glideHandoffHasNoDuplicatePointsAndFullCircleStaysInGlide() {
         val c = classifier()
         val r = 28f
         val cx = 140f
         val cy = 140f
         c.onDown(cx, cy - r, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR)
         var enteredGlide = false
-        var enteredRatchet = false
-        var sawGlideCancel = false
+        var sawRatchetOrCursor = false
         val bx = FloatArray(128)
         val by = FloatArray(128)
         val bt = LongArray(128)
         var copiedAtGlideStart = 0
         for (i in 1..48) {
-            val deg = -90f + 300f * (i.toFloat() / 48f)
+            val deg = -90f + 360f * (i.toFloat() / 48f)
             val rad = deg * PI / 180.0
             val x = cx + r * cos(rad).toFloat()
             val y = cy + r * sin(rad).toFloat()
@@ -418,14 +517,20 @@ class HexGestureClassifierTest {
                     assertFalse("duplicate point at index $j: (${bx[j]}, ${by[j]}, ${bt[j]})", dup)
                 }
             }
-            if (evs.contains(HexGestureClassifier.Event.GlideCancel)) sawGlideCancel = true
-            if (evs.any { it is HexGestureClassifier.Event.RatchetStart }) enteredRatchet = true
+            if (evs.any {
+                    it is HexGestureClassifier.Event.RatchetStart ||
+                        it is HexGestureClassifier.Event.RatchetStep ||
+                        it is HexGestureClassifier.Event.CursorStep
+                }
+            ) {
+                sawRatchetOrCursor = true
+            }
         }
-        assertTrue("must enter GLIDE before 140deg ratchet preemption", enteredGlide)
-        assertTrue("must emit GlideCancel on 140deg ratchet preemption", sawGlideCancel)
-        assertTrue("must enter RATCHET after 140deg circle", enteredRatchet)
-        assertEquals(HexGestureClassifier.Mode.RATCHET, c.mode)
+        assertTrue("must enter GLIDE", enteredGlide)
+        assertFalse("must never emit ratchet or cursor events during glide circle", sawRatchetOrCursor)
+        assertEquals(HexGestureClassifier.Mode.GLIDE, c.mode)
         assertEquals("buffer must not keep growing after entering GLIDE", copiedAtGlideStart, c.bufferedCount)
+        assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), c.onUp(cx, cy - r, 500L, leftStartKey = true))
     }
 
     // ── 任务一：正下滑 ↓ 零 Shift 大写（滑行开启 & 关闭双模式） ──

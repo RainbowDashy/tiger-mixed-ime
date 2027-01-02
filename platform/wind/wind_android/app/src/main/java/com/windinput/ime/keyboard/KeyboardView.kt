@@ -1970,11 +1970,6 @@ class KeyboardView(context: Context) : View(context) {
                     invalidate()
                 }
                 HexGestureClassifier.Event.GlideCommit -> commitActiveGlide(x, y, eventTimeMs)
-                HexGestureClassifier.Event.GlideCancel -> {
-                    listener?.onGlideCancel()
-                    resetGlideState(clearTrail = true)
-                    invalidate()
-                }
                 HexGestureClassifier.Event.TapCommit -> {
                     val skipTap = longPressFired || popupManager.isPopupShown
                     val sampleCell = if (!skipTap && isHexLetters && !inSlotFocus && isLowerAsciiLetterKey(key)) pressedHexCell else null

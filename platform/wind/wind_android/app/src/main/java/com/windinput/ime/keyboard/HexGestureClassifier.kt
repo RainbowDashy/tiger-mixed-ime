@@ -26,12 +26,14 @@ enum class HexLrGesture(val configValue: String) {
  * 统一协调四类手势（退格键除外，由 [BackspaceGesture] 独立处理）：
  * 1. **上滑数字 / 符号 / 功能**：与英文滑行共存，顶排 `R0` 正北直划无条件出数字，
  *    其余键短直划（`30..70dp`, `<220ms`, `±25°`, 直度 `>=0.92`）出符号；
- * 2. **英文滑行无缝交接**：从 `ACTION_DOWN` 起缓冲原始轨迹点列，一旦偏离正北短直划窗口即发
- *    [Event.GlideStart]，由调用方读取 [copyBufferedPoints] 零丢点移交 FUTO 滑行；
- * 3. **任意位置画圈棘轮旋钮（Ratchet Dial）**：以 `>=8dp` 位移向量累计有符号转角 `ΣΔθ`
- *    （屏幕坐标 `x→右, y→下`，CW = `+1`，CCW = `-1`），天然跟踪动态圆心；
- *    进入后每 `±60°` 发射 [Event.RatchetStep] 并支持顺逆平滑反转；
- * 4. **左右直滑解耦**：[HexLrGesture.CURSOR] 连续步进、[HexLrGesture.DELETE_RESTORE]
+ * 2. **英文滑行无缝交接**：从 `ACTION_DOWN` 起缓冲原始轨迹点列，一旦偏离正北/正南短直划窗口即发
+ *    [Event.GlideStart]，由调用方读取 [copyBufferedPoints] 零丢点移交 FUTO 滑行；进入 [Mode.GLIDE]
+ *    后全程锁存至抬手，绝不被画圈棘轮或光标手势抢占（避免 `you`/`why` 等折返/兜圈词误移光标）；
+ * 3. **画圈棘轮旋钮（Ratchet Dial，仅非滑行态生效）**：在 `glideEligible == false` 的按键上
+ *    （空格键、非字母键、`SlotFocus` 改字态及关闭滑行时的全键盘），以 `>=8dp` 位移向量累计有符号转角
+ *    `ΣΔθ`（屏幕坐标 `x→右, y→下`，CW = `+1`，CCW = `-1`），天然跟踪动态圆心；
+ *    进入后每 `±60°` 发射 [Event.RatchetStep] 并支持顺逆平滑反转，也支持从 [Mode.CURSOR] 抢占进入；
+ * 4. **左右直滑解耦（仅非滑行态生效）**：[HexLrGesture.CURSOR] 连续步进、[HexLrGesture.DELETE_RESTORE]
  *    仅在抬手时判定直滑（绝不中途误删）、[HexLrGesture.OFF] 禁用左右直滑。
  */
 class HexGestureClassifier(
@@ -56,9 +58,6 @@ class HexGestureClassifier(
         val ratchetCursorDeg: Float = 100f,
         val ratchetCursorPathPx: Float = 44f * density,
         val ratchetCursorMaxStraightness: Float = 0.82f,
-        val ratchetGlideDeg: Float = 140f,
-        val ratchetGlidePathPx: Float = 52f * density,
-        val ratchetGlideMaxStraightness: Float = 0.78f,
         val maxTurnSpikeDeg: Float = 135f,
         val northMaxAngleDeg: Float = 25f,
         val northMinStraightness: Float = 0.92f,
@@ -94,7 +93,6 @@ class HexGestureClassifier(
         data object GlideStart : Event
         data object GlideMove : Event
         data object GlideCommit : Event
-        data object GlideCancel : Event
         data object TapCommit : Event
         data object CancelTap : Event
     }
@@ -230,6 +228,7 @@ class HexGestureClassifier(
 
     fun onMove(x: Float, y: Float, tMs: Long, leftStartKey: Boolean): List<Event> {
         if (mode == Mode.IDLE) return emptyList()
+        if (mode == Mode.GLIDE) return listOf(Event.GlideMove)
         if (glideEligible && mode == Mode.UNDECIDED) {
             appendPoint(x, y, tMs, force = false)
         }
@@ -247,7 +246,7 @@ class HexGestureClassifier(
 
         val events = ArrayList<Event>(2)
         if (glideEligible) {
-            handleGlideEligibleMove(x, y, tMs, leftStartKey, dx, dyUp, netDist, effPathLen, straightness, events)
+            handleGlideEligibleMove(x, y, tMs, leftStartKey, dx, dyUp, netDist, straightness, events)
         } else {
             handleStandardMove(x, y, leftStartKey, dx, dyUp, netDist, effPathLen, straightness, events)
         }
@@ -380,36 +379,9 @@ class HexGestureClassifier(
         dx: Float,
         dyUp: Float,
         netDist: Float,
-        effPathLen: Float,
         straightness: Float,
         events: MutableList<Event>,
     ) {
-        if (abs(signedTurnDeg) >= config.ratchetGlideDeg &&
-            effPathLen >= config.ratchetGlidePathPx &&
-            straightness <= config.ratchetGlideMaxStraightness
-        ) {
-            if (mode == Mode.GLIDE) events += Event.GlideCancel
-            if (swipePreviewShown) {
-                swipePreviewShown = false
-                swipeArmed = false
-                events += Event.SwipeUpCancel
-            }
-            if (swipeDownPreviewShown) {
-                swipeDownPreviewShown = false
-                swipeDownArmed = false
-                events += Event.SwipeDownCapCancel
-            }
-            mode = Mode.RATCHET
-            ratchetAccumDeg = 0f
-            events += Event.RatchetStart(if (signedTurnDeg > 0f) 1 else -1)
-            return
-        }
-
-        if (mode == Mode.GLIDE) {
-            events += Event.GlideMove
-            return
-        }
-
         val elapsed = (tMs - downT).coerceAtLeast(0L)
         val allowSwipeUp = hasSwipeUp && swipeSymbolsEnabled
         val isNorth = allowSwipeUp &&

@@ -3034,7 +3034,7 @@ class WindInputImeService :
     ) {
         if (!::glideEngine.isInitialized || !canGlideInCurrentMode) return
         glideDraggingNow = true
-        // 中文组码态拖动预览不覆盖中文候选栏（取消或画圈进棘轮时中文预编辑毫发无伤）
+        // 中文组码态拖动预览不覆盖中文候选栏（取消时中文预编辑毫发无伤）
         if (composing) return
         val previewEditorSession = editorSession
         val previewLatin = latinInput
