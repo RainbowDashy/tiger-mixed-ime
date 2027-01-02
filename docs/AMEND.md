@@ -81,12 +81,12 @@ stateDiagram-v2
      - `Normal` 态：`Shift+←` 直接跳入最后一个词块起点（`AmendEntryKind::RightmostChunk`）；`Shift+Tab` 执行常规候选反向翻页（`PagePrev`）。
      - `SlotFocus` 态：`Tab` 按 `next_word_chunk_wrapping` 循环跳至下一词块起点（若当前已有 `aux`，先钉死 `#1` 再跳向下一疑点或下一词块；若在有效 `SlotDraft`，先原子替换再跳至下一词块）；`Shift+Tab` 按 `prev_word_chunk_wrapping` 反向循环；`Shift+←` 向左跳至上一词块起点（左端钳制到 `0`）；`Shift+→` 向右跳至下一词块起点，已在末词块时提交有效 `aux`/`SlotDraft` 并退出到 `Normal`。
 3. **第 3 级：逐字步进（`←` / `→`）、O(1) 点击直达与空闲 `→` 热接力**
-   - `Normal` 态按 `←`（`AmendEntryKind::Rightmost`）落到最右 span（`top_span_len - 1`）；触屏/脚本发送 `KeyAction::FocusAmendSpan { span_index }` 一步直达 `span_index.min(top_span_len - 1)`。
+   - `Normal` 态按 `←`（`AmendEntryKind::Rightmost`）落到最右 span（`top_span_len - 1`）；触屏/脚本发送 `KeyAction::FocusAmendSpan { span_index }` 一步直达 `span_index.min(top_span_len - 1)`。在 `SlotFocus` 内点击同一槽保持当前未定 `aux`/`SlotDraft` 不误清；点击不同槽时若存在 pending `aux` 则先钉死 `#1` 重解再切焦，若存在有效 `SlotDraft` 则先写回重解（并按区间平移定位）再切焦，仅对无/无效 1 键草稿轻量丢弃并切焦。
    - `SlotFocus` 态按 `←` 退至 `span_index.saturating_sub(1)`（丢弃未定 `aux`/`SlotDraft`）；按 `→`：
      - 若 `aux` 非空：钉死 `#1` 并退回 `Normal`，武装 `resume_next_span = Some(span_index + 1)`；
      - 若在有效 `SlotDraft`：原子替换编码后直接步进至 `cur_idx + 1`（或句尾退出回 `Normal`）；
      - 其余情况（洁净焦格或未完成草稿）：丢弃未完成草稿并步进至 `span_index + 1`，已在最右 span 时退出回 `Normal`。
-   - **空闲 `→` 热接力（`resume_next_span`）**：在 `SlotFocus` 中通过 `1-9` 选字、敲满辅码自动钉死、`→` 确认辅码、选用 `重切·↔`（武装 `rc.right_span_idx + 1`）或选定 `SlotDraft` 候选（武装 `new_sp_idx + 1`）回到 `Normal` 时，会话保持在常规态（不卡在粘性模式，直接打字母即可续写句子），同时 `AmendUiState.resume_next_surface` 暴露下一字面提示（如 `→ 改「蛋」`）。此时轻按 `→` 或 `Shift+→` 即刻切入 `SlotFocus` 聚焦该下一字位；任意其他按键（非 `Right`/`ShiftRight`）立即清零 `resume_next_span`。
+   - **空闲 `→` 热接力（`resume_next_span`）**：在 `SlotFocus` 中通过 `1-9` 选字、敲满辅码自动钉死、`→` 确认辅码、选用 `重切·↔`（相邻对武装 `rc.right_span_idx + 1`，单槽 `4 → 2+2` 武装 `rc.right_span_idx + 2`）或选定 `SlotDraft` 候选（武装 `new_sp_idx + 1`）回到 `Normal` 时，会话保持在常规态（不卡在粘性模式，直接打字母即可续写句子），同时 `AmendUiState.resume_next_surface` 暴露下一字面提示（如 `→ 改「蛋」`）。此时轻按 `→` 或 `Shift+→` 即刻切入 `SlotFocus` 聚焦该下一字位；任意其他按键（非 `Right`/`ShiftRight`）立即清零 `resume_next_span`。
 
 ### 2.3 隔离 `SlotDraft` 单字母退格与原地改码
 
@@ -110,9 +110,9 @@ stateDiagram-v2
 当两相邻汉字 span 发生编码切分偏移（如 `2+3 ↔ 3+2`、`3+1 ↔ 2+2`、`3+3 ↔ 2+4`）而原始按键完全正确时，无需退格重打：
 
 1. **自动重切候选（`build_resegment_candidates`）**：
-   - 仅在洁净 `SlotFocus`（`aux == ""` 且 `!editing_raw`）时运行；检查 `(span_index - 1, span_index)` 与 `(span_index, span_index + 1)` 两组相邻可重切 CJK span（`is_resegmentable_cjk_span` 允许 1..=4 键小写 CJK，跳过已被 `pinned_patches` 覆盖的区间），要求合并总键长在 `4..=7` 内。
-   - 枚举所有异于当前左长且左右新码长均落在 `2..=4` 的精确切分点，经 `score_resegment_split` 在双方词典活跃条目（尊重 `is_active_amend_entry`、`Tiger jx != 您`、`MohuZrm !cruise_only_prefix` 及单字/双字/全局 `*` `Hide` 规则）上用 `LocalSentenceModel::eval_local_delta` 选出最优字对，去重后将 Top 1–2 条以注释 **`重切·↔`** 追加在单字候选之后。
-   - 按数字选定某条 `重切·↔` 后，调用 `apply_resegment_patches` 在原键流上落地左右两条 `ExactSurface` 锚定补丁（**零改原始键**、`suppress_learning = true` 零习惯污染），武装 `resume_next_span = Some(rc.right_span_idx + 1)` 并退回 `Normal`。
+   - 仅在洁净 `SlotFocus`（`aux == ""` 且 `!editing_raw`）时运行；检查 `(span_index - 1, span_index)` 与 `(span_index, span_index + 1)` 两组相邻可重切 CJK span（`is_resegmentable_cjk_span` 允许 1..=4 键小写 CJK，跳过已被 `pinned_patches` 覆盖的区间），要求合并总键长在 `4..=7` 内；当焦格本身为 4 字节中文全码单槽（`raw_code.len() == 4`）时，额外检查单槽 `4 → 2+2` 拆回两个 2 码字（如魔虎 `bahb(八) → ba+hb(把候)`）。
+   - 枚举所有异于当前左长且左右新码长均落在 `2..=4` 的精确切分点（单 4 码槽固定 `2+2`），经 `score_resegment_split` / `score_single4_split_2_2` 在双方词典活跃条目（尊重 `is_active_amend_entry`、`Tiger jx != 您`、`MohuZrm !cruise_only_prefix` 及单字/双字/全局 `*` `Hide` 规则）上用 `LocalSentenceModel` 局部打分选出最优字对，去重后将 Top 1–2 条以注释 **`重切·↔`** 追加在单字候选之后。
+   - 按数字选定某条 `重切·↔` 后，调用 `apply_resegment_patches` 在原键流上落地左右两条 `ExactSurface` 锚定补丁（**零改原始键**、`2+2` 切分置 `preserve_two_code_regime = true`、`suppress_learning = true` 零习惯污染），武装 `resume_next_span = Some(rc.right_span_idx + if rc.left_span_idx == rc.right_span_idx { 2 } else { 1 })`（单槽 `4 → 2+2` 跳过新拆出的右字，直接指向其后一字）并退回 `Normal`。
 2. **`[` / `]` 1 字母边界微调（`handle_boundary_nudge`）**：
    - 在洁净 `SlotFocus` 中按 **`[`** 将边界向左移 1 字母（`abc|de → ab|cde`），按 **`]`** 将边界向右移 1 字母（`ab|cde → abc|de`）；优先作用于 `(i, i + 1)`，不可用时回落 `(i - 1, i)`。
    - 若切分后码长越出 `2..=4` 则提示 `"无法移动切分边界"`，若任一侧无有效词典编码则提示 `"切分后无有效编码"`；若已有 `aux` 非空则拒绝并提示 `"补码中不支持移动切分边界"`。

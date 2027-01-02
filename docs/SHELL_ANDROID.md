@@ -136,7 +136,7 @@ Hex 5·5 竖屏六边形蜂巢布局（7 行 × 5 键、尖顶六边形、归一
 
 ### 3.2 `focus_amend_span(span_index)` O(1) 直接切焦
 
-`TigerMobileEngine::focus_amend_span` 在确认中文非密码组合态后直接派发 `tiger_types::KeyAction::FocusAmendSpan { span_index }`：无论当前处于 `Normal` 还是 `SlotFocus`（含补码或 `SlotDraft`），`tiger-core` `Session` 均一步丢弃未定辅码/草稿并将焦点精准切至 `span_index.min(span_count - 1)`，一次性返回单帧 `CandidateUpdate`（零中间步进与闪烁）。`PreeditSegment.surface` 与 `AmendUiState` 全字段均由 `tiger-core` 直接产出，外壳层零影射缓存。
+`TigerMobileEngine::focus_amend_span` 在确认中文非密码组合态后直接派发 `tiger_types::KeyAction::FocusAmendSpan { span_index }`：`Normal` 态直接切入 `span_index.min(span_count - 1)`；`SlotFocus` 态点击同一槽保持当前未定 `aux`/`SlotDraft`，点击不同槽先自动确认 pending `aux`（钉死 `#1` 并重解）或有效 `SlotDraft`（丢弃无效 1 键草稿）再切焦至目标槽，一次性返回单帧 `CandidateUpdate`（零中间步进与闪烁）。`PreeditSegment.surface` 与 `AmendUiState` 全字段均由 `tiger-core` 直接产出，外壳层零影射缓存。
 
 ### 3.3 异步精排防竞态协议（`poll_refined_unacked` + `ack_refined` + 文本稳定选词）
 

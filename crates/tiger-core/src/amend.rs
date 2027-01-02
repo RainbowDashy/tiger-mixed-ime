@@ -889,6 +889,94 @@ impl LocalSentenceModel {
         }
         delta
     }
+
+    fn eval_split_pair_delta(
+        &self,
+        idx: usize,
+        lc: char,
+        rc: char,
+        dict: &TigerDict,
+        lm: &ZhLm,
+        pack_overlay: &PackOverlay,
+        prob_cache: &mut Option<FivegramProbCache>,
+    ) -> f64 {
+        let n = self.span_chars.len();
+        let (run_start, run_end) = self.run_bounds[idx];
+        let overlay_opt = (!pack_overlay.zh_phrases_short.is_empty()).then_some(pack_overlay);
+        let win_end = (idx + 6).min(run_end);
+        let st0 = self.pre_states[idx];
+        let (mut cur_tokens, mut cur_tail, mut cur_tail_len) = (st0.tokens, st0.zh_tail, st0.zh_tail_len);
+        let (mut cur_fg, mut cur_fg_len) = (st0.fg_hist, st0.fg_hist_len);
+        let mut delta = 0.0_f64;
+
+        for ch in [lc, rc] {
+            delta += score_cjk_step(
+                ch, cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len,
+                self.has_fg, dict, lm, overlay_opt, prob_cache.as_mut(),
+            );
+            cur_tokens = [cur_tokens[1], ContextToken::Zh(ch)];
+            (cur_tail, cur_tail_len) = push_ring(&cur_tail, cur_tail_len, ch);
+            (cur_fg, cur_fg_len) = push_ring(&cur_fg, cur_fg_len, ch as u32);
+        }
+        delta -= self.base_step_scores[idx];
+        for j in (idx + 1)..win_end {
+            let Some(ch) = self.span_chars[j] else { break };
+            let new_step = score_cjk_step(
+                ch, cur_tokens, &cur_tail, cur_tail_len, &cur_fg, cur_fg_len,
+                self.has_fg, dict, lm, overlay_opt, prob_cache.as_mut(),
+            );
+            delta += new_step - self.base_step_scores[j];
+            cur_tokens = [cur_tokens[1], ContextToken::Zh(ch)];
+            (cur_tail, cur_tail_len) = push_ring(&cur_tail, cur_tail_len, ch);
+            (cur_fg, cur_fg_len) = push_ring(&cur_fg, cur_fg_len, ch as u32);
+        }
+
+        let iso_of = |ch: char, l: Option<char>, r: Option<char>| -> f64 {
+            if self.has_fg {
+                lm.char_isolation_penalty_5g(ch, l, r)
+            } else {
+                lm.char_isolation_penalty_3g(l, ch, r, dict)
+            }
+        };
+        for j in idx.saturating_sub(1).max(run_start)..(idx + 2).min(run_end) {
+            delta += self.base_iso_penalties[j];
+        }
+        let left_ch = (idx > run_start).then(|| self.span_chars[idx - 1]).flatten();
+        let right_ch = (idx + 1 < run_end).then(|| self.span_chars[idx + 1]).flatten();
+        if let Some(lch) = left_ch {
+            let ll = (idx >= 2 && idx - 1 > run_start).then(|| self.span_chars[idx - 2]).flatten();
+            delta -= iso_of(lch, ll, Some(lc));
+        }
+        delta -= iso_of(lc, left_ch, Some(rc));
+        delta -= iso_of(rc, Some(lc), right_ch);
+        if let Some(rch) = right_ch {
+            let rr = (idx + 2 < run_end).then(|| self.span_chars[idx + 2]).flatten();
+            delta -= iso_of(rch, Some(rc), rr);
+        }
+
+        if !self.has_trailing_tail && run_end == n && idx >= run_end.saturating_sub(4) {
+            if self.has_fg {
+                let h_slice = &cur_fg[..cur_fg_len as usize];
+                let new_eos = match prob_cache.as_mut() {
+                    Some(pc) => 0.65 * lm.eos_ln_prob_5g_cached(h_slice, pc),
+                    None => 0.65 * lm.eos_ln_prob_5g(h_slice),
+                };
+                delta += new_eos - self.base_eos_score;
+            } else if let Some(last_ch) = if idx + 1 < n { self.span_chars[n - 1] } else { Some(rc) } {
+                delta += 0.45 * lm.eos_ln_prob_3g(last_ch, dict) - self.base_eos_score;
+            }
+        }
+
+        if !self.ctx_bigrams.is_empty() {
+            let iter = self.span_chars[..idx]
+                .iter()
+                .copied()
+                .chain([Some(lc), Some(rc)])
+                .chain(self.span_chars[idx + 1..].iter().copied());
+            delta += eval_cache_bonus_for_chars(iter, &self.ctx_bigrams) - self.base_cache_bonus;
+        }
+        delta
+    }
 }
 
 pub(crate) fn render_modified_sentence(spans: &[SpanDebug], edits: &[(usize, char)], pangu_spacing: bool) -> String {
@@ -1243,63 +1331,52 @@ pub(crate) struct ResegmentCandidate {
     pub score: f64,
 }
 
-/// Score the best exact-key character pair for splitting `combined_code` of `(left_span_idx, right_span_idx)`
-/// at `new_left_len` (enforcing `2..=4` on both sides, active dict entries, and Hide rules).
+/// Filter up to 8 active non-cruise-only resegment candidates for one side of a split.
+fn filter_resegment_side(
+    dict: &TigerDict,
+    scheme: InputScheme,
+    code: &str,
+    entries: &[crate::dict::DictEntry],
+) -> Vec<(char, u64)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(8);
+    for e in entries {
+        if !dict.is_active_amend_entry(e)
+            || (scheme == InputScheme::Tiger && code == "jx" && e.ch == '您')
+            || (scheme == InputScheme::MohuZrm && e.cruise_only_prefix)
+            || !seen.insert(e.ch)
+        {
+            continue;
+        }
+        out.push((e.ch, dict.entry_weight(e)));
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Shared inner loop scoring exact `(left_char, right_char)` pairs across `left_code` + `right_code`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn score_resegment_split(
-    top1: &CandidateView,
-    left_span_idx: usize,
-    right_span_idx: usize,
-    combined_start: usize,
+fn pick_best_resegment_pair(
+    left_code: &str,
+    right_code: &str,
     combined_code: &str,
-    new_left_len: usize,
-    config: &DecodeConfig,
     scheme: InputScheme,
     dict: &TigerDict,
-    lm: &ZhLm,
     store: &UserStore,
-    model_history: &str,
-    pack_overlay: &PackOverlay,
-) -> Option<ResegmentCandidate> {
-    let total_len = combined_code.len();
-    let new_right_len = total_len.checked_sub(new_left_len)?;
-    if !(2..=4).contains(&new_left_len) || !(2..=4).contains(&new_right_len) {
-        return None;
-    }
-    let left_code = &combined_code[..new_left_len];
-    let right_code = &combined_code[new_left_len..];
-
+    mut eval_delta: impl FnMut(char, char) -> f64,
+) -> Option<(char, char, f64)> {
     let mut l_raw = Vec::with_capacity(32);
     let mut r_raw = Vec::with_capacity(32);
     dict.active_entries_into(left_code, false, &mut l_raw);
     dict.active_entries_into(right_code, false, &mut r_raw);
-
-    let filter_side = |entries: &[crate::dict::DictEntry], code: &str| -> Vec<(char, u64)> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(8);
-        for e in entries {
-            if !dict.is_active_amend_entry(e)
-                || (scheme == InputScheme::Tiger && code == "jx" && e.ch == '您')
-                || (scheme == InputScheme::MohuZrm && e.cruise_only_prefix)
-                || !seen.insert(e.ch)
-            {
-                continue;
-            }
-            out.push((e.ch, dict.entry_weight(e)));
-            if out.len() >= 8 {
-                break;
-            }
-        }
-        out
-    };
-    let left_opts = filter_side(&l_raw, left_code);
-    let right_opts = filter_side(&r_raw, right_code);
+    let left_opts = filter_resegment_side(dict, scheme, left_code, &l_raw);
+    let right_opts = filter_resegment_side(dict, scheme, right_code, &r_raw);
     if left_opts.is_empty() || right_opts.is_empty() {
         return None;
     }
 
-    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
-    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(128));
     let has_overrides = store.has_candidate_overrides();
     let mut best: Option<(char, char, f64)> = None;
     let mut buf1 = [0u8; 4];
@@ -1325,35 +1402,140 @@ pub(crate) fn score_resegment_split(
                     continue;
                 }
             }
-            let delta = local_model.eval_local_delta(
-                &top1.spans,
-                &[(left_span_idx, lc), (right_span_idx, rc)],
-                config, scheme, dict, lm, store, pack_overlay, &mut prob_cache,
-            );
-            let sc = delta + 0.15 * ((1 + lw) as f64).ln() + 0.15 * ((1 + rw) as f64).ln();
+            let sc = eval_delta(lc, rc) + 0.15 * ((1 + lw) as f64).ln() + 0.15 * ((1 + rw) as f64).ln();
             if best.is_none_or(|(_, _, bs)| sc > bs) {
                 best = Some((lc, rc, sc));
             }
         }
     }
+    best
+}
 
-    best.map(|(left_char, right_char, score)| {
-        let mid = combined_start + new_left_len;
-        ResegmentCandidate {
-            left_span_idx,
-            right_span_idx,
-            left_raw_range: combined_start..mid,
-            right_raw_range: mid..(combined_start + total_len),
-            new_left_len,
-            left_char,
-            right_char,
-            score,
-        }
+/// Score the best exact-key character pair for splitting `combined_code` of `(left_span_idx, right_span_idx)`
+/// at `new_left_len` using an existing `LocalSentenceModel` and optional 5-gram cache.
+#[allow(clippy::too_many_arguments)]
+fn score_resegment_split_with_model(
+    top1: &CandidateView,
+    left_span_idx: usize,
+    right_span_idx: usize,
+    combined_start: usize,
+    combined_code: &str,
+    new_left_len: usize,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    pack_overlay: &PackOverlay,
+    local_model: &LocalSentenceModel,
+    prob_cache: &mut Option<FivegramProbCache>,
+) -> Option<ResegmentCandidate> {
+    let total_len = combined_code.len();
+    let new_right_len = total_len.checked_sub(new_left_len)?;
+    if !(2..=4).contains(&new_left_len) || !(2..=4).contains(&new_right_len) {
+        return None;
+    }
+    let left_code = &combined_code[..new_left_len];
+    let right_code = &combined_code[new_left_len..];
+
+    let (left_char, right_char, score) = pick_best_resegment_pair(
+        left_code, right_code, combined_code, scheme, dict, store,
+        |lc, rc| {
+            local_model.eval_local_delta(
+                &top1.spans,
+                &[(left_span_idx, lc), (right_span_idx, rc)],
+                config, scheme, dict, lm, store, pack_overlay, prob_cache,
+            )
+        },
+    )?;
+    let mid = combined_start + new_left_len;
+    Some(ResegmentCandidate {
+        left_span_idx,
+        right_span_idx,
+        left_raw_range: combined_start..mid,
+        right_raw_range: mid..(combined_start + total_len),
+        new_left_len,
+        left_char,
+        right_char,
+        score,
     })
 }
 
-/// Build top 1-2 plausible exact-key resegmentation candidates (`2+3 <-> 3+2`, `3+1 <-> 2+2`, etc.)
-/// adjacent to `span_index` (when clean: `aux == ""` and `!editing_raw`).
+/// Score the best exact-key character pair for splitting `combined_code` of `(left_span_idx, right_span_idx)`
+/// at `new_left_len` (enforcing `2..=4` on both sides, active dict entries, and Hide rules).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_resegment_split(
+    top1: &CandidateView,
+    left_span_idx: usize,
+    right_span_idx: usize,
+    combined_start: usize,
+    combined_code: &str,
+    new_left_len: usize,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    model_history: &str,
+    pack_overlay: &PackOverlay,
+) -> Option<ResegmentCandidate> {
+    let total_len = combined_code.len();
+    let new_right_len = total_len.checked_sub(new_left_len)?;
+    if !(2..=4).contains(&new_left_len) || !(2..=4).contains(&new_right_len) {
+        return None;
+    }
+    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
+    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(128));
+    score_resegment_split_with_model(
+        top1, left_span_idx, right_span_idx, combined_start, combined_code, new_left_len,
+        config, scheme, dict, lm, store, pack_overlay, &local_model, &mut prob_cache,
+    )
+}
+
+/// Score splitting a single 4-key CJK span at `span_index` into two 2-key spans (`4 -> 2+2`).
+#[allow(clippy::too_many_arguments)]
+fn score_single4_split_2_2(
+    top1: &CandidateView,
+    span_index: usize,
+    raw_start: usize,
+    raw_code: &str,
+    config: &DecodeConfig,
+    scheme: InputScheme,
+    dict: &TigerDict,
+    lm: &ZhLm,
+    store: &UserStore,
+    pack_overlay: &PackOverlay,
+    local_model: &LocalSentenceModel,
+    prob_cache: &mut Option<FivegramProbCache>,
+) -> Option<ResegmentCandidate> {
+    if raw_code.len() != 4 {
+        return None;
+    }
+    let (left_char, right_char, score) = pick_best_resegment_pair(
+        &raw_code[..2], &raw_code[2..4], raw_code, scheme, dict, store,
+        |lc, rc| local_model.eval_split_pair_delta(span_index, lc, rc, dict, lm, pack_overlay, prob_cache),
+    )?;
+    // Match the decoder's per-character length reward so adding a span competes fairly with adjacent pairs.
+    let extra_char_rew = if lm.has_fivegram() { 2.05 } else { config.char_reward }
+        + if scheme == InputScheme::MohuZrm {
+            if lm.has_fivegram() { 1.45 } else if top1.consumed_keys >= 6 { 2.00 } else { 0.85 }
+        } else {
+            0.0
+        };
+    Some(ResegmentCandidate {
+        left_span_idx: span_index,
+        right_span_idx: span_index,
+        left_raw_range: raw_start..(raw_start + 2),
+        right_raw_range: (raw_start + 2)..(raw_start + 4),
+        new_left_len: 2,
+        left_char,
+        right_char,
+        score: score + extra_char_rew,
+    })
+}
+
+/// Build top 1-2 plausible exact-key resegmentation candidates (`2+3 <-> 3+2`, `3+1 <-> 2+2`, `4 -> 2+2`, etc.)
+/// for `span_index` (when clean: `aux == ""` and `!editing_raw`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_resegment_candidates(
     top1: &CandidateView,
@@ -1380,7 +1562,19 @@ pub(crate) fn build_resegment_candidates(
         pairs.push((span_index, span_index + 1));
     }
 
+    let local_model = LocalSentenceModel::build(&top1.spans, model_history, dict, lm, pack_overlay);
+    let mut prob_cache = lm.has_fivegram().then(|| FivegramProbCache::with_capacity(128));
     let mut out: Vec<ResegmentCandidate> = Vec::new();
+    if cur_sp.raw_code.len() == 4
+        && !is_range_pinned(pinned_ranges, intervals[span_index].start, intervals[span_index].end)
+    {
+        if let Some(cand) = score_single4_split_2_2(
+            top1, span_index, intervals[span_index].start, &cur_sp.raw_code,
+            config, scheme, dict, lm, store, pack_overlay, &local_model, &mut prob_cache,
+        ) {
+            out.push(cand);
+        }
+    }
     for (l_idx, r_idx) in pairs {
         let (l_sp, r_sp) = (&top1.spans[l_idx], &top1.spans[r_idx]);
         if !is_resegmentable_cjk_span(l_sp) || !is_resegmentable_cjk_span(r_sp) {
@@ -1407,9 +1601,9 @@ pub(crate) fn build_resegment_candidates(
             if !(2..=4).contains(&new_r) {
                 continue;
             }
-            if let Some(cand) = score_resegment_split(
+            if let Some(cand) = score_resegment_split_with_model(
                 top1, l_idx, r_idx, combined_start, &combined, new_l,
-                config, scheme, dict, lm, store, model_history, pack_overlay,
+                config, scheme, dict, lm, store, pack_overlay, &local_model, &mut prob_cache,
             ) {
                 out.push(cand);
             }
@@ -1714,5 +1908,124 @@ mod tests {
         assert_eq!(normalize_legal_key_mask(0x03ff_ffff), 0);
         assert_eq!(normalize_legal_key_mask(0xffff_ffff), 0);
         assert_eq!(normalize_legal_key_mask(0), 0);
+    }
+
+    #[test]
+    fn test_build_resegment_candidates_single_4code_to_2_2_and_cruise_guard() {
+        let dict = TigerDict::from_yaml_for_scheme(
+            concat!(
+                "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+                "八\t740031\tbahb\n",
+                "把\t3798288\tbaum\n",
+                "候\t2064968\thbjg\n",
+                "后\t6544446\thbxf\n",
+            ),
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        let lm = ZhLm::from_tsv(
+            "U\t八\t-4.5\nU\t把\t-3.8\nU\t候\t-4.5\nU\t后\t-3.5\nB\t把候\t-0.6\nW\t把候\t2.6\nB\t把后\t-5.0\n",
+        );
+        let store = UserStore::open_in_memory().unwrap();
+        let overlay = PackOverlay::default();
+        let cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, ..DecodeConfig::default() };
+        let top1 = CandidateView {
+            text: "八".into(),
+            score: -4.5,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![mk_span("bahb", "八", SpanKind::Primary4)],
+            consumed_keys: 4,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+            is_synthetic_draft: false,
+        };
+        let resegs = build_resegment_candidates(&top1, 0, &[], &cfg, InputScheme::MohuZrm, &dict, &lm, &store, "", &overlay);
+        assert_eq!(resegs.len(), 1);
+        assert_eq!(
+            (resegs[0].left_span_idx, resegs[0].right_span_idx, resegs[0].left_raw_range.clone(), resegs[0].right_raw_range.clone(), resegs[0].left_char, resegs[0].right_char),
+            (0, 0, 0..2, 2..4, '把', '候'),
+        );
+        // Pinned 0..4 suppresses redundant split suggestion.
+        let pinned = build_resegment_candidates(&top1, 0, &[0..4], &cfg, InputScheme::MohuZrm, &dict, &lm, &store, "", &overlay);
+        assert!(pinned.is_empty());
+        // Missing right 2-code side produces no split candidate.
+        let no_split = CandidateView {
+            spans: vec![mk_span("bazz", "八", SpanKind::Primary4)],
+            ..top1
+        };
+        assert!(build_resegment_candidates(&no_split, 0, &[], &cfg, InputScheme::MohuZrm, &dict, &lm, &store, "", &overlay).is_empty());
+    }
+
+    #[test]
+    fn test_build_resegment_mid_sentence_4_to_2_2_keeps_top2_with_char_reward() {
+        // Mid-sentence MohuZrm `woykbahbge` focused at `bahb` (span 2): competing low-frequency
+        // adjacent splits (`ykb+ahb`, `ykba+hb`, `bah+bge`, `ba+hbge`) would crowd out `把候`
+        // without the single-char length reward (`char_reward + 2.00 = 3.60` for Mohu 3-gram >= 6 keys).
+        let dict = TigerDict::from_yaml_for_scheme(
+            concat!(
+                "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+                "我\t9000000\twotr\n",
+                "应\t5000000\tykgg\n",
+                "八\t740031\tbahb\n",
+                "个\t8000000\tgejr\n",
+                "把\t3798288\tbaum\n",
+                "候\t2064968\thbjg\n",
+                "后\t6544446\thbxf\n",
+                "甲\t1000\tykb\n",
+                "乙\t1000\tahb\n",
+                "丙\t1000\tykba\n",
+                "丁\t1000\thb\n",
+                "戊\t1000\tbah\n",
+                "己\t1000\tbge\n",
+                "庚\t1000\thbge\n",
+            ),
+            InputScheme::MohuZrm,
+        )
+        .unwrap();
+        let lm = ZhLm::from_tsv(concat!(
+            "U\t我\t-2.5\nU\t应\t-3.5\nU\t八\t-4.5\nU\t个\t-2.8\n",
+            "U\t把\t-3.8\nU\t候\t-4.5\nU\t后\t-3.5\n",
+            "U\t甲\t-5.0\nU\t乙\t-5.0\nU\t丙\t-5.0\nU\t丁\t-5.0\n",
+            "U\t戊\t-5.0\nU\t己\t-5.0\nU\t庚\t-5.0\n",
+            "B\t我应\t-2.0\nB\t应八\t-2.5\nB\t八个\t-2.5\n",
+            "B\t我甲\t-2.2\nB\t甲乙\t-1.8\nB\t乙个\t-2.2\n",
+            "B\t我丙\t-2.3\nB\t丙丁\t-1.9\nB\t丁个\t-2.3\n",
+            "B\t应戊\t-2.3\nB\t戊己\t-1.9\nB\t应把\t-2.4\nB\t把庚\t-1.9\n",
+            "B\t把候\t-2.8\nB\t候个\t-2.6\nB\t把后\t-3.5\nB\t后个\t-3.0\n",
+        ));
+        let store = UserStore::open_in_memory().unwrap();
+        let overlay = PackOverlay::default();
+        let cfg = DecodeConfig { input_scheme: InputScheme::MohuZrm, ..DecodeConfig::default() };
+        let top1 = CandidateView {
+            text: "我应八个".into(),
+            score: -10.0,
+            confidence: 1.0,
+            comment: None,
+            spans: vec![
+                mk_span("wo", "我", SpanKind::Primary2),
+                mk_span("yk", "应", SpanKind::Primary2),
+                mk_span("bahb", "八", SpanKind::Primary4),
+                mk_span("ge", "个", SpanKind::Primary2),
+            ],
+            consumed_keys: 10,
+            diff_ranges: Vec::new(),
+            amend_span_index: None,
+            is_regime_fallback: false,
+            genuine_score: None,
+            is_synthetic_draft: false,
+        };
+        let resegs = build_resegment_candidates(&top1, 2, &[], &cfg, InputScheme::MohuZrm, &dict, &lm, &store, "", &overlay);
+        assert_eq!(resegs.len(), 2);
+        assert!(
+            resegs.iter().any(|r| {
+                r.left_span_idx == 2
+                    && r.right_span_idx == 2
+                    && matches!((r.left_char, r.right_char), ('把', '候') | ('把', '后'))
+            }),
+            "expected mid-sentence 4->2+2 split ('把候'/'把后') in Top-2, got: {resegs:?}"
+        );
     }
 }

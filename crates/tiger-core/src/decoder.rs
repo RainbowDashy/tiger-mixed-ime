@@ -435,10 +435,28 @@ pub(crate) fn scheme_code_key<'a>(scheme: InputScheme, raw_code: &'a str) -> Cow
 }
 
 #[inline]
-const fn mohu_p34_base_tier_bonus(kind: SpanKind, has_fivegram: bool) -> f64 {
+fn mohu_is_splittable_4code(dict: &TigerDict, code: &str) -> bool {
+    let b = code.as_bytes();
+    if b.len() != 4 || !b.iter().all(u8::is_ascii_lowercase) {
+        return false;
+    }
+    let valid2 = |k0: u8, k1: u8| (dict.mohu_valid_y2_mask(k0) & (1u32 << (k1 - b'a'))) != 0;
+    valid2(b[0], b[1]) && valid2(b[2], b[3])
+}
+
+#[inline]
+const fn mohu_p34_base_tier_bonus(kind: SpanKind, has_fivegram: bool, splittable_p4: bool) -> f64 {
     match kind {
         SpanKind::Primary3 => if has_fivegram { 0.0 } else { 0.25 },
-        SpanKind::Primary4 => if has_fivegram { 0.35 } else { 0.95 },
+        SpanKind::Primary4 => {
+            if splittable_p4 {
+                if has_fivegram { -0.55 } else { -0.80 }
+            } else if has_fivegram {
+                0.35
+            } else {
+                0.95
+            }
+        }
         _ => 0.0,
     }
 }
@@ -1314,15 +1332,24 @@ fn is_valid_two_code_hyp(two: &BeamHyp) -> bool {
     zh_pairs >= 2
 }
 
-fn mohu_regime_score(hyp: &BeamHyp, has_fivegram: bool) -> f64 {
-    let delta_rew = if has_fivegram { 1.45 } else { 0.85 };
+fn mohu_regime_score(hyp: &BeamHyp, dict: &TigerDict, total_keys: usize, has_fivegram: bool) -> f64 {
+    let delta_rew = if has_fivegram {
+        1.45
+    } else if total_keys >= 6 {
+        2.00
+    } else {
+        0.85
+    };
     let mut cjk_chars = 0usize;
     let mut en_keys = 0usize;
     let mut p34_bonus = 0.0_f64;
     for (sp, sm) in hyp.spans.iter().zip(hyp.span_meta.iter()) {
         if is_zh_span_kind(sp.kind) {
             cjk_chars += sp.surface.chars().filter(|&c| is_cjk_char(c)).count();
-            p34_bonus += mohu_p34_base_tier_bonus(sp.kind, has_fivegram);
+            let splittable_p4 = sp.kind == SpanKind::Primary4
+                && total_keys >= 6
+                && mohu_is_splittable_4code(dict, &sp.raw_code);
+            p34_bonus += mohu_p34_base_tier_bonus(sp.kind, has_fivegram, splittable_p4).max(0.0);
         } else if matches!(sp.kind, SpanKind::EngAuto | SpanKind::EngCap | SpanKind::EngVerbatim) {
             en_keys += sm.raw_end.saturating_sub(sm.raw_start);
         }
@@ -1524,6 +1551,7 @@ fn run_lattice_pass(
             && ps.pack_revision == pack_revision
             && ps.engine_revision == engine_revision
             && (check_len2 || (ps.total_keys == 2) == (total_keys == 2))
+            && (!env.is_mohu_zrm() || env.two_code_pass || (ps.total_keys >= 6) == (total_keys >= 6))
         {
             let ck = compute_common_prefix_keys(&ps.segments, ps.total_keys, cur_cached_segs, total_keys);
             (ck > 0 && ck < ps.dp_ranges.len()).then_some(ck)
@@ -1768,7 +1796,7 @@ fn decode_lattice_impl(
         && total_keys >= 4
         && all_dual_or_en;
     let two_sig = if is_mohu_zrm {
-        TwoCodeSig { eligible: mohu_two_eligible, all_explicit_std: false }
+        TwoCodeSig { eligible: mohu_two_eligible || amend_preserves_two_code, all_explicit_std: false }
     } else {
         let mut sig = unique_hyps
             .first()
@@ -1836,10 +1864,15 @@ fn decode_lattice_impl(
                         true
                     } else if two_has_tail && !mix_has_tail {
                         false
+                    } else if amend_preserves_two_code
+                        && extras.amend_constraints.iter().all(|c| c.raw_end.saturating_sub(c.raw_start) == 2)
+                    {
+                        true
                     } else if !mix_has_p34 {
                         two.score >= mix.score - 1e-6
                     } else {
-                        mohu_regime_score(two, lm.has_fivegram()) >= mohu_regime_score(mix, lm.has_fivegram())
+                        mohu_regime_score(two, dict, total_keys, lm.has_fivegram())
+                            >= mohu_regime_score(mix, dict, total_keys, lm.has_fivegram())
                     }
                 }
                 (Some(two), None) if is_valid_two_code_hyp(two) => true,
@@ -3414,6 +3447,10 @@ fn populate_dual_edges(
                         Vec::new()
                     };
 
+                    let splittable_p4 = env.is_mohu_zrm()
+                        && slen == 4
+                        && total_keys >= 6
+                        && mohu_is_splittable_4code(env.dict, slice);
                     env.dict.active_entries_into(slice, allow_single1, dict_entries_buf);
                     let bucket_len = dict_entries_buf.len();
                     let limit = bucket_len.min(scan_limit);
@@ -3437,7 +3474,7 @@ fn populate_dual_edges(
                         let reading_prior = if env.is_mohu_zrm() { env.dict.reading_prior_ln(entry.ch, entry.weight) } else { 0.0 };
                         let (tier_delta, rank_penalty) = compute_zh_char_channel(
                             entry.ch, entry.kind, entry.is_explicit_short, entry.cruise_only_prefix,
-                            dict_rank, slen, total_keys, has_fivegram, env.two_code_pass, env.scheme, reading_prior, env.lm, env.config,
+                            dict_rank, slen, total_keys, has_fivegram, env.two_code_pass, env.scheme, reading_prior, splittable_p4, env.lm, env.config,
                         );
                         let user_total = if env.has_user_signals {
                             let cf_habit = env.habit_delta(None, slice, &surface);
@@ -3628,9 +3665,14 @@ fn populate_dual_edges(
                     for (i, oc) in op.chars.iter().enumerate() {
                         let sub_code = &slice[oc.code_start as usize..oc.code_end as usize];
                         let reading_prior = if env.is_mohu_zrm() { env.dict.reading_prior_ln_for_code(sub_code, oc.ch) } else { 0.0 };
+                        let sub_len = (oc.code_end - oc.code_start) as usize;
+                        let splittable_p4 = env.is_mohu_zrm()
+                            && sub_len == 4
+                            && total_keys >= 6
+                            && mohu_is_splittable_4code(env.dict, sub_code);
                         let (td, rp) = compute_zh_char_channel(
                             oc.ch, oc.kind, oc.is_explicit_short, oc.cruise_only, oc.dict_rank as usize,
-                            (oc.code_end - oc.code_start) as usize, total_keys, has_fivegram, env.two_code_pass, env.scheme, reading_prior, env.lm, env.config,
+                            sub_len, total_keys, has_fivegram, env.two_code_pass, env.scheme, reading_prior, splittable_p4, env.lm, env.config,
                         );
                         steps[i] = ZhPhraseStep {
                             ch: oc.ch, code_start: oc.code_start, code_end: oc.code_end,
@@ -4111,14 +4153,15 @@ fn compute_zh_char_channel(
     two_code_pass: bool,
     scheme: InputScheme,
     reading_prior_ln: f64,
+    splittable_p4: bool,
     lm: &ZhLm,
     config: &DecodeConfig,
 ) -> (f64, f64) {
     if scheme == InputScheme::MohuZrm {
         let (tier_delta, rp_scale) = match kind {
             SpanKind::Primary2 => (if cruise_only_prefix { -0.55 } else { 0.0 }, 1.0),
-            SpanKind::Primary3 => (mohu_p34_base_tier_bonus(kind, has_fivegram), 0.5),
-            SpanKind::Primary4 => (mohu_p34_base_tier_bonus(kind, has_fivegram), 0.25),
+            SpanKind::Primary3 => (mohu_p34_base_tier_bonus(kind, has_fivegram, false), 0.5),
+            SpanKind::Primary4 => (mohu_p34_base_tier_bonus(kind, has_fivegram, splittable_p4), 0.25),
             _ => (0.0, 1.0),
         };
         let reading_prior = reading_prior_ln * rp_scale;
@@ -4284,9 +4327,14 @@ fn align_personal_entity_steps(
         let (cs, ce, kind, is_explicit_short, cruise_only, rank) = raw_align[i];
         let sub_code = &slice[cs as usize..ce as usize];
         let reading_prior = if dict.scheme() == InputScheme::MohuZrm { dict.reading_prior_ln_for_code(sub_code, chars[i]) } else { 0.0 };
+        let sub_len = (ce - cs) as usize;
+        let splittable_p4 = dict.scheme() == InputScheme::MohuZrm
+            && sub_len == 4
+            && total_keys >= 6
+            && mohu_is_splittable_4code(dict, sub_code);
         let (td, rp) = compute_zh_char_channel(
             chars[i], kind, is_explicit_short, cruise_only, rank as usize,
-            (ce - cs) as usize, total_keys, has_fivegram, two_code_pass, dict.scheme(), reading_prior, lm, config,
+            sub_len, total_keys, has_fivegram, two_code_pass, dict.scheme(), reading_prior, splittable_p4, lm, config,
         );
         steps[i] = ZhPhraseStep { ch: chars[i], code_start: cs, code_end: ce, kind, is_explicit_short, dict_rank: rank, tier_delta: td, rank_penalty: rp };
     }
@@ -7547,7 +7595,7 @@ mod tests {
         rfx.config.rare4_protection_bonus = 0.6;
         assert!((rfx.decode_keys("abcd").candidates.iter().find(|c| c.text == "𠭶").unwrap().spans[0].tier_delta - 1.15).abs() < 1e-9);
         for (ch, rank, is_2c, exp) in [('𠭶', 2, false, 1.15), ('𠭶', 2, true, 0.55), ('我', 1, true, 1.15)] {
-            let (td, _) = compute_zh_char_channel(ch, SpanKind::Primary4, false, false, rank, 4, 4, false, is_2c, InputScheme::Tiger, 0.0, &rfx.lm, &rfx.config);
+            let (td, _) = compute_zh_char_channel(ch, SpanKind::Primary4, false, false, rank, 4, 4, false, is_2c, InputScheme::Tiger, 0.0, false, &rfx.lm, &rfx.config);
             assert!((td - exp).abs() < 1e-9);
         }
 
@@ -8092,7 +8140,7 @@ mod tests {
         assert!(badm.candidates.iter().any(|c| c.text == "㖠"));
 
         // 2. Tiger-only nin_demotion & clamp_jx_user do not apply to MohuZrm.
-        let (td_nin, _) = compute_zh_char_channel('您', SpanKind::Primary2, true, false, 1, 2, 2, false, false, InputScheme::MohuZrm, 0.0, &fx.lm, &fx.config);
+        let (td_nin, _) = compute_zh_char_channel('您', SpanKind::Primary2, true, false, 1, 2, 2, false, false, InputScheme::MohuZrm, 0.0, false, &fx.lm, &fx.config);
         assert_eq!((td_nin, clamp_jx_user(InputScheme::MohuZrm, '您', "jx", 2.0), clamp_jx_user(InputScheme::Tiger, '您', "jx", 2.0)), (0.0, 2.0, 0.0));
 
         // 3. ZhCompound2 < 1e-12 parity under MohuZrm with non-zero reading_prior_ln.
@@ -8114,8 +8162,8 @@ mod tests {
         let en_h = BeamHyp { score: -10.0, pure_lm1_score: -10.0, rendered: "Rust".into(), spans: vec![mk_span("rust", "Rust", SpanKind::EngAuto, 0.0)], span_meta: vec![SpanMeta { raw_start: 0, raw_end: 4, matched_word_w: 0.0, matched_order: 0, hist_depth: 0, is_explicit_short: false }], ..BeamHyp::default() };
         let cjk2_h = BeamHyp { score: -10.0, pure_lm1_score: -10.0, rendered: "入室".into(), spans: vec![mk_span("ru", "入", SpanKind::Primary2, 0.0), mk_span("st", "室", SpanKind::Primary2, 0.0)], span_meta: vec![sm0, SpanMeta { raw_start: 2, raw_end: 4, hist_depth: 1, ..sm0 }], ..BeamHyp::default() };
         let neg_p4 = BeamHyp { score: -8.0, pure_lm1_score: -8.0, rendered: "没".into(), spans: vec![mk_span("moss", "没", SpanKind::Primary4, -0.75)], span_meta: vec![SpanMeta { raw_start: 0, raw_end: 4, ..sm0 }], ..BeamHyp::default() };
-        assert!((mohu_regime_score(&en_h, true) - mohu_regime_score(&cjk2_h, true)).abs() < 1e-12);
-        assert!((mohu_regime_score(&neg_p4, true) - (-8.0 - 0.35 + 1.45)).abs() < 1e-12);
+        assert!((mohu_regime_score(&en_h, &fx.dict, 4, true) - mohu_regime_score(&cjk2_h, &fx.dict, 4, true)).abs() < 1e-12);
+        assert!((mohu_regime_score(&neg_p4, &fx.dict, 4, true) - (-8.0 - 0.35 + 1.45)).abs() < 1e-12);
         assert!(align_personal_entity_steps("xxxx", &['八', '点'], &fx.dict, 4, true, false, &fx.lm, &fx.config, false).is_none());
         assert!(align_personal_entity_steps("badm", &['八', '点'], &fx.dict, 4, true, false, &fx.lm, &fx.config, false).is_some());
     }
@@ -8453,5 +8501,80 @@ mod tests {
         assert!(!out_pin2.candidates[0].is_synthetic_draft);
         assert_eq!(out_pin2.candidates[1].text, "昨天看了固顶词组");
         assert_eq!(out_pin2.candidates[2].text, "昨天看了奇蛋物语");
+    }
+
+    #[test]
+    fn test_mohu_splittable_p4_restraint_prefix_parity_and_amend_two_code_preservation() {
+        let yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "我\t2000000\twotu\n",
+            "要\t1500000\tykvb\n",
+            "把\t1200000\tbaft\n",
+            "八\t900000\tbahb\n",
+            "候\t800000\thbjg\n",
+            "个\t1400000\tgejm\n",
+            "稀\t50000\txizx\n",
+            "罕\t1\tzxaa\n",
+            "罕\t500000\thjao\n",
+        );
+        let lm_tsv = concat!(
+            "U\t我\t-4.5\nU\t要\t-5.0\nU\t把\t-5.2\nU\t八\t-5.4\n",
+            "U\t候\t-6.0\nU\t个\t-4.8\nU\t稀\t-7.0\n",
+            "B\t我要\t-1.8\nB\t要八\t-2.4\nB\t八个\t-1.5\nB\t要把\t-2.0\n",
+            "B\t把候\t-4.2\nB\t候个\t-5.5\nB\t我把\t-2.5\nB\t候我\t-4.0\n",
+            "W\t八个\t2.4\n",
+        );
+        let fx = TestFixture::mohu(yaml, "", lm_tsv);
+        let tiger_fx = TestFixture::new();
+
+        // 1. Splittable 4-code detection honors active non-cruise 2-code mask and is false on Tiger.
+        assert!(mohu_is_splittable_4code(&fx.dict, "bahb"));
+        assert!(!mohu_is_splittable_4code(&fx.dict, "xizx"), "zx is cruise_only_prefix only");
+        assert!(!mohu_is_splittable_4code(&fx.dict, "baqq"));
+        assert!(!mohu_is_splittable_4code(&tiger_fx.dict, "jrjr"));
+
+        // 2. Channel tier delta: isolated 4-code keeps positive bonus; sentence-context splittable P4
+        //    receives restrained penalty while unsplittable P4 keeps positive bonus.
+        let (td_iso_3g, _) = compute_zh_char_channel('八', SpanKind::Primary4, true, false, 1, 4, 4, false, false, InputScheme::MohuZrm, 0.0, false, &fx.lm, &fx.config);
+        let (td_iso_5g, _) = compute_zh_char_channel('八', SpanKind::Primary4, true, false, 1, 4, 4, true, false, InputScheme::MohuZrm, 0.0, false, &fx.lm, &fx.config);
+        let (td_spl_3g, _) = compute_zh_char_channel('八', SpanKind::Primary4, true, false, 1, 4, 8, false, false, InputScheme::MohuZrm, 0.0, true, &fx.lm, &fx.config);
+        let (td_spl_5g, _) = compute_zh_char_channel('八', SpanKind::Primary4, true, false, 1, 4, 8, true, false, InputScheme::MohuZrm, 0.0, true, &fx.lm, &fx.config);
+        assert!((td_iso_3g - 0.95).abs() < 1e-12 && (td_iso_5g - 0.35).abs() < 1e-12);
+        assert!((td_spl_3g - (-0.80)).abs() < 1e-12 && (td_spl_5g - (-0.55)).abs() < 1e-12);
+
+        // 3. `mohu_regime_score` does not double-strip negative splittable P4, and aligns 3g delta_rew.
+        let sm4 = SpanMeta { raw_start: 0, raw_end: 4, matched_word_w: 0.0, matched_order: 1, hist_depth: 0, is_explicit_short: true };
+        let spl_h = BeamHyp {
+            score: -10.0, pure_lm1_score: -10.0, rendered: "八".into(),
+            spans: vec![mk_span("bahb", "八", SpanKind::Primary4, -0.55)],
+            span_meta: vec![sm4], ..BeamHyp::default()
+        };
+        assert!((mohu_regime_score(&spl_h, &fx.dict, 8, true) - (-10.0 + 1.45)).abs() < 1e-12);
+        assert!((mohu_regime_score(&spl_h, &fx.dict, 8, false) - (-10.0 + 2.00)).abs() < 1e-12);
+        assert!((mohu_regime_score(&spl_h, &fx.dict, 4, true) - (-10.0 - 0.35 + 1.45)).abs() < 1e-12);
+        assert!((mohu_regime_score(&spl_h, &fx.dict, 4, false) - (-10.0 - 0.95 + 0.85)).abs() < 1e-12);
+
+        // 4. Isolated 4-code `bahb -> 八` and deliberate mid-sentence `woykbahbge -> 我要八个` remain intact.
+        assert_eq!(fx.decode_keys("bahb").candidates[0].text, "八");
+        assert_eq!(fx.decode_keys("woykbahbge").candidates[0].text, "我要八个");
+
+        // 5. Incremental prefix cache parity across the `total_keys = 4 <-> 6` boundary (append & backspace).
+        check_inc_parity(&fx, "bahbgewo", [2, 3, 4, 5, 6, 7, 8, 6, 5, 4, 5, 6]);
+
+        // 6. Smart Amend `preserve_two_code_regime` on a pinned 2-code span keeps MohuZrm in 2-code regime
+        //    instead of letting Pass 1 swallow `ba+hb` into `bahb(八)`.
+        let c_pin = SpanAuxConstraint {
+            raw_start: 0, raw_end: 2,
+            kind: ConstraintKind::ExactSurface { surface: "我".into() },
+            preserve_two_code_regime: true,
+        };
+        let extras = ExtraScoringContext {
+            compound2_override: fx.comp2.as_ref(),
+            amend_constraints: &[c_pin],
+            ..Default::default()
+        };
+        let amended = fx.decode_ext(&[dual("wobahbge")], "", PackOverlay::empty_ref(), 0, &extras, None);
+        assert_eq!(amended.candidates[0].text, "我把候个");
+        assert_eq!(amended.candidates[0].spans.len(), 4);
     }
 }

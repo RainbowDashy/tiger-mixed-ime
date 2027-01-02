@@ -3992,6 +3992,7 @@ impl Session {
         aux_keys: &str,
         preserve_two_code_regime: bool,
         prev_span_index: usize,
+        explicit_target: Option<(Range<usize>, usize)>,
         live_entities: Option<&HashMap<String, f64>>,
         cancel_token: Option<NeuralCancelToken<'_>>,
         defer_neural_on_preedit: bool,
@@ -4003,29 +4004,39 @@ impl Session {
         ) {
             Ok(a) => a,
             Err(err_note) => {
-                let n = if self.amend_warning.is_some() { err_note } else { "Tab: returned to Normal" };
+                let fallback = if explicit_target.is_some() { "FocusAmendSpan: returned to Normal" } else { "Tab: returned to Normal" };
+                let n = if self.amend_warning.is_some() { err_note } else { fallback };
                 return self.exit_amend_to_normal(engine, live_entities, cancel_token, defer_neural_on_preedit, n, full_cache);
             }
         };
 
         let parsed = parse_atoms(&self.atoms);
-        let eff_cancel = if defer_neural_on_preedit && engine.has_neural() { Some(skip_neural_token()) } else { cancel_token };
-        let new_decoded = self.decode_segments_with_mode(
-            engine, &parsed.segments, live_entities, eff_cancel, false, full_cache.as_deref_mut(),
+        let new_decoded = self.decode_without_fast_phrases(
+            engine, &parsed.segments, live_entities, cancel_token, defer_neural_on_preedit, full_cache.as_deref_mut(),
         );
         self.attach_amend_cascade_if_added(added, base_decode, new_decoded.candidates.first(), new_decoded.telemetry.neural_escalated);
         let new_span_len = new_decoded.candidates.first().map_or(0, |c| c.spans.len());
         if new_span_len == 0 {
+            let note = if explicit_target.is_some() { "FocusAmendSpan: returned to Normal" } else { "Tab: returned to Normal" };
             return self.exit_amend_to_normal(
-                engine, live_entities, cancel_token, defer_neural_on_preedit, "Tab: returned to Normal", full_cache,
+                engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache,
             );
         }
         let new_used_two = self.detect_base_used_two_code(&new_decoded, full_cache.as_deref());
         let (plan_a, word_chunks) = self.compute_amend_plan_a_and_chunks(engine, &new_decoded);
-        let next_idx = plan_a
-            .top_suspect
-            .filter(|&s| s != prev_span_index)
-            .unwrap_or_else(|| next_word_chunk_wrapping(&word_chunks, prev_span_index, new_span_len));
+        let (next_idx, note) = match explicit_target {
+            Some((ref tgt_range, tgt_fallback)) => {
+                let idx = locate_target_span(&new_decoded.candidates[0].spans, tgt_range, tgt_fallback);
+                (idx, format!("FocusAmendSpan: pinned '{preferred_char}' & focused span {idx}"))
+            }
+            None => {
+                let idx = plan_a
+                    .top_suspect
+                    .filter(|&s| s != prev_span_index)
+                    .unwrap_or_else(|| next_word_chunk_wrapping(&word_chunks, prev_span_index, new_span_len));
+                (idx, format!("Tab: pinned '{preferred_char}' & moved SlotFocus -> span {idx}"))
+            }
+        };
         let char_cands = self.build_focus_cands(engine, &new_decoded, &plan_a, next_idx, "", false);
         let reseg_cands = self.build_reseg_cands(engine, &new_decoded, next_idx);
         self.resume_next_span = None;
@@ -4040,7 +4051,7 @@ impl Session {
             char_cands,
             reseg_cands,
         });
-        self.last_event_note = format!("Tab: pinned '{preferred_char}' & moved SlotFocus -> span {next_idx}");
+        self.last_event_note = note;
         self.finalize_amend_snapshot(&parsed, t0.elapsed_us(), None, engine)
     }
 
@@ -4261,7 +4272,8 @@ impl Session {
                 self.apply_resegment_patches(rc);
                 self.amend_session = None;
                 self.page_index = 0;
-                self.resume_next_span = Some(rc.right_span_idx + 1);
+                let next_after = rc.right_span_idx + if rc.left_span_idx == rc.right_span_idx { 2 } else { 1 };
+                self.resume_next_span = Some(next_after);
                 let note = format!("SlotFocus: resegmented -> '{}{}'", rc.left_char, rc.right_char);
                 return self.finish_recompute(engine, live_entities, cancel_token, defer_neural_on_preedit, note, full_cache);
             }
@@ -4585,22 +4597,6 @@ impl Session {
         let mut sess = self.amend_session.take().expect("checked in_amend_mode");
         let top_spans_len = sess.base_decode.candidates.first().map_or(0, |c| c.spans.len());
 
-        if let KeyAction::FocusAmendSpan { span_index } = norm_action {
-            if top_spans_len == 0 {
-                return self.exit_amend_to_normal(
-                    engine, live_entities, cancel_token, defer_neural_on_preedit, "FocusAmendSpan: exited", full_cache,
-                );
-            }
-            let idx = span_index.min(top_spans_len - 1);
-            return self.transition_slot_focus(sess, idx, String::new(), format!("FocusAmendSpan: focused span {idx}"), &parsed, &t0, engine);
-        }
-        if matches!(norm_action, KeyAction::Escape) {
-            self.resume_next_span = None;
-            return self.exit_amend_to_normal(
-                engine, live_entities, cancel_token, defer_neural_on_preedit, "Escape: exited SlotFocus -> Normal", full_cache,
-            );
-        }
-
         let focus_top_pin = |s: &AmendSession| -> Option<(Range<usize>, char)> {
             let ch = s.char_cands.first()?.ch;
             let tr = compute_span_key_intervals(&s.base_decode.candidates.first()?.spans).get(s.span_index)?.clone();
@@ -4609,6 +4605,60 @@ impl Session {
         let is_valid_draft = |d: &SlotDraft| -> bool {
             (!d.orig_is_cjk && !d.draft_raw.is_empty()) || (d.orig_is_cjk && d.draft_raw.len() >= 2)
         };
+
+        if let KeyAction::FocusAmendSpan { span_index } = norm_action {
+            if top_spans_len == 0 {
+                return self.exit_amend_to_normal(
+                    engine, live_entities, cancel_token, defer_neural_on_preedit, "FocusAmendSpan: exited", full_cache,
+                );
+            }
+            let target = span_index.min(top_spans_len - 1);
+            if target == sess.span_index {
+                return self.keep_slot_focus(sess, None, format!("FocusAmendSpan: kept span {target}"), &parsed, &t0, engine);
+            }
+            let target_range = compute_span_key_intervals(&sess.base_decode.candidates[0].spans)[target].clone();
+            if !sess.aux.is_empty() {
+                if let Some((tr, ch)) = focus_top_pin(&sess) {
+                    return self.pin_and_open_next_slot(
+                        engine, &sess.base_decode, tr, ch, sess.aux.len().min(2) as u8, &sess.aux,
+                        sess.base_used_two_code, sess.span_index,
+                        Some((target_range, target)),
+                        live_entities, cancel_token, defer_neural_on_preedit, full_cache,
+                    );
+                }
+            }
+            if let Some(draft) = sess.slot_draft.take() {
+                if is_valid_draft(&draft) {
+                    let shifted_target = if target_range.start >= draft.orig_raw_range.end {
+                        let orig_len = draft.orig_raw_range.end - draft.orig_raw_range.start;
+                        let new_len = draft.draft_raw.chars().count();
+                        ((target_range.start - orig_len) + new_len)..((target_range.end - orig_len) + new_len)
+                    } else {
+                        target_range
+                    };
+                    return match self.commit_valid_draft_for_slot_step(
+                        &draft, sess.span_index, "FocusAmendSpan: committed draft -> Normal",
+                        engine, live_entities, cancel_token, defer_neural_on_preedit, full_cache,
+                    ) {
+                        Ok((new_parsed, new_sess, _)) => {
+                            let new_target = locate_target_span(&new_sess.base_decode.candidates[0].spans, &shifted_target, target);
+                            self.transition_slot_focus(
+                                new_sess, new_target, String::new(),
+                                format!("FocusAmendSpan: committed draft & focused span {new_target}"), &new_parsed, &t0, engine,
+                            )
+                        }
+                        Err(snap) => snap,
+                    };
+                }
+            }
+            return self.transition_slot_focus(sess, target, String::new(), format!("FocusAmendSpan: focused span {target}"), &parsed, &t0, engine);
+        }
+        if matches!(norm_action, KeyAction::Escape) {
+            self.resume_next_span = None;
+            return self.exit_amend_to_normal(
+                engine, live_entities, cancel_token, defer_neural_on_preedit, "Escape: exited SlotFocus -> Normal", full_cache,
+            );
+        }
 
         match norm_action {
             KeyAction::PageNext | KeyAction::PagePrev => {
@@ -4649,7 +4699,7 @@ impl Session {
                     if let Some((tr, ch)) = focus_top_pin(&sess) {
                         return self.pin_and_open_next_slot(
                             engine, &sess.base_decode, tr, ch, sess.aux.len().min(2) as u8, &sess.aux,
-                            sess.base_used_two_code, sess.span_index,
+                            sess.base_used_two_code, sess.span_index, None,
                             live_entities, cancel_token, defer_neural_on_preedit, full_cache,
                         );
                     }
@@ -5218,6 +5268,15 @@ impl Session {
         );
         (snap, page_index)
     }
+}
+
+#[inline]
+fn locate_target_span(spans: &[SpanDebug], target_range: &Range<usize>, fallback: usize) -> usize {
+    let ivs = compute_span_key_intervals(spans);
+    ivs.iter()
+        .position(|iv| iv.start == target_range.start)
+        .or_else(|| ivs.iter().position(|iv| iv.start < target_range.end && iv.end > target_range.start))
+        .unwrap_or_else(|| fallback.min(spans.len().saturating_sub(1)))
 }
 
 #[inline]
@@ -8882,5 +8941,172 @@ mod tests {
         assert!(m_draft.amend_ui.as_ref().unwrap().editing_raw);
         assert_eq!(m_draft.next_key_legal_mask, 0);
         assert_eq!(sm.snapshot(&engine).next_key_legal_mask, 0);
+    }
+
+    #[test]
+    fn test_focus_amend_span_auto_confirms_aux_and_draft_and_keeps_same_slot() {
+        // 1. MohuZrm `simadeqrma`: slot 0 `si` + aux `y` (`四`), same-slot tap keeps aux,
+        //    cross-slot tap on slot 1 pins `四` on slot 0 and focuses slot 1 (`ma`).
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "司\t900000\tsikd\n",
+            "四\t400000\tsiys\n",
+            "吗\t900000\tmadx\n",
+            "的\t900000\tdebz\n",
+            "全\t900000\tqrrw\n",
+            "码\t900000\tmamg\n",
+        );
+        let mohu_lm = "U\t司\t-3.5\nU\t四\t-4.8\nU\t吗\t-3.5\nU\t的\t-3.0\nU\t全\t-4.0\nU\t码\t-4.0\n";
+        let eng_m = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+        let cfg_m = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_smart_amend: true,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        let mut sm = Session::new(cfg_m);
+        let base = feed_chars(&mut sm, &eng_m, "simadeqrma");
+        assert!(base.candidates[0].text.starts_with('司'));
+        sm.handle_key(&eng_m, KeyAction::FocusAmendSpan { span_index: 0 });
+        let aux_y = sm.handle_key(&eng_m, KeyAction::Char { ch: 'y' });
+        assert_eq!(
+            (aux_y.amend_ui.as_ref().unwrap().aux_keys.as_str(), aux_y.amend_ui.as_ref().unwrap().focus_surface.as_str()),
+            ("y", "四"),
+        );
+        // Same-slot tap preserves pending `aux` without clearing it.
+        let same = sm.handle_key(&eng_m, KeyAction::FocusAmendSpan { span_index: 0 });
+        assert_eq!(
+            (same.amend_ui.as_ref().unwrap().focus_span_index, same.amend_ui.as_ref().unwrap().aux_keys.as_str(), same.amend_ui.as_ref().unwrap().focus_surface.as_str()),
+            (Some(0), "y", "四"),
+        );
+        // Cross-slot tap on span 1 auto-pins `四` on slot 0 and moves focus cleanly to span 1 (`ma`).
+        let moved = sm.handle_key(&eng_m, KeyAction::FocusAmendSpan { span_index: 1 });
+        let ui = moved.amend_ui.as_ref().unwrap();
+        assert_eq!((ui.phase, ui.focus_span_index, ui.aux_keys.as_str(), ui.focus_raw_code.as_str(), ui.pinned_count), (AmendPhase::SlotFocus, Some(1), "", "ma", 1));
+        assert_eq!(moved.preedit_segments[0].surface, "四");
+        assert_eq!(sm.handle_key(&eng_m, KeyAction::Space).committed.as_deref().map(|t| t.chars().next()), Some(Some('四')));
+
+        // 2. Cross-slot tap auto-commits valid `SlotDraft` (including shrinking draft before target slot),
+        //    preserves same-slot `SlotDraft`, and discards invalid 1-key CJK `SlotDraft`.
+        let tiger_yaml = "...\n写\t500000\twf\n开\t500000\tka\n开\t500000\tkafq\n人\t500000\tjr\n";
+        let eng_t = Engine::from_parts(tiger_yaml, MINI_EN, "U\t写\t-4.0\nU\t开\t-4.0\nU\t人\t-4.0\n").unwrap();
+        let cfg_t = DecodeConfig { enable_smart_amend: true, enable_user_learning: false, ..DecodeConfig::default() };
+
+        // Shrinking valid draft on span 0 (`kafq` -> `ka`), same-slot keeps draft, cross-slot tap on span 1 (`wf`) commits and tracks shifted `wf` (not span 2 `jr`).
+        let mut st1 = Session::new(cfg_t.clone());
+        feed_chars(&mut st1, &eng_t, "kafqwfjr");
+        st1.handle_key(&eng_t, KeyAction::FocusAmendSpan { span_index: 0 });
+        st1.handle_key(&eng_t, KeyAction::Backspace); // `kaf`
+        st1.handle_key(&eng_t, KeyAction::Backspace); // `ka`
+        let same_d = st1.handle_key(&eng_t, KeyAction::FocusAmendSpan { span_index: 0 });
+        assert!(same_d.amend_ui.as_ref().unwrap().editing_raw && same_d.amend_ui.as_ref().unwrap().focus_raw_code == "ka");
+        let after_d = st1.handle_key(&eng_t, KeyAction::FocusAmendSpan { span_index: 1 });
+        let ui_d = after_d.amend_ui.as_ref().unwrap();
+        assert_eq!((after_d.raw_display.as_str(), ui_d.focus_span_index, ui_d.focus_raw_code.as_str(), ui_d.editing_raw), ("kawfjr", Some(1), "wf", false));
+
+        // Invalid 1-key CJK draft (`jr` -> `j`) is discarded cleanly on cross-slot tap.
+        let mut st2 = Session::new(cfg_t);
+        feed_chars(&mut st2, &eng_t, "wfjr");
+        st2.handle_key(&eng_t, KeyAction::FocusAmendSpan { span_index: 1 });
+        let d1 = st2.handle_key(&eng_t, KeyAction::Backspace);
+        assert!(d1.amend_ui.as_ref().unwrap().editing_raw && d1.amend_ui.as_ref().unwrap().focus_raw_code == "j");
+        let cancel_d = st2.handle_key(&eng_t, KeyAction::FocusAmendSpan { span_index: 0 });
+        let ui_c = cancel_d.amend_ui.as_ref().unwrap();
+        assert_eq!((cancel_d.raw_display.as_str(), ui_c.focus_span_index, ui_c.focus_raw_code.as_str(), ui_c.editing_raw), ("wfjr", Some(0), "wf", false));
+    }
+
+    #[test]
+    fn test_single_4code_slot_resegment_4_to_2_2_mohu_bahb() {
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "八\t740031\tbahb\n",
+            "把\t3798288\tbaum\n",
+            "候\t2064968\thbjg\n",
+            "后\t6544446\thbxf\n",
+        );
+        let mohu_lm = "U\t八\t-1.5\nU\t把\t-5.5\nU\t候\t-5.5\nU\t后\t-5.2\nB\t把候\t-2.2\nB\t把后\t-6.5\n";
+        let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+        let cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_smart_amend: true,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        let mut s = Session::new(cfg);
+        let base = feed_chars(&mut s, &eng, "bahb");
+        assert_eq!((base.candidates[0].text.as_str(), base.candidates[0].spans.len()), ("八", 1));
+        assert_eq!(base.candidates[0].spans[0].raw_code, "bahb");
+
+        let focus = s.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: 0 });
+        let reseg_idx = focus
+            .candidates
+            .iter()
+            .position(|c| c.comment.as_deref() == Some("重切·↔") && c.text == "把候")
+            .expect("expected 4->2+2 重切·↔ candidate '把候'")
+            + 1;
+        let after = s.handle_key(&eng, KeyAction::SelectCandidate { index: reseg_idx });
+        assert_eq!(
+            (
+                after.amend_ui.as_ref().unwrap().phase,
+                after.candidates[0].text.as_str(),
+                after.candidates[0].spans.len(),
+            ),
+            (AmendPhase::Normal, "把候", 2),
+        );
+        assert_eq!(after.candidates[0].spans[0].raw_code, "ba");
+        assert_eq!(after.candidates[0].spans[1].raw_code, "hb");
+        assert_eq!(s.pinned_patches.len(), 2);
+        assert!(s.pinned_patches.iter().all(|p| p.constraint.preserve_two_code_regime && p.suppress_learning));
+        assert_eq!(s.resume_next_span, None);
+        assert_eq!(after.amend_ui.as_ref().unwrap().resume_next_surface, None);
+        assert_eq!(s.handle_key(&eng, KeyAction::Space).committed.as_deref(), Some("把候"));
+    }
+
+    #[test]
+    fn test_mid_sentence_4code_slot_resegment_resume_next_points_after_pair() {
+        let mohu_yaml = concat!(
+            "---\ncolumns:\n  - text\n  - weight\n  - code\n...\n",
+            "我\t9000000\twotr\n",
+            "应\t5000000\tykgg\n",
+            "八\t740031\tbahb\n",
+            "个\t8000000\tgejr\n",
+            "把\t3798288\tbaum\n",
+            "候\t2064968\thbjg\n",
+            "后\t6544446\thbxf\n",
+        );
+        let mohu_lm = concat!(
+            "U\t我\t-2.5\nU\t应\t-3.5\nU\t八\t-1.5\nU\t个\t-2.8\n",
+            "U\t把\t-3.8\nU\t候\t-4.5\nU\t后\t-3.5\n",
+            "B\t我应\t-1.5\nB\t应八\t-0.8\nB\t八个\t-0.2\n",
+            "B\t应把\t-2.0\nB\t把候\t-0.2\nB\t候个\t-7.5\nB\t把后\t-6.5\n",
+        );
+        let eng = Engine::from_parts_for_scheme(mohu_yaml, "", mohu_lm, InputScheme::MohuZrm).unwrap();
+        let cfg = DecodeConfig {
+            input_scheme: InputScheme::MohuZrm,
+            enable_smart_amend: true,
+            enable_user_learning: false,
+            enable_fast_phrases: false,
+            ..DecodeConfig::default()
+        };
+        let mut s = Session::new(cfg);
+        let base = feed_chars(&mut s, &eng, "woykbahbge");
+        assert_eq!(base.candidates[0].spans.len(), 4);
+        let bahb_idx = base.candidates[0].spans.iter().position(|sp| sp.raw_code == "bahb").unwrap();
+        assert_eq!(bahb_idx, 2);
+
+        let focus = s.handle_key(&eng, KeyAction::FocusAmendSpan { span_index: bahb_idx });
+        let reseg_idx = focus
+            .candidates
+            .iter()
+            .position(|c| c.comment.as_deref() == Some("重切·↔") && c.text == "把候")
+            .expect("expected mid-sentence 4->2+2 重切·↔ candidate '把候'")
+            + 1;
+        let after = s.handle_key(&eng, KeyAction::SelectCandidate { index: reseg_idx });
+        assert_eq!(after.candidates[0].text, "我应把候个");
+        assert_eq!(after.candidates[0].spans.len(), 5);
+        assert_eq!(s.resume_next_span, Some(4));
+        assert_eq!(after.amend_ui.as_ref().unwrap().resume_next_surface.as_deref(), Some("个"));
     }
 }
