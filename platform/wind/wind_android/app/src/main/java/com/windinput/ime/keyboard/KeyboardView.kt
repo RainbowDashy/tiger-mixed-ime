@@ -2344,7 +2344,7 @@ class KeyboardView(context: Context) : View(context) {
                 performUpFunc(swipeFunc)
                 resetSingleShift(key)
             }
-            swipeChar != null -> {
+            key != null && swipeChar != null -> {
                 listener?.onKeyAction(swipeUpAction(key, swipeChar), shifted = false)
                 resetSingleShift(key)
             }
