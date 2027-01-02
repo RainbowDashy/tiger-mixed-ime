@@ -2,6 +2,7 @@ package com.windinput.ime.keyboard
 
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -45,6 +46,9 @@ object HexGeometry {
 
     /** 保守加权 Voronoi 非法字母死键距离平方惩罚（中垂线向死键让边约 14.6%，键心 >70% 仍归死键） */
     const val DEFAULT_ILLEGAL_WEIGHT: Float = 1.8f
+
+    /** 多字组码奇键残码时，Space / SwitchScheme 靠字母一侧让边惩罚（约让出 12% 共享边丝带） */
+    const val DEFAULT_ODD_TAIL_BRAKE_WEIGHT: Float = 1.6f
 
     private val SQRT3: Float = sqrt(3f)
     private val SQRT3_OVER_2: Float = SQRT3 / 2f
@@ -223,11 +227,36 @@ object HexGeometry {
     }
 
     /**
-     * 归一化椭圆 Voronoi 最近中心判定：`((x - cx) / rx)^2 + ((y - cy) / ry)^2`。
+     * 判断当前是否应启用多字组码奇键残码防误触刹车（方案无关，兼顾虎码与魔虎自然码）。
+     * 单字一简（如 `a + Space`）、英文态与 `SlotFocus` 补码态一律不触发。
+     */
+    fun isOddTailBrakeActive(
+        composing: Boolean,
+        englishMode: Boolean,
+        inSlotFocus: Boolean,
+        preedit: String,
+        preeditSegmentDisplays: List<String>,
+        nextKeyLegalMask: Int,
+    ): Boolean {
+        if (!composing || englishMode || inSlotFocus) return false
+        val lastSeg = preeditSegmentDisplays.asReversed().firstOrNull { it.isNotBlank() }?.trim()
+        if (preeditSegmentDisplays.count { it.isNotBlank() } >= 2 && lastSeg != null && lastSeg.length == 1 && lastSeg[0] in 'a'..'z') {
+            return true
+        }
+        if (nextKeyLegalMask != 0 && preedit.count { it in 'a'..'z' } >= 3) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 归一化椭圆 Voronoi 最近中心判定：`((x - effCx) / rx)^2 + ((y - effCy) / ry)^2`。
      *
-     * 当 [legalMask] 非 `0` 时，仅对小写字母键 `'a'..'z'` 校验对应 bit：
-     * 非法死键的距离平方乘以 [illegalWeight]（默认 [DEFAULT_ILLEGAL_WEIGHT]）；
-     * 所有非字母功能键与标点键权重严格保持 `1.0f`。
+     * - 当 [letterOffsetsPx] 非空（长度 >= 52）时，对小写字母键 `'a'..'z'` 施加亚感知隐形中心偏移
+     *   （再钳制到 `<= maxCalibRadiusRatio * min(rx, ry)`），视觉键帽保持 100% 静止；
+     * - 当 [legalMask] 非 `0` 时，非法小写字母死键距离平方乘以 [illegalWeight]；
+     * - 当 [oddTailBrake] 为 `true` 时，[KeyAction.Space] 与 [KeyAction.SwitchScheme] 距离平方乘以
+     *   [oddTailBrakeWeight]。
      */
     fun nearestHex(
         cells: List<HexCell>,
@@ -235,19 +264,44 @@ object HexGeometry {
         y: Float,
         legalMask: Int = 0,
         illegalWeight: Float = DEFAULT_ILLEGAL_WEIGHT,
+        oddTailBrake: Boolean = false,
+        oddTailBrakeWeight: Float = DEFAULT_ODD_TAIL_BRAKE_WEIGHT,
+        letterOffsetsPx: FloatArray? = null,
+        maxCalibRadiusRatio: Float = TouchCentroidCalibrator.MAX_CELL_RADIUS_RATIO,
     ): Int {
         var best = -1
         var bestDist = Float.POSITIVE_INFINITY
+        val hasOffsets = letterOffsetsPx != null && letterOffsetsPx.size >= TouchCentroidCalibrator.OFFSETS_ARRAY_SIZE
         for ((i, cell) in cells.withIndex()) {
             if (cell.rx <= 0f || cell.ry <= 0f) continue
-            val nx = (x - cell.cx) / cell.rx
-            val ny = (y - cell.cy) / cell.ry
-            var d = nx * nx + ny * ny
-            if (legalMask != 0) {
-                val ch = (cell.key.action as? KeyAction.Text)?.char
-                if (ch != null && ch in 'a'..'z' && (legalMask and (1 shl (ch - 'a'))) == 0) {
-                    d *= illegalWeight
+            var effCx = cell.cx
+            var effCy = cell.cy
+            val ch = (cell.key.action as? KeyAction.Text)?.char
+            val isLowerLetter = ch != null && ch in 'a'..'z'
+            if (hasOffsets && isLowerLetter) {
+                val idx = (ch - 'a') * 2
+                var ox = letterOffsetsPx[idx]
+                var oy = letterOffsetsPx[idx + 1]
+                if (ox.isFinite() && oy.isFinite() && (ox != 0f || oy != 0f)) {
+                    val maxR = min(cell.rx, cell.ry) * maxCalibRadiusRatio
+                    val mag = hypot(ox, oy)
+                    if (mag > maxR && mag > 0f) {
+                        val scale = maxR / mag
+                        ox *= scale
+                        oy *= scale
+                    }
+                    effCx += ox
+                    effCy += oy
                 }
+            }
+            val nx = (x - effCx) / cell.rx
+            val ny = (y - effCy) / cell.ry
+            var d = nx * nx + ny * ny
+            if (legalMask != 0 && isLowerLetter && (legalMask and (1 shl (ch - 'a'))) == 0) {
+                d *= illegalWeight
+            }
+            if (oddTailBrake && (cell.key.action == KeyAction.Space || cell.key.action == KeyAction.SwitchScheme)) {
+                d *= oddTailBrakeWeight
             }
             if (d < bestDist) {
                 bestDist = d

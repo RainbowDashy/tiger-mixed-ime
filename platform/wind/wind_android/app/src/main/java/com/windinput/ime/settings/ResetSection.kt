@@ -12,8 +12,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.windinput.ime.WindInputApp
+import com.windinput.ime.core.DataDirs
 import com.windinput.ime.core.UserConfig
+import com.windinput.ime.keyboard.TouchCentroidCalibrator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
@@ -38,7 +43,7 @@ internal fun ResetSection(onResetDone: () -> Unit) {
             onConfirm = {
                 confirming = null
                 scope.launch {
-                    val message = withContext(Dispatchers.IO) { runReset(context, tier) }
+                    val message = runReset(context, tier)
                     onResetDone()
                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 }
@@ -55,14 +60,32 @@ internal fun ResetSection(onResetDone: () -> Unit) {
     }
 }
 
-private fun runReset(context: android.content.Context, tier: ResetTier): String = try {
+private suspend fun runReset(context: android.content.Context, tier: ResetTier): String = try {
     val dirs = (context.applicationContext as WindInputApp).dataDirs
     when (tier) {
         ResetTier.KEYBOARD -> {
-            val n = SettingsReset.resetKeyboard(UserConfig(dirs.keyboardConfigFile))
-            if (n == 0) "键盘设置已是出厂值" else "已恢复 $n 项键盘设置，下次弹出键盘时生效"
+            val (n, hadCalib) = withContext(Dispatchers.IO) {
+                val count = SettingsReset.resetKeyboard(UserConfig(dirs.keyboardConfigFile))
+                val prefs = DataDirs.deviceProtectedPrefs(context, TouchCentroidCalibrator.PREFS_NAME)
+                prefs.contains(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY)
+                // 放在同一个 IO 块末尾切到 Main.immediate + NonCancellable：
+                // 即使离场取消恰好发生在 resetKeyboard 执行期间，也能保证清理 calibPrefs 并递增 epoch，不留半重置态。
+                val had = withContext(Dispatchers.Main.immediate + NonCancellable) {
+                    val h = !prefs.getString(TouchCentroidCalibrator.PREFS_DATA_KEY, null).isNullOrEmpty()
+                    val nextEpoch = prefs.getLong(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY, 0L) + 1L
+                    prefs.edit()
+                        .remove(TouchCentroidCalibrator.PREFS_DATA_KEY)
+                        .putLong(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY, nextEpoch)
+                        .apply()
+                    h
+                }
+                count to had
+            }
+            currentCoroutineContext().ensureActive()
+            val total = n + if (hadCalib) 1 else 0
+            if (total == 0) "键盘设置已是出厂值" else "已恢复 $total 项键盘设置，下次弹出键盘时生效"
         }
-        ResetTier.ENGINE -> {
+        ResetTier.ENGINE -> withContext(Dispatchers.IO) {
             val core = CoreAccess.obtainCore(context)
             val n = if (core != null) {
                 val cur = runCatching { ConfigSnapshot.flatten(core.configSnapshot()) }.getOrDefault(emptyMap())
@@ -80,6 +103,8 @@ private fun runReset(context: android.content.Context, tier: ResetTier): String 
             if (n == 0) "引擎设置已是出厂值" else "已恢复 $n 项引擎设置"
         }
     }
+} catch (e: kotlinx.coroutines.CancellationException) {
+    throw e
 } catch (e: Exception) {
     Log.w("ResetSection", "恢复默认设置失败：$tier", e)
     "恢复失败：${e.message ?: e}"

@@ -149,6 +149,14 @@ class CandidateBarView(context: Context) : View(context) {
             invalidate()
         }
 
+    /** 是否高亮第 0 项（正常中文候选与滑行实时预览为 true；滑行后 #2/#3/#4 替代词为 false，保持平级视觉） */
+    var highlightFirst = true
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidate()
+        }
+
     private val helperPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val pillColor = Palette.current.key
     private val horizPillRadius = 11 * density
@@ -191,6 +199,7 @@ class CandidateBarView(context: Context) : View(context) {
         val comments: List<String>,
         val segments: List<List<TextSegment>>,
         val preserveScroll: Boolean,
+        val highlightFirst: Boolean,
     )
 
     private var pendingFrame: PendingFrame? = null
@@ -222,12 +231,14 @@ class CandidateBarView(context: Context) : View(context) {
         items: List<String>,
         itemComments: List<String> = emptyList(),
         itemSegments: List<List<TextSegment>> = emptyList(),
+        highlightFirst: Boolean = this.highlightFirst,
     ) {
         if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
-            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = false)
+            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = false, highlightFirst = highlightFirst)
             return
         }
         pendingFrame = null
+        this.highlightFirst = highlightFirst
         candidates = items
         comments = itemComments
         segments = itemSegments
@@ -242,12 +253,14 @@ class CandidateBarView(context: Context) : View(context) {
         items: List<String>,
         itemComments: List<String>,
         itemSegments: List<List<TextSegment>> = emptyList(),
+        highlightFirst: Boolean = this.highlightFirst,
     ) {
         if (pointerDown && pressedIndex >= 0 && items.isNotEmpty()) {
-            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = true)
+            pendingFrame = PendingFrame(items, itemComments, itemSegments, preserveScroll = true, highlightFirst = highlightFirst)
             return
         }
         pendingFrame = null
+        this.highlightFirst = highlightFirst
         candidates = items
         comments = itemComments
         segments = itemSegments
@@ -260,6 +273,7 @@ class CandidateBarView(context: Context) : View(context) {
     private fun flushPendingFrame() {
         val frame = pendingFrame ?: return
         pendingFrame = null
+        this.highlightFirst = frame.highlightFirst
         candidates = frame.items
         comments = frame.comments
         segments = frame.segments
@@ -424,7 +438,7 @@ class CandidateBarView(context: Context) : View(context) {
     private fun paintForSegment(itemIndex: Int, role: String?): TextPaint = when (role) {
         TextSegment.ROLE_DIFF -> diffPaint
         TextSegment.ROLE_PINYIN_HINT -> hintPaint
-        else -> if (itemIndex == 0) firstPaint else textPaint
+        else -> if (highlightFirst && itemIndex == 0) firstPaint else textPaint
     }
 
     private fun bodyWidth(i: Int): Float =
@@ -605,7 +619,7 @@ class CandidateBarView(context: Context) : View(context) {
             )
             if (screenRight < 0f || screenLeft > vw) return@forEachIndexed
 
-            if (i == 0) {
+            if (highlightFirst && i == 0) {
                 helperPaint.color = pillColor
                 canvas.drawRoundRect(horizontalPill(screenLeft, screenRight), horizPillRadius, horizPillRadius, helperPaint)
             }
@@ -613,7 +627,7 @@ class CandidateBarView(context: Context) : View(context) {
                 helperPaint.color = pressedColor
                 canvas.drawRoundRect(horizontalPill(screenLeft, screenRight), horizPillRadius, horizPillRadius, helperPaint)
             }
-            if (i > 1 && showDividers) {
+            if ((if (highlightFirst) i > 1 else i > 0) && showDividers) {
                 helperPaint.color = separatorColor
                 val divX = if (ra) screenRight else screenLeft
                 canvas.drawLine(
@@ -639,7 +653,7 @@ class CandidateBarView(context: Context) : View(context) {
             val screenBottom = rect.bottom - scrollOffset
             if (screenBottom < 0f || screenTop > vh) return@forEachIndexed
 
-            if (i == 0) {
+            if (highlightFirst && i == 0) {
                 helperPaint.color = pillColor
                 canvas.drawRoundRect(verticalPill(screenTop, screenBottom), vertPillRadius, vertPillRadius, helperPaint)
             }
@@ -647,7 +661,7 @@ class CandidateBarView(context: Context) : View(context) {
                 helperPaint.color = pressedColor
                 canvas.drawRoundRect(verticalPill(screenTop, screenBottom), vertPillRadius, vertPillRadius, helperPaint)
             }
-            if (i > 1 && showDividers) {
+            if ((if (highlightFirst) i > 1 else i > 0) && showDividers) {
                 helperPaint.color = separatorColor
                 canvas.drawLine(
                     10 * density,
@@ -672,7 +686,7 @@ class CandidateBarView(context: Context) : View(context) {
                 drawCandidateText(canvas, i, item, x0, y)
             } else {
                 // 极长句在最小字号下仍超出一行：尾部省略号截断，不裁半字
-                val paint = if (i == 0) firstPaint else textPaint
+                val paint = if (highlightFirst && i == 0) firstPaint else textPaint
                 val fullText = CandidateText.display(item, segments.getOrNull(i))
                 val ellipsized = TextUtils.ellipsize(fullText, paint, availTextW, TextUtils.TruncateAt.END).toString()
                 val drawnW = paint.measureText(ellipsized)
@@ -689,7 +703,7 @@ class CandidateBarView(context: Context) : View(context) {
     private fun drawCandidateText(canvas: Canvas, i: Int, item: String, x0: Float, y: Float) {
         val segs = segments.getOrNull(i)
         if (segs.isNullOrEmpty()) {
-            canvas.drawText(item, x0, y, if (i == 0) firstPaint else textPaint)
+            canvas.drawText(item, x0, y, if (highlightFirst && i == 0) firstPaint else textPaint)
         } else {
             var x = x0
             for (s in segs) {

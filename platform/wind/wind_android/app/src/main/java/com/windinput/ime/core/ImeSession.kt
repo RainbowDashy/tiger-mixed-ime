@@ -236,6 +236,15 @@ interface ImeSession {
      */
     fun setPrecedingText(text: String) = Unit
 
+    /** 通知核心宿主已直通上屏单个字符（用于英文态同步 Committed History 与引号配对）。 */
+    fun notePassthroughChar(ch: Char) = Unit
+
+    /** 读取核心配置项字符串值（如 `"tiger.pangu_spacing"`），不可用或不存在时返回 null。 */
+    fun configGet(key: String): String? = null
+
+    /** 查询扩展词库包（如 `"developer"`）当前是否已启用。 */
+    fun isPackEnabled(packId: String): Boolean = false
+
     /**
      * 按键进核心：翻译、英文自动空格、标点换位都在核心里，编辑指令经 [listener] 回来。
      *

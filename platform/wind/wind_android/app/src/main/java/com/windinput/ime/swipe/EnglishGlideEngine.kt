@@ -6,9 +6,11 @@ import android.os.SystemClock
 import android.util.Log
 import org.futo.ml.inference.SwipeDecoder
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -45,6 +47,8 @@ class EnglishGlideEngine(
         private const val FINAL_BEAM_WIDTH = 300
         private const val FINAL_TOP_K = 4
         private const val WORKER_CONTEXT_TTL_MS = 2_000L
+        private const val DEV_PACK_EN_REL = "packs/developer/en.tsv"
+        private const val MAX_DEV_KEY_LEN = 32
 
         /**
          * Secondary ITrie supplementing `vocab_en.txt` (which stores only 1 surface per alpha key)
@@ -61,6 +65,44 @@ class EnglishGlideEngine(
             wed	112	we'd
             shed	110	she'd
             lets	135	lets
+            im	155	I'm
+            ive	150	I've
+            cant	150	can't
+            wont	148	won't
+            dont	155	don't
+            doesnt	140	doesn't
+            didnt	142	didn't
+            isnt	138	isn't
+            arent	135	aren't
+            wasnt	138	wasn't
+            werent	130	weren't
+            havent	136	haven't
+            hasnt	134	hasn't
+            hadnt	132	hadn't
+            couldnt	138	couldn't
+            shouldnt	136	shouldn't
+            wouldnt	138	wouldn't
+            hes	142	he's
+            shes	140	she's
+            thats	148	that's
+            theres	142	there's
+            whats	144	what's
+            whos	134	who's
+            wheres	132	where's
+            whens	125	when's
+            whys	122	why's
+            hows	132	how's
+            weve	134	we've
+            youre	148	you're
+            youve	136	you've
+            youll	136	you'll
+            youd	130	you'd
+            theyre	144	they're
+            theyve	134	they've
+            theyll	132	they'll
+            theyd	128	they'd
+            oclock	115	o'clock
+            yall	118	y'all
         """.trimIndent()
     }
 
@@ -71,14 +113,33 @@ class EnglishGlideEngine(
 
     private val closed = AtomicBoolean(false)
 
-    // Latest-wins counter for live drag previews (bumped by preview, commit, and cancel).
+    // Latest-wins counter for live drag previews (bumped by preview, commit, cancelPreviewOnly, cancelPending).
     private val previewSeq = AtomicLong(0L)
 
-    // Explicit cancellation epoch (bumped ONLY by cancelPending() / close(), NEVER by back-to-back commits).
-    private val cancelSeq = AtomicLong(0L)
+    // Preview-only cancellation epoch (bumped by cancelPreviewOnly(), requestCommit(), cancelPending(), close()).
+    private val previewCancelSeq = AtomicLong(0L)
+
+    // Commit cancellation epoch (bumped ONLY by cancelPending() / close(), never by preview cancel).
+    private val commitCancelSeq = AtomicLong(0L)
+
+    // Monotonic commit IDs and worker-queue depth to prevent previews from blocking commits.
+    private val commitSeq = AtomicLong(0L)
+    private val workerPendingCommits = AtomicInteger(0)
+    private val commitLock = Any()
+    private val inFlightCommitIds = ArrayDeque<Long>()
+    private val cancelledCommitIds = HashSet<Long>()
 
     @Volatile
     private var pendingLayout: GlideGeometry.LayoutSpec? = null
+
+    @Volatile
+    private var developerPackEnabled: Boolean = false
+
+    @Volatile
+    private var lastWorkerCommitWord: String? = null
+
+    @Volatile
+    private var lastWorkerCommitAtMs = 0L
 
     // Worker-thread-only state
     private var decoder: SwipeDecoder? = null
@@ -86,10 +147,10 @@ class EnglishGlideEngine(
     private var altTrie: NativeSwipeTrie? = null
     private var appliedLayout: GlideGeometry.LayoutSpec? = null
     private var appliedQwertyDecoder = false
+    private var appliedDeveloperPackEnabled = false
     private var initFailedPermanently = false
-    private var lastWorkerCommitWord: String? = null
     private var lastWorkerCommitCancelSeq = -1L
-    private var lastWorkerCommitAtMs = 0L
+    private var lastWorkerCommitId = -1L
 
     /** Quick disk check: true if the required FUTO Swipe model + vocab files are staged. */
     fun hasAssets(): Boolean =
@@ -114,15 +175,95 @@ class EnglishGlideEngine(
         }
     }
 
-    /** Cancel any in-flight preview/commit results (e.g. on focus loss, cancel, tap, or mode switch). */
+    /** Toggle opt-in merging of `packs/developer/en.tsv` into the secondary swipe trie. */
+    fun setDeveloperPackEnabled(enabled: Boolean) {
+        developerPackEnabled = enabled
+        submitToWorker {
+            rebuildAltTrieIfNeededOnWorker()
+        }
+    }
+
+    /** Clear worker carryover context after a non-glide commit (tap, punct, Chinese). */
+    fun clearWorkerContext() {
+        lastWorkerCommitWord = null
+        lastWorkerCommitAtMs = 0L
+        submitToWorker {
+            lastWorkerCommitWord = null
+            lastWorkerCommitAtMs = 0L
+            lastWorkerCommitId = -1L
+        }
+    }
+
+    /** Cancel only in-flight drag previews without affecting queued/running [requestCommit] calls. */
+    fun cancelPreviewOnly() {
+        previewSeq.incrementAndGet()
+        previewCancelSeq.incrementAndGet()
+    }
+
+    /**
+     * Cancel the most recently submitted un-delivered [requestCommit], returning true if one was
+     * cancelled so the caller knows not to delete an earlier committed character on Backspace.
+     */
+    fun cancelLatestInFlightCommit(): Boolean {
+        val cancelledId = synchronized(commitLock) {
+            val id = inFlightCommitIds.removeLastOrNull() ?: return@synchronized -1L
+            cancelledCommitIds.add(id)
+            id
+        }
+        if (cancelledId >= 0L) {
+            submitToWorker {
+                if (lastWorkerCommitId == cancelledId) {
+                    lastWorkerCommitWord = null
+                    lastWorkerCommitAtMs = 0L
+                    lastWorkerCommitId = -1L
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    /** Cancel all in-flight preview and commit results (focus loss, explicit cancel, close). */
     fun cancelPending() {
         previewSeq.incrementAndGet()
-        cancelSeq.incrementAndGet()
+        previewCancelSeq.incrementAndGet()
+        commitCancelSeq.incrementAndGet()
+        synchronized(commitLock) {
+            inFlightCommitIds.clear()
+            cancelledCommitIds.clear()
+        }
+    }
+
+    /** Keep worker carryover context aligned when the user picks an alternative candidate. */
+    fun notifyWordReplaced(oldWord: String, newWord: String) {
+        val replacement = newWord.trim()
+        if (replacement.isEmpty()) return
+        submitToWorker {
+            val cur = lastWorkerCommitWord
+            if (cur == null || cur.equals(oldWord, ignoreCase = true)) {
+                lastWorkerCommitWord = replacement
+                lastWorkerCommitCancelSeq = commitCancelSeq.get()
+                lastWorkerCommitAtMs = SystemClock.uptimeMillis()
+            }
+        }
+    }
+
+    /** Clear worker carryover context when the user undoes the just-glided word. */
+    fun notifyWordUndone(undoneWord: String) {
+        submitToWorker {
+            val cur = lastWorkerCommitWord
+            if (cur != null && (undoneWord.isBlank() || cur.equals(undoneWord, ignoreCase = true))) {
+                lastWorkerCommitWord = null
+                lastWorkerCommitAtMs = 0L
+                lastWorkerCommitId = -1L
+            }
+        }
     }
 
     /**
      * Request a fast live preview (`beam = 32, topK = 1`) while dragging.
-     * Drops superseded preview requests automatically.
+     * Drops superseded preview requests automatically and skips while a commit is in flight so
+     * previews never head-of-line block [requestCommit].
      */
     fun requestPreview(
         layout: GlideGeometry.LayoutSpec,
@@ -131,30 +272,46 @@ class EnglishGlideEngine(
         rawT: LongArray,
         pointCount: Int,
         contextWords: List<String>,
+        allowWorkerCarryover: Boolean = true,
         onResult: (String?) -> Unit,
     ) {
-        if (closed.get() || pointCount < 2) return
+        if (closed.get() || pointCount < 2 || workerPendingCommits.get() > 0) return
         pendingLayout = layout
         val pSeq = previewSeq.incrementAndGet()
-        val cSeq = cancelSeq.get()
+        val pCancelSeq = previewCancelSeq.get()
+        val cSeq = commitCancelSeq.get()
         // Copy snapshot arrays because KeyboardView reuses its touch buffers.
         val xCopy = rawX.copyOf(pointCount)
         val yCopy = rawY.copyOf(pointCount)
         val tCopy = rawT.copyOf(pointCount)
 
         submitToWorker {
-            if (pSeq != previewSeq.get() || cSeq != cancelSeq.get()) return@submitToWorker
+            if (pSeq != previewSeq.get() ||
+                pCancelSeq != previewCancelSeq.get() ||
+                cSeq != commitCancelSeq.get()
+            ) {
+                return@submitToWorker
+            }
             val dec = ensureInitializedOnWorker() ?: return@submitToWorker
             applyLayoutOnWorker(layout)
             val (nx, ny, nt) = GlideGeometry.normalizePoints(layout, xCopy, yCopy, tCopy, pointCount)
             if (nx.size < 2) return@submitToWorker
-            dec.setContext(mergeWorkerContext(contextWords, cSeq))
+            dec.setContext(mergeWorkerContext(contextWords, cSeq, allowWorkerCarryover))
             val word = runCatching {
                 dec.recognize(nx, ny, nt, topK = 1, beamWidth = PREVIEW_BEAM_WIDTH).firstOrNull()?.word
             }.getOrNull()
-            if (pSeq != previewSeq.get() || cSeq != cancelSeq.get()) return@submitToWorker
+            if (pSeq != previewSeq.get() ||
+                pCancelSeq != previewCancelSeq.get() ||
+                cSeq != commitCancelSeq.get()
+            ) {
+                return@submitToWorker
+            }
             mainHandler.post {
-                if (!closed.get() && pSeq == previewSeq.get() && cSeq == cancelSeq.get()) {
+                if (!closed.get() &&
+                    pSeq == previewSeq.get() &&
+                    pCancelSeq == previewCancelSeq.get() &&
+                    cSeq == commitCancelSeq.get()
+                ) {
                     onResult(word)
                 }
             }
@@ -164,6 +321,7 @@ class EnglishGlideEngine(
     /**
      * Request final high-accuracy recognition (`beam = 300, topK = 4`) on finger lift.
      * Queued FIFO on the single worker thread so rapid back-to-back glides never drop earlier words.
+     * Immediately bumps [previewCancelSeq] so any queued stale preview short-circuits before running.
      */
     fun requestCommit(
         layout: GlideGeometry.LayoutSpec,
@@ -172,58 +330,94 @@ class EnglishGlideEngine(
         rawT: LongArray,
         pointCount: Int,
         contextWords: List<String>,
+        allowWorkerCarryover: Boolean = true,
         onResult: (List<String>) -> Unit,
     ) {
         if (closed.get() || pointCount < 2) {
-            mainHandler.post { if (!closed.get()) onResult(emptyList()) }
+            val earlyCSeq = commitCancelSeq.get()
+            mainHandler.post {
+                if (!closed.get() && earlyCSeq == commitCancelSeq.get()) onResult(emptyList())
+            }
             return
         }
         pendingLayout = layout
         previewSeq.incrementAndGet()
-        val cSeq = cancelSeq.get()
+        previewCancelSeq.incrementAndGet()
+        val cSeq = commitCancelSeq.get()
+        val myCommitId = commitSeq.incrementAndGet()
         val xCopy = rawX.copyOf(pointCount)
         val yCopy = rawY.copyOf(pointCount)
         val tCopy = rawT.copyOf(pointCount)
 
-        val submitted = submitToWorker {
-            if (cSeq != cancelSeq.get()) return@submitToWorker
-            val dec = ensureInitializedOnWorker()
-            if (dec == null) {
-                mainHandler.post {
-                    if (!closed.get() && cSeq == cancelSeq.get()) onResult(emptyList())
-                }
-                return@submitToWorker
-            }
-            applyLayoutOnWorker(layout)
-            val (nx, ny, nt) = GlideGeometry.normalizePoints(layout, xCopy, yCopy, tCopy, pointCount)
-            if (nx.size < 2) {
-                mainHandler.post {
-                    if (!closed.get() && cSeq == cancelSeq.get()) onResult(emptyList())
-                }
-                return@submitToWorker
-            }
-            dec.setContext(mergeWorkerContext(contextWords, cSeq))
-            val words = runCatching {
-                dec.recognize(nx, ny, nt, topK = FINAL_TOP_K, beamWidth = FINAL_BEAM_WIDTH)
-                    .map { it.word }
-            }.onFailure { err ->
-                Log.w(TAG, "SwipeDecoder.recognize failed", err)
-            }.getOrDefault(emptyList())
+        synchronized(commitLock) {
+            inFlightCommitIds.addLast(myCommitId)
+        }
+        workerPendingCommits.incrementAndGet()
 
-            if (cSeq != cancelSeq.get()) return@submitToWorker
-            words.firstOrNull()?.let { top ->
-                lastWorkerCommitWord = top
-                lastWorkerCommitCancelSeq = cSeq
-                lastWorkerCommitAtMs = SystemClock.uptimeMillis()
-            }
-            mainHandler.post {
-                if (!closed.get() && cSeq == cancelSeq.get()) {
-                    onResult(words)
+        val submitted = submitToWorker {
+            var deliveredToMain = false
+            try {
+                if (isCommitCancelled(myCommitId, cSeq)) return@submitToWorker
+                val dec = ensureInitializedOnWorker()
+                if (dec == null) {
+                    deliveredToMain = true
+                    mainHandler.post {
+                        if (claimCommitForDelivery(myCommitId, cSeq)) onResult(emptyList())
+                    }
+                    return@submitToWorker
+                }
+                applyLayoutOnWorker(layout)
+                val (nx, ny, nt) = GlideGeometry.normalizePoints(layout, xCopy, yCopy, tCopy, pointCount)
+                if (nx.size < 2) {
+                    deliveredToMain = true
+                    mainHandler.post {
+                        if (claimCommitForDelivery(myCommitId, cSeq)) onResult(emptyList())
+                    }
+                    return@submitToWorker
+                }
+                dec.setContext(mergeWorkerContext(contextWords, cSeq, allowWorkerCarryover))
+                val words = runCatching {
+                    dec.recognize(nx, ny, nt, topK = FINAL_TOP_K, beamWidth = FINAL_BEAM_WIDTH)
+                        .map { it.word }
+                }.onFailure { err ->
+                    Log.w(TAG, "SwipeDecoder.recognize failed", err)
+                }.getOrDefault(emptyList())
+
+                if (isCommitCancelled(myCommitId, cSeq)) return@submitToWorker
+                words.firstOrNull()?.let { top ->
+                    lastWorkerCommitId = myCommitId
+                    lastWorkerCommitWord = top
+                    lastWorkerCommitCancelSeq = cSeq
+                    lastWorkerCommitAtMs = SystemClock.uptimeMillis()
+                }
+                deliveredToMain = true
+                mainHandler.post {
+                    if (claimCommitForDelivery(myCommitId, cSeq)) {
+                        onResult(words)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "requestCommit worker failed", t)
+                if (!deliveredToMain && !isCommitCancelled(myCommitId, cSeq)) {
+                    deliveredToMain = true
+                    mainHandler.post {
+                        if (claimCommitForDelivery(myCommitId, cSeq)) {
+                            onResult(emptyList())
+                        }
+                    }
+                }
+            } finally {
+                workerPendingCommits.decrementAndGet()
+                if (!deliveredToMain) {
+                    discardCommitTracking(myCommitId)
                 }
             }
         }
         if (!submitted) {
-            mainHandler.post { if (!closed.get()) onResult(emptyList()) }
+            workerPendingCommits.decrementAndGet()
+            mainHandler.post {
+                if (claimCommitForDelivery(myCommitId, cSeq)) onResult(emptyList())
+            }
         }
     }
 
@@ -240,7 +434,10 @@ class EnglishGlideEngine(
                 mainTrie = null
                 appliedLayout = null
                 appliedQwertyDecoder = false
+                appliedDeveloperPackEnabled = false
                 lastWorkerCommitWord = null
+                lastWorkerCommitAtMs = 0L
+                lastWorkerCommitId = -1L
             }
         } catch (_: RejectedExecutionException) {
             // Worker already shutting down.
@@ -262,16 +459,166 @@ class EnglishGlideEngine(
         }
     }
 
+    private fun isCommitCancelled(commitId: Long, cSeq: Long): Boolean {
+        if (closed.get() || cSeq != commitCancelSeq.get()) return true
+        return synchronized(commitLock) {
+            cancelledCommitIds.contains(commitId)
+        }
+    }
+
+    private fun claimCommitForDelivery(commitId: Long, cSeq: Long): Boolean {
+        val ok = synchronized(commitLock) {
+            val wasCancelled = cancelledCommitIds.remove(commitId)
+            val wasActive = inFlightCommitIds.remove(commitId)
+            !closed.get() && cSeq == commitCancelSeq.get() && !wasCancelled && wasActive
+        }
+        return ok
+    }
+
+    private fun discardCommitTracking(commitId: Long) {
+        synchronized(commitLock) {
+            inFlightCommitIds.remove(commitId)
+            cancelledCommitIds.remove(commitId)
+        }
+    }
+
     /**
      * When a user glides two words back-to-back faster than the main-thread commit callback lands
      * in the editor, append the just-decoded worker word so Context LM sees it immediately.
      */
-    private fun mergeWorkerContext(callerContext: List<String>, cSeq: Long): List<String> {
+    private fun mergeWorkerContext(
+        callerContext: List<String>,
+        cSeq: Long,
+        allowWorkerCarryover: Boolean,
+    ): List<String> {
+        if (!allowWorkerCarryover) return callerContext
         val recent = lastWorkerCommitWord ?: return callerContext
         if (lastWorkerCommitCancelSeq != cSeq) return callerContext
         if (SystemClock.uptimeMillis() - lastWorkerCommitAtMs > WORKER_CONTEXT_TTL_MS) return callerContext
         if (callerContext.lastOrNull()?.equals(recent, ignoreCase = true) == true) return callerContext
         return (callerContext + recent).takeLast(10)
+    }
+
+    private fun buildSecondaryTrieTsv(includeDeveloperPack: Boolean): String {
+        val lines = ArrayList<String>(256)
+        val seenKeys = HashSet<String>(512)
+        for (line in CONTRACTION_ALTERNATES_TSV.lineSequence()) {
+            val key = line.substringBefore('\t').trim().lowercase(Locale.ROOT)
+            if (key.isNotEmpty() && seenKeys.add(key)) {
+                lines.add(line)
+            }
+        }
+        if (!includeDeveloperPack) {
+            return lines.joinToString("\n")
+        }
+        val devPackFile = swipeDir.parentFile?.let { File(it, DEV_PACK_EN_REL) }
+        if (devPackFile == null || !devPackFile.isFile) {
+            return lines.joinToString("\n")
+        }
+        val candidates = ArrayList<Triple<String, Int, String>>(1088)
+        val devKeys = HashSet<String>(1536)
+        runCatching {
+            devPackFile.useLines(Charsets.UTF_8) { seq ->
+                for (raw in seq) {
+                    val line = raw.trim()
+                    if (line.isEmpty() || line.startsWith('#')) continue
+                    val parts = line.split('\t')
+                    if (parts.size < 3) continue
+                    val key = parts[0].trim().lowercase(Locale.ROOT)
+                    val surface = parts[1].trim()
+                    val logProb = parts[2].trim().toDoubleOrNull() ?: continue
+                    if (key.length <= 2 || key.length > MAX_DEV_KEY_LEN || surface.isEmpty()) continue
+                    if (!key.all { it in 'a'..'z' }) continue
+                    if (!seenKeys.add(key)) continue
+                    val freq = (128.0 + (logProb + 5.0) * 16.0).toInt().coerceIn(75, 128)
+                    candidates.add(Triple(key, freq, surface))
+                    devKeys.add(key)
+                }
+            }
+        }.onFailure { err ->
+            Log.d(TAG, "Skipped optional dev pack trie merge: ${err.message}")
+        }
+        if (candidates.isEmpty()) {
+            return lines.joinToString("\n")
+        }
+        val mainHits = HashSet<String>(minOf(devKeys.size, 1024))
+        val vocabFile = File(swipeDir, VOCAB_REL)
+        if (vocabFile.isFile) {
+            runCatching {
+                vocabFile.useLines(Charsets.UTF_8) { seq ->
+                    for (raw in seq) {
+                        val line = raw.trim()
+                        if (line.isEmpty() || line.startsWith('#')) continue
+                        val alpha = if (line.startsWith("word=")) {
+                            line.removePrefix("word=").substringBefore(',')
+                        } else {
+                            line.substringBefore('\t')
+                        }.trim().lowercase(Locale.ROOT)
+                        if (alpha in devKeys) {
+                            mainHits.add(alpha)
+                            if (mainHits.size == devKeys.size) break
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to scan main vocab keys from ${vocabFile.path}: ${err.message}")
+            }
+        }
+        for ((key, freq, surface) in candidates) {
+            if (key !in mainHits) {
+                lines.add("$key\t$freq\t$surface")
+            }
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun rebuildAltTrieIfNeededOnWorker(
+        overrideLayout: GlideGeometry.LayoutSpec? = null,
+    ): Boolean {
+        val dec = decoder ?: return false
+        val primary = mainTrie ?: return false
+        val wantDev = developerPackEnabled
+        if (wantDev == appliedDeveloperPackEnabled) return false
+        val layout = overrideLayout ?: appliedLayout ?: pendingLayout ?: return false
+        val newAltTrie = NativeSwipeTrie.loadFromBuffer(
+            buildSecondaryTrieTsv(includeDeveloperPack = wantDev),
+            GlideGeometry.EN_LETTERS,
+        )
+        if (newAltTrie == null) {
+            Log.w(TAG, "Failed to rebuild alt swipe trie (developerPackEnabled=$wantDev)")
+            return false
+        }
+        val decoderFile = File(swipeDir, DECODER_REL)
+        val wantDecoder = layout.useQwertyDecoder && decoderFile.isFile
+        val decoderPath = if (wantDecoder) decoderFile.absolutePath else ""
+        val tries = longArrayOf(primary.itriePointer, newAltTrie.itriePointer)
+        val ok = runCatching {
+            dec.setMode(
+                letters = layout.letters,
+                cx = layout.cx,
+                cy = layout.cy,
+                tries = tries,
+                decoderPath = decoderPath,
+            )
+        }.onFailure { err ->
+            Log.w(TAG, "SwipeDecoder.setMode failed during alt trie rebuild", err)
+        }.getOrDefault(false)
+        if (ok) {
+            val oldAlt = altTrie
+            altTrie = newAltTrie
+            appliedDeveloperPackEnabled = wantDev
+            appliedLayout = layout
+            appliedQwertyDecoder = dec.hasDecoder()
+            oldAlt?.close()
+            Log.i(
+                TAG,
+                "Rebuilt alt swipe trie (developerPack=$wantDev, words=${newAltTrie.wordCount})",
+            )
+            return true
+        } else {
+            newAltTrie.close()
+            return false
+        }
     }
 
     private fun ensureInitializedOnWorker(): SwipeDecoder? {
@@ -295,7 +642,11 @@ class EnglishGlideEngine(
             initFailedPermanently = true
             return null
         }
-        val loadedAltTrie = NativeSwipeTrie.loadFromBuffer(CONTRACTION_ALTERNATES_TSV, GlideGeometry.EN_LETTERS)
+        val wantDev = developerPackEnabled
+        val loadedAltTrie = NativeSwipeTrie.loadFromBuffer(
+            buildSecondaryTrieTsv(includeDeveloperPack = wantDev),
+            GlideGeometry.EN_LETTERS,
+        )
 
         val scoringPath = File(swipeDir, SCORING_REL).takeIf(File::isFile)?.absolutePath
         val lmModelPath = File(swipeDir, LM_MODEL_REL).takeIf(File::isFile)?.absolutePath
@@ -316,11 +667,12 @@ class EnglishGlideEngine(
             runCatching { SwipeDecoder.pinCores("big") }
             mainTrie = loadedMainTrie
             altTrie = loadedAltTrie
+            appliedDeveloperPackEnabled = wantDev
             decoder = dec
             Log.i(
                 TAG,
                 "FUTO Swipe ready (words=${loadedMainTrie.wordCount}+${loadedAltTrie?.wordCount ?: 0}, " +
-                    "hasLm=${dec.hasLm()}, dir=${swipeDir.path})",
+                    "devPack=$wantDev, hasLm=${dec.hasLm()}, dir=${swipeDir.path})",
             )
             dec
         } catch (t: Throwable) {
@@ -337,6 +689,9 @@ class EnglishGlideEngine(
         val primary = mainTrie ?: return
         val decoderFile = File(swipeDir, DECODER_REL)
         val wantDecoder = layout.useQwertyDecoder && decoderFile.isFile
+        if (appliedDeveloperPackEnabled != developerPackEnabled) {
+            if (rebuildAltTrieIfNeededOnWorker(layout)) return
+        }
         if (layout.geometryEquals(appliedLayout) && appliedQwertyDecoder == wantDecoder) return
 
         val decoderPath = if (wantDecoder) {

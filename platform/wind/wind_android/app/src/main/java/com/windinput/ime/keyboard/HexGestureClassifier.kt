@@ -65,6 +65,12 @@ class HexGestureClassifier(
         val northMinDistPx: Float = 30f * density,
         val northMaxDistPx: Float = 70f * density,
         val northMaxDurationMs: Long = 220L,
+        val southMaxAngleDeg: Float = 22f,
+        val southMinStraightness: Float = 0.92f,
+        val southMinDistPx: Float = 30f * density,
+        val southMaxDistPx: Float = 65f * density,
+        val southMaxDurationMs: Long = 220L,
+        val swipeDownActivatePx: Float = KeyboardDimens.SWIPE_ACTIVATE_DP * density,
         val lrMinDistPx: Float = 30f * density,
         val lrMaxDistPx: Float = 65f * density,
         val lrMinStraightness: Float = 0.92f,
@@ -77,6 +83,9 @@ class HexGestureClassifier(
         data class SwipeUpPreview(val armed: Boolean) : Event
         data object SwipeUpCommit : Event
         data object SwipeUpCancel : Event
+        data class SwipeDownCapPreview(val armed: Boolean) : Event
+        data object SwipeDownCapCommit : Event
+        data object SwipeDownCapCancel : Event
         data class RatchetStart(val delta: Int) : Event
         data class RatchetStep(val delta: Int) : Event
         data class CursorStep(val delta: Int) : Event
@@ -108,7 +117,8 @@ class HexGestureClassifier(
         private set
 
     val isGestureActive: Boolean
-        get() = mode == Mode.RATCHET || mode == Mode.CURSOR || mode == Mode.GLIDE || swipePreviewShown
+        get() = mode == Mode.RATCHET || mode == Mode.CURSOR || mode == Mode.GLIDE ||
+            swipePreviewShown || swipeDownPreviewShown
 
     val isGlideActive: Boolean
         get() = mode == Mode.GLIDE
@@ -122,6 +132,7 @@ class HexGestureClassifier(
 
     private var isTopRow = false
     private var hasSwipeUp = false
+    private var hasSwipeDownCap = false
     private var glideEligible = false
     private var isSpaceKey = false
     private var lrGesture = HexLrGesture.CURSOR
@@ -131,6 +142,8 @@ class HexGestureClassifier(
 
     private var swipePreviewShown = false
     private var swipeArmed = false
+    private var swipeDownPreviewShown = false
+    private var swipeDownArmed = false
     private var previewCancelledInKey = false
     private var tapCancelled = false
 
@@ -174,12 +187,14 @@ class HexGestureClassifier(
         spaceCursorEnabled: Boolean = true,
         swipeSymbolsEnabled: Boolean = true,
         tapMarginPx: Float = config.touchSlopPx,
+        hasSwipeDownCap: Boolean = false,
     ) {
         downX = x
         downY = y
         downT = tMs
         this.isTopRow = isTopRow
         this.hasSwipeUp = hasSwipeUp
+        this.hasSwipeDownCap = hasSwipeDownCap
         this.glideEligible = glideEligible
         this.isSpaceKey = isSpaceKey
         this.lrGesture = lrGesture
@@ -190,6 +205,8 @@ class HexGestureClassifier(
         mode = Mode.UNDECIDED
         swipePreviewShown = false
         swipeArmed = false
+        swipeDownPreviewShown = false
+        swipeDownArmed = false
         previewCancelledInKey = false
         tapCancelled = false
         cursorAnchorX = x
@@ -254,12 +271,15 @@ class HexGestureClassifier(
         val currentMode = mode
         val hadPreview = swipePreviewShown
         val wasArmed = swipeArmed
+        val hadDownPreview = swipeDownPreviewShown
         val wasTapCancelled = tapCancelled
         val wasGlideEligible = glideEligible
         val wasTopRow = isTopRow
         val wasSpaceKey = isSpaceKey
         val hadSwipeUp = hasSwipeUp && swipeSymbolsEnabled
+        val hadSwipeDownCap = hasSwipeDownCap
         val activeLr = lrGesture
+        val dyDown = dy
 
         val events = ArrayList<Event>(2)
         when (currentMode) {
@@ -275,10 +295,25 @@ class HexGestureClassifier(
                             (!wasTopRow && netDist in config.northMinDistPx..config.northMaxDistPx &&
                                 elapsed < config.northMaxDurationMs)
                         )
+                    val isSouth = hadSwipeDownCap &&
+                        dyDown > 0f &&
+                        southAngleDeg(dx, dyDown) <= config.southMaxAngleDeg &&
+                        straightness >= config.southMinStraightness
+                    val commitSouth = isSouth &&
+                        netDist in config.southMinDistPx..config.southMaxDistPx &&
+                        elapsed < config.southMaxDurationMs
                     when {
-                        commitNorth -> events += Event.SwipeUpCommit
+                        commitNorth -> {
+                            if (hadDownPreview) events += Event.SwipeDownCapCancel
+                            events += Event.SwipeUpCommit
+                        }
+                        commitSouth -> {
+                            if (hadPreview) events += Event.SwipeUpCancel
+                            events += Event.SwipeDownCapCommit
+                        }
                         else -> {
                             if (hadPreview) events += Event.SwipeUpCancel
+                            if (hadDownPreview) events += Event.SwipeDownCapCancel
                             if (!leftStartKey || netDist < config.touchSlopPx * 1.25f) {
                                 events += Event.TapCommit
                             } else {
@@ -287,10 +322,20 @@ class HexGestureClassifier(
                         }
                     }
                 } else {
+                    val southValid = hadSwipeDownCap &&
+                        dyDown > 0f &&
+                        southAngleDeg(dx, dyDown) <= config.southMaxAngleDeg &&
+                        straightness >= config.southMinStraightness &&
+                        netDist in config.southMinDistPx..config.southMaxDistPx
                     if (hadPreview && wasArmed) {
+                        if (hadDownPreview) events += Event.SwipeDownCapCancel
                         events += Event.SwipeUpCommit
+                    } else if (!wasTapCancelled && southValid) {
+                        if (hadPreview) events += Event.SwipeUpCancel
+                        events += Event.SwipeDownCapCommit
                     } else {
                         if (hadPreview) events += Event.SwipeUpCancel
+                        if (hadDownPreview) events += Event.SwipeDownCapCancel
                         val didLr = !wasSpaceKey &&
                             activeLr == HexLrGesture.DELETE_RESTORE &&
                             netDist in config.lrMinDistPx..config.lrMaxDistPx &&
@@ -315,6 +360,8 @@ class HexGestureClassifier(
         mode = Mode.IDLE
         swipePreviewShown = false
         swipeArmed = false
+        swipeDownPreviewShown = false
+        swipeDownArmed = false
         previewCancelledInKey = false
         tapCancelled = false
         hasPrevVec = false
@@ -347,6 +394,11 @@ class HexGestureClassifier(
                 swipeArmed = false
                 events += Event.SwipeUpCancel
             }
+            if (swipeDownPreviewShown) {
+                swipeDownPreviewShown = false
+                swipeDownArmed = false
+                events += Event.SwipeDownCapCancel
+            }
             mode = Mode.RATCHET
             ratchetAccumDeg = 0f
             events += Event.RatchetStart(if (signedTurnDeg > 0f) 1 else -1)
@@ -369,6 +421,11 @@ class HexGestureClassifier(
             )
 
         if (stillNorthWindow) {
+            if (swipeDownPreviewShown) {
+                swipeDownPreviewShown = false
+                swipeDownArmed = false
+                events += Event.SwipeDownCapCancel
+            }
             if (dyUp >= config.swipeUpActivatePx) {
                 val armed = dyUp >= config.northMinDistPx
                 if (!swipePreviewShown || armed != swipeArmed) {
@@ -380,15 +437,48 @@ class HexGestureClassifier(
             return
         }
 
-        val brokePreview = swipePreviewShown
-        if (brokePreview) {
+        val dyDown = -dyUp
+        val isSouth = hasSwipeDownCap &&
+            dyDown > 0f &&
+            southAngleDeg(dx, dyDown) <= config.southMaxAngleDeg &&
+            straightness >= config.southMinStraightness
+        val stillSouthWindow = isSouth &&
+            netDist <= config.southMaxDistPx &&
+            elapsed < config.southMaxDurationMs
+
+        if (stillSouthWindow) {
+            if (swipePreviewShown) {
+                swipePreviewShown = false
+                swipeArmed = false
+                events += Event.SwipeUpCancel
+            }
+            if (dyDown >= config.swipeDownActivatePx) {
+                val armed = netDist >= config.southMinDistPx
+                if (!swipeDownPreviewShown || armed != swipeDownArmed) {
+                    swipeDownPreviewShown = true
+                    swipeDownArmed = armed
+                    events += Event.SwipeDownCapPreview(armed)
+                }
+            }
+            return
+        }
+
+        var brokePreview = false
+        if (swipePreviewShown) {
             swipePreviewShown = false
             swipeArmed = false
             events += Event.SwipeUpCancel
-            if (!leftStartKey) {
-                previewCancelledInKey = true
-                return
-            }
+            brokePreview = true
+        }
+        if (swipeDownPreviewShown) {
+            swipeDownPreviewShown = false
+            swipeDownArmed = false
+            events += Event.SwipeDownCapCancel
+            brokePreview = true
+        }
+        if (brokePreview && !leftStartKey) {
+            previewCancelledInKey = true
+            return
         }
         if (previewCancelledInKey && !leftStartKey) {
             return
@@ -426,6 +516,11 @@ class HexGestureClassifier(
                 swipeArmed = false
                 events += Event.SwipeUpCancel
             }
+            if (swipeDownPreviewShown) {
+                swipeDownPreviewShown = false
+                swipeDownArmed = false
+                events += Event.SwipeDownCapCancel
+            }
             mode = Mode.RATCHET
             ratchetAccumDeg = 0f
             events += Event.RatchetStart(if (signedTurnDeg > 0f) 1 else -1)
@@ -445,7 +540,8 @@ class HexGestureClassifier(
             return
         }
 
-        val canCursor = !swipeArmed && if (isSpaceKey) spaceCursorEnabled else lrGesture == HexLrGesture.CURSOR
+        val canCursor = !swipeArmed && !swipeDownArmed &&
+            if (isSpaceKey) spaceCursorEnabled else lrGesture == HexLrGesture.CURSOR
         if (canCursor) {
             val actPx = if (isSpaceKey) config.spaceCursorActivatePx else config.cursorActivatePx
             val ratio = if (isSpaceKey) 1.0f else config.cursorHorizontalRatio
@@ -454,6 +550,11 @@ class HexGestureClassifier(
                     swipePreviewShown = false
                     swipeArmed = false
                     events += Event.SwipeUpCancel
+                }
+                if (swipeDownPreviewShown) {
+                    swipeDownPreviewShown = false
+                    swipeDownArmed = false
+                    events += Event.SwipeDownCapCancel
                 }
                 mode = Mode.CURSOR
                 cursorAnchorX = x
@@ -464,6 +565,11 @@ class HexGestureClassifier(
 
         if (!tapCancelled && swipeSymbolsEnabled && hasSwipeUp) {
             if (!swipePreviewShown && dyUp > config.swipeUpActivatePx && dyUp > abs(dx)) {
+                if (swipeDownPreviewShown) {
+                    swipeDownPreviewShown = false
+                    swipeDownArmed = false
+                    events += Event.SwipeDownCapCancel
+                }
                 swipePreviewShown = true
                 swipeArmed = dyUp > config.swipeUpThresholdPx
                 events += Event.SwipeUpPreview(swipeArmed)
@@ -487,8 +593,38 @@ class HexGestureClassifier(
             }
         }
 
+        val dyDown = -dyUp
+        val inSouthWindow = hasSwipeDownCap &&
+            dyDown > 0f &&
+            southAngleDeg(dx, dyDown) <= config.southMaxAngleDeg &&
+            straightness >= config.southMinStraightness &&
+            netDist <= config.southMaxDistPx
+
+        if (!tapCancelled && hasSwipeDownCap) {
+            if (inSouthWindow && dyDown >= config.swipeDownActivatePx) {
+                val armed = netDist >= config.southMinDistPx
+                if (!swipeDownPreviewShown || armed != swipeDownArmed) {
+                    swipeDownPreviewShown = true
+                    swipeDownArmed = armed
+                    events += Event.SwipeDownCapPreview(armed)
+                }
+                return
+            }
+            if (swipeDownPreviewShown) {
+                swipeDownPreviewShown = false
+                swipeDownArmed = false
+                events += Event.SwipeDownCapCancel
+                if (!inSouthWindow && leftStartKey) {
+                    tapCancelled = true
+                    events += Event.CancelTap
+                }
+                return
+            }
+        }
+
         if (tapCancelled) return
         if (swipeSymbolsEnabled && hasSwipeUp && dyUp > 0f && dyUp >= abs(dx)) return
+        if (inSouthWindow) return
         if (leftStartKey && netDist > tapMarginPx && dyUp < config.swipeUpThresholdPx * 0.5f) {
             tapCancelled = true
             events += Event.CancelTap
@@ -563,6 +699,9 @@ class HexGestureClassifier(
 
     private fun northAngleDeg(dx: Float, dyUp: Float): Float =
         Math.toDegrees(atan2(abs(dx).toDouble(), dyUp.toDouble())).toFloat()
+
+    private fun southAngleDeg(dx: Float, dyDown: Float): Float =
+        Math.toDegrees(atan2(abs(dx).toDouble(), dyDown.toDouble())).toFloat()
 
     private fun horizAngleDeg(dx: Float, dy: Float): Float =
         Math.toDegrees(atan2(abs(dy).toDouble(), abs(dx).toDouble())).toFloat()

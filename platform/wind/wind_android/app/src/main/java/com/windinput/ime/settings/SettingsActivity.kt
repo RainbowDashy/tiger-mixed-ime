@@ -56,6 +56,7 @@ import com.windinput.ime.keyboard.HexLrGesture
 import com.windinput.ime.keyboard.KeyHaptics
 import com.windinput.ime.keyboard.LayoutTweaks
 import com.windinput.ime.keyboard.OneHandStrip
+import com.windinput.ime.keyboard.TouchCentroidCalibrator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -617,6 +618,9 @@ private fun KeyboardPage(
         ToggleLine("英文滑行输入", "英文模式下在字母键间连续滑动直接出词（支持 26 键与蜂巢）", glideOn) {
             onPut("ui.android.glide_typing", it)
         }
+        ToggleLine("中文态直接英文滑行", "中文模式下无需切换，在字母键连续滑动直接输入英文", bool("ui.android.chinese_glide_typing", true), enabled = glideOn) {
+            onPut("ui.android.chinese_glide_typing", it)
+        }
         ToggleLine("显示滑行轨迹", null, bool("ui.android.glide_trail", true), enabled = glideOn) {
             onPut("ui.android.glide_trail", it)
         }
@@ -650,7 +654,19 @@ private fun KeyboardPage(
                 HexLrGesture.OFF.configValue to "关闭",
             ),
             value = str(HexLrGesture.CONFIG_KEY, HexLrGesture.CURSOR.configValue),
+            summary = if (bool("ui.android.glide_typing", true) && bool("ui.android.chinese_glide_typing", true)) {
+                "已开启中文态英文滑行，字母键优先滑行；关闭后生效"
+            } else {
+                null
+            },
         ) { onPut(HexLrGesture.CONFIG_KEY, it) }
+        ToggleLine(
+            "蜂巢落点自校准",
+            "按握姿微调字母键隐形中心，仅采纳未退格的点击",
+            bool(TouchCentroidCalibrator.CONFIG_KEY, true),
+        ) {
+            onPut(TouchCentroidCalibrator.CONFIG_KEY, it)
+        }
         ToggleLine("退格滑动手势", "左滑扩选删词、上滑删光标前 / 清空、下滑恢复刚删内容", bool("ui.android.gesture_backspace_select", true)) {
             onPut("ui.android.gesture_backspace_select", it)
         }

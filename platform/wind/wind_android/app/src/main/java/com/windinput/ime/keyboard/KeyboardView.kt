@@ -118,6 +118,21 @@ class KeyboardView(context: Context) : View(context) {
 
         /** 蜂巢左右直滑（delete_restore 模式）：抬手右滑恢复刚删内容 */
         fun onHexRestoreRight() = Unit
+
+        /** 蜂巢小写字母点按落点采样（仅 TapCommit 触发；不含长按气泡、上滑、下滑） */
+        fun onHexLetterTapSample(
+            ch: Char,
+            touchX: Float,
+            touchY: Float,
+            cellCx: Float,
+            cellCy: Float,
+            cellRx: Float,
+            cellRy: Float,
+            eventTimeMs: Long,
+        ) = Unit
+
+        /** 切层等事件通知校准器丢弃待确认样本 */
+        fun onHexCalibrationDiscard() = Unit
     }
 
     /** 长按菜单的内容：[selected] 为初始选中（通常是当前状态，如当前方案） */
@@ -146,6 +161,7 @@ class KeyboardView(context: Context) : View(context) {
             if (!value) {
                 PanelScaffold.activeKeyboardHeightPx = 0
                 nextKeyLegalMask = 0
+                hexOddTailBrake = false
             }
             reloadLayout()
         }
@@ -188,8 +204,20 @@ class KeyboardView(context: Context) : View(context) {
     /** 核心推送的 26-bit 小写字母合法后继键掩码（仅用于隐形加权 Voronoi，不影响视觉） */
     var nextKeyLegalMask: Int = 0
 
+    /** 多字组码奇键残码防误触刹车开关（仅影响 Space / SwitchScheme 隐形边界，不影响视觉） */
+    var hexOddTailBrake: Boolean = false
+
+    /** 蜂巢落点亚感知自校准偏移数组（52 floats: [dx, dy] px，仅用于小写字母隐形 Voronoi 中心） */
+    var hexCalibrationOffsetsPx: FloatArray? = null
+
     private val effectiveHexLegalMask: Int
         get() = if (isHexLetters && !englishMode && composing && !shifted && !shiftLocked) nextKeyLegalMask else 0
+
+    private val effectiveHexOddTailBrake: Boolean
+        get() = isHexLetters && !englishMode && composing && !inSlotFocus && hexOddTailBrake
+
+    private val effectiveHexCalibrationOffsetsPx: FloatArray?
+        get() = if (isHexLetters) hexCalibrationOffsetsPx else null
 
     private fun hexRefWidthPx(viewWidthPx: Float): Float =
         if (oneHandFullWidthPx > 0) maxOf(viewWidthPx, oneHandFullWidthPx.toFloat()) else viewWidthPx
@@ -215,8 +243,14 @@ class KeyboardView(context: Context) : View(context) {
     var backspaceSwipeEnabled = true
     var swipeSymbolsEnabled = true
 
-    /** 英文滑行输入开关（仅英文模式字母层生效；支持 26 键、蜂巢 5·5 与单手模式；默认滑行优先） */
+    /** 英文滑行输入开关（默认滑行优先；支持 26 键、蜂巢 5·5 与单手模式） */
     var glideTypingEnabled = true
+
+    /** 中文态免切换直接英文滑行开关（设置项 ui.android.chinese_glide_typing，默认开） */
+    var chineseGlideEnabled = true
+
+    /** 当前是否处于智能改字 SlotFocus 态（SlotFocus 下禁用中文态英文滑行以保护改字） */
+    var inSlotFocus = false
 
     /** 英文滑行轨迹拖尾显示开关 */
     var glideTrailEnabled = true
@@ -276,7 +310,10 @@ class KeyboardView(context: Context) : View(context) {
         set(value) {
             if (field == value) return
             field = value
-            if (value) nextKeyLegalMask = 0
+            if (value) {
+                nextKeyLegalMask = 0
+                hexOddTailBrake = false
+            }
             invalidate()
         }
 
@@ -288,7 +325,10 @@ class KeyboardView(context: Context) : View(context) {
         set(value) {
             if (field == value) return
             field = value
-            if (!value) nextKeyLegalMask = 0
+            if (!value) {
+                nextKeyLegalMask = 0
+                hexOddTailBrake = false
+            }
             invalidate()
         }
 
@@ -520,6 +560,7 @@ class KeyboardView(context: Context) : View(context) {
     // 手势状态
     private var downX = 0f
     private var downY = 0f
+    private var downTimeMs = 0L
 
     /** 上滑的一体式气泡已长出（本次按压改由气泡决定上屏什么） */
     private var swipeShown = false
@@ -545,10 +586,11 @@ class KeyboardView(context: Context) : View(context) {
     private var spaceSwipeActive = false
     private var lastStepX = 0f
 
-    // ── 英文滑行手势状态（FUTO 优先：仅英文模式字母层生效，复用缓冲零分配） ──
+    /** 英文滑行手势状态（FUTO 优先：英文态或非 SlotFocus 中文态字母层生效，复用缓冲零分配） */
     private var glideLayoutSpec: GlideGeometry.LayoutSpec? = null
     private var glideEligible = false
     private var glideActive = false
+    private var glideCancelledOutOfBounds = false
     private var glideShiftMode = GlideShiftMode.NONE
     private var glideCount = 0
     private var glideX = FloatArray(256)
@@ -573,11 +615,56 @@ class KeyboardView(context: Context) : View(context) {
         get() = maxOf(touchSlopPx * 1.6f, 18f * density)
 
     private val isGlideModeActive: Boolean
-        get() = glideTypingEnabled && englishMode && layer == KeyboardLayer.LETTERS && glideLayoutSpec != null
+        get() = glideTypingEnabled &&
+            layer == KeyboardLayer.LETTERS &&
+            glideLayoutSpec != null &&
+            (englishMode || (chineseGlideEnabled && !inSlotFocus))
 
-    private fun isGlideLetterKey(key: KeyDef?): Boolean {
+    private fun isLowerAsciiLetterKey(key: KeyDef?): Boolean {
         val ch = (key?.action as? KeyAction.Text)?.char ?: return false
         return ch in 'a'..'z'
+    }
+
+    private fun isGlideLetterKey(key: KeyDef?): Boolean = isLowerAsciiLetterKey(key)
+
+    /** QWERTY 滑行态与正北短直划数字/符号分流门控（纯 JVM） */
+    private val qwertyGlideGate = QwertyGlideGate(
+        QwertyGlideGate.Config(
+            density = density,
+            touchSlopPx = touchSlopPx.toFloat(),
+            swipeUpActivatePx = swipeActivatePx,
+            glideActivatePx = maxOf(touchSlopPx * 1.6f, 18f * density),
+        ),
+    )
+
+    private fun isQwertyTopRowKey(key: KeyDef): Boolean =
+        rows.firstOrNull()?.contains(key) == true
+
+    private fun isGlideOutOfBounds(y: Float): Boolean =
+        height > 0 && (y < -height * 0.25f || y > height + touchSlopPx)
+
+    private fun copyGlidePointsFromBuffer(
+        needed: Int,
+        copyFn: (FloatArray, FloatArray, LongArray) -> Int,
+    ) {
+        val safeNeeded = needed.coerceAtLeast(1)
+        if (glideX.size < safeNeeded) {
+            val cap = minOf(maxOf(safeNeeded, glideX.size * 2), GLIDE_MAX_POINTS)
+            glideX = FloatArray(cap)
+            glideY = FloatArray(cap)
+            glideT = LongArray(cap)
+        }
+        glideCount = copyFn(glideX, glideY, glideT)
+    }
+
+    private fun cancelGlideOutOfBounds() {
+        glideCancelledOutOfBounds = true
+        val hadActive = glideActive
+        resetGlideState(clearTrail = true)
+        cancelPress()
+        KeyHaptics.tap(this)
+        if (hadActive) listener?.onGlideCancel()
+        invalidate()
     }
 
     /** 蜂巢布局全局统一手势分类器（纯 JVM，排除退格键，统一调度上滑/滑行/棘轮旋钮/左右直滑） */
@@ -587,6 +674,7 @@ class KeyboardView(context: Context) : View(context) {
             touchSlopPx = touchSlopPx.toFloat(),
             swipeUpActivatePx = swipeActivatePx,
             swipeUpThresholdPx = swipeThresholdPx,
+            swipeDownActivatePx = swipeActivatePx,
             cursorActivatePx = 30f * density,
             cursorStepPx = 24f * density,
             spaceCursorActivatePx = swipeActivatePx,
@@ -706,8 +794,10 @@ class KeyboardView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         if (glideActive) listener?.onGlideCancel()
         resetGlideState(clearTrail = true)
+        glideCancelledOutOfBounds = false
         backspaceGesture.cancel()
         hexClassifier.reset()
+        qwertyGlideGate.reset()
         hexTapCancelled = false
         popupManager.dismissAll()
         handler.removeCallbacks(clearHighlight)
@@ -1483,6 +1573,7 @@ class KeyboardView(context: Context) : View(context) {
             MotionEvent.ACTION_CANCEL -> {
                 if (glideActive) listener?.onGlideCancel()
                 resetGlideState(clearTrail = true)
+                glideCancelledOutOfBounds = false
                 if (pressedKey != null) KeyDropStats.global.record(KeyDropStats.Reason.CANCEL_ACTION)
                 cancelPress()
                 activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -1493,13 +1584,15 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun gestureInProgress(): Boolean =
         glideActive || popupManager.isPopupShown || swipeShown || spaceSwipeActive ||
-            backspaceGesture.isEngaged || hexClassifier.isGestureActive || longPressFired
+            backspaceGesture.isEngaged || hexClassifier.isGestureActive ||
+            qwertyGlideGate.isGlideActive || qwertyGlideGate.isSwipePreviewShown || longPressFired
 
     private fun resetGlideState(clearTrail: Boolean) {
         glideEligible = false
         glideActive = false
         glideCount = 0
         lastGlidePreviewAt = 0L
+        qwertyGlideGate.reset()
         if (clearTrail) {
             trailCount = 0
             trailFadeEndMs = 0L
@@ -1533,6 +1626,7 @@ class KeyboardView(context: Context) : View(context) {
         lastY = y
         downX = x
         downY = y
+        downTimeMs = eventTimeMs
         swipeShown = false
         swipeArmed = false
         optionsAction = null
@@ -1540,9 +1634,19 @@ class KeyboardView(context: Context) : View(context) {
         spaceSwipeActive = false
         lastStepX = x
         hexTapCancelled = false
+        glideCancelledOutOfBounds = false
         hexClassifier.reset()
         resetGlideState(clearTrail = false)
-        val hexIndex = if (isHexActive) HexGeometry.nearestHex(hexCells, x, y, effectiveHexLegalMask) else -1
+        val hexIndex = if (isHexActive) {
+            HexGeometry.nearestHex(
+                hexCells,
+                x,
+                y,
+                legalMask = effectiveHexLegalMask,
+                oddTailBrake = effectiveHexOddTailBrake,
+                letterOffsetsPx = effectiveHexCalibrationOffsetsPx,
+            )
+        } else -1
         val bounds = if (isHexActive) keyBounds.getOrNull(hexIndex) else findBounds(x, y)
         pressedHexCell = if (isHexActive) hexCells.getOrNull(hexIndex) else null
         pressedKey = bounds?.key
@@ -1556,8 +1660,15 @@ class KeyboardView(context: Context) : View(context) {
                 else -> GlideShiftMode.NONE
             }
             lastGlidePreviewAt = eventTimeMs
-            if (!isHexActive) {
-                appendGlidePoint(x, y, eventTimeMs, force = true)
+            if (!isHexActive && key != null) {
+                qwertyGlideGate.onDown(
+                    x = x,
+                    y = y,
+                    tMs = eventTimeMs,
+                    isTopRow = isQwertyTopRowKey(key),
+                    hasSwipeUp = upLabelOf(key) != null,
+                    swipeSymbolsEnabled = swipeSymbolsEnabled,
+                )
             }
         }
         if (isHexActive && key != null && key.action != KeyAction.Backspace) {
@@ -1573,6 +1684,7 @@ class KeyboardView(context: Context) : View(context) {
                 spaceCursorEnabled = spaceSwipeEnabled,
                 swipeSymbolsEnabled = swipeSymbolsEnabled,
                 tapMarginPx = TapHit.margin(hexGapPx, touchSlopPx.toFloat()),
+                hasSwipeDownCap = isHexLetters && !inSlotFocus && isLowerAsciiLetterKey(key),
             )
         }
         // 高亮立刻改指新键（连击时上一键的延迟清除不会误伤：clearHighlight 已撤销）
@@ -1601,6 +1713,7 @@ class KeyboardView(context: Context) : View(context) {
         eventTimeMs: Long = android.os.SystemClock.uptimeMillis(),
         allowPreview: Boolean = true,
     ) {
+        if (glideCancelledOutOfBounds) return
         val key = pressedKey ?: return
         lastY = y
         if (popupManager.isPopupShown) {
@@ -1612,6 +1725,10 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         if (longPressFired) return
+        if (glideActive && isGlideOutOfBounds(y)) {
+            cancelGlideOutOfBounds()
+            return
+        }
         val dy = downY - y
         val dx = x - downX
 
@@ -1632,45 +1749,21 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
 
-        // 英文滑行优先模式（矩形布局与 FUTO Keyboard 一致）：从字母键起手移动过阈值即进入滑行
-        if (glideEligible) {
-            val dist = hypot(dx, dy)
-            if (!glideActive) {
-                if (dist > touchSlopPx) {
-                    cancelTimers()
-                }
-                val r = pressedRect
-                val margin = TapHit.margin(keyGapPx, touchSlopPx.toFloat())
-                val leftStartKey = r != null && !TapHit.withinTapZone(
-                    TapHit.Rect(r.left, r.top, r.right, r.bottom), x, y, margin,
-                )
-                val activate = dist >= glideActivatePx ||
-                    (leftStartKey && dist >= touchSlopPx * 1.25f)
-                if (activate) {
-                    glideActive = true
-                    cancelTimers()
-                    popupManager.dismissAll()
-                    if (highlightKey != null) {
-                        handler.removeCallbacks(clearHighlight)
-                        finishHighlight()
-                    }
-                    appendGlidePoint(x, y, eventTimeMs, force = true)
-                    invalidate()
-                } else {
-                    appendGlidePoint(x, y, eventTimeMs, force = false)
-                }
-                return
+        // QWERTY 滑行态与正北短直划数字/符号共存门控
+        if (glideEligible && qwertyGlideGate.mode != QwertyGlideGate.Mode.IDLE) {
+            if (hypot(dx, dy) > touchSlopPx) {
+                cancelTimers()
             }
-            appendGlidePoint(x, y, eventTimeMs, force = false)
-            if (allowPreview && glidePreviewEnabled && glideCount >= 4 &&
-                eventTimeMs - lastGlidePreviewAt >= GLIDE_PREVIEW_INTERVAL_MS
-            ) {
-                lastGlidePreviewAt = eventTimeMs
-                glideLayoutSpec?.let { spec ->
-                    listener?.onGlidePreview(spec, glideX, glideY, glideT, glideCount, glideShiftMode)
-                }
+            val r = pressedRect
+            val margin = TapHit.margin(keyGapPx, touchSlopPx.toFloat())
+            val leftStartKey = r != null && !TapHit.withinTapZone(
+                TapHit.Rect(r.left, r.top, r.right, r.bottom), x, y, margin,
+            )
+            val events = qwertyGlideGate.onMove(x, y, eventTimeMs, leftStartKey)
+            dispatchQwertyGlideEvents(events, key, x, y, eventTimeMs, allowPreview)
+            if (allowPreview && swipeShown && !popupManager.isPopupShown) {
+                popupManager.moveSwipeBubble(y)
             }
-            invalidate()
             return
         }
 
@@ -1797,6 +1890,34 @@ class KeyboardView(context: Context) : View(context) {
                         resetSingleShift(key)
                     }
                 }
+                is HexGestureClassifier.Event.SwipeDownCapPreview -> {
+                    val rect = pressedRect ?: continue
+                    val ch = (key.action as? KeyAction.Text)?.char ?: continue
+                    cancelTimers()
+                    if (!swipeShown) {
+                        swipeShown = true
+                        popupManager.showSwipeBubble(rect, displayLabel(key), ch.uppercaseChar().toString(), y)
+                    }
+                    popupManager.moveSwipeBubble(y)
+                    if (event.armed != swipeArmed) {
+                        swipeArmed = event.armed
+                        popupManager.setSwipeArmed(event.armed)
+                        if (event.armed) KeyHaptics.tap(this)
+                    }
+                }
+                HexGestureClassifier.Event.SwipeDownCapCancel -> {
+                    swipeShown = false
+                    swipeArmed = false
+                    popupManager.dismissAll()
+                }
+                HexGestureClassifier.Event.SwipeDownCapCommit -> {
+                    val ch = (key.action as? KeyAction.Text)?.char
+                    cancelPress()
+                    if (ch != null) {
+                        listener?.onKeyAction(KeyAction.Text(ch), shifted = true)
+                        resetSingleShift(key)
+                    }
+                }
                 is HexGestureClassifier.Event.RatchetStart -> {
                     cancelTimers()
                     popupManager.dismissAll()
@@ -1826,15 +1947,14 @@ class KeyboardView(context: Context) : View(context) {
                     cancelTimers()
                     popupManager.dismissAll()
                     clearHexHighlight()
-                    val needed = hexClassifier.bufferedCount.coerceAtLeast(1)
-                    if (glideX.size < needed) {
-                        val cap = minOf(maxOf(needed, glideX.size * 2), GLIDE_MAX_POINTS)
-                        glideX = FloatArray(cap)
-                        glideY = FloatArray(cap)
-                        glideT = LongArray(cap)
+                    copyGlidePointsFromBuffer(hexClassifier.bufferedCount) { dx, dy, dt ->
+                        hexClassifier.copyBufferedPoints(dx, dy, dt)
                     }
-                    glideCount = hexClassifier.copyBufferedPoints(glideX, glideY, glideT)
                     glideActive = true
+                    if (isGlideOutOfBounds(y)) {
+                        cancelGlideOutOfBounds()
+                        return
+                    }
                     invalidate()
                 }
                 HexGestureClassifier.Event.GlideMove -> {
@@ -1857,8 +1977,27 @@ class KeyboardView(context: Context) : View(context) {
                 }
                 HexGestureClassifier.Event.TapCommit -> {
                     val skipTap = longPressFired || popupManager.isPopupShown
+                    val sampleCell = if (!skipTap && isHexLetters && !inSlotFocus && isLowerAsciiLetterKey(key)) pressedHexCell else null
+                    val sampleX = downX
+                    val sampleY = downY
+                    val sampleT = downTimeMs
                     cancelPress()
-                    if (!skipTap) handleKey(key)
+                    if (!skipTap) {
+                        if (sampleCell != null) {
+                            val ch = (key.action as KeyAction.Text).char
+                            listener?.onHexLetterTapSample(
+                                ch = ch,
+                                touchX = sampleX,
+                                touchY = sampleY,
+                                cellCx = sampleCell.cx,
+                                cellCy = sampleCell.cy,
+                                cellRx = sampleCell.rx,
+                                cellRy = sampleCell.ry,
+                                eventTimeMs = sampleT,
+                            )
+                        }
+                        handleKey(key)
+                    }
                 }
                 HexGestureClassifier.Event.CancelTap -> {
                     hexTapCancelled = true
@@ -1871,6 +2010,86 @@ class KeyboardView(context: Context) : View(context) {
         if (pendingStepDelta != 0) {
             KeyHaptics.tap(this)
             listener?.onCursorMove(pendingStepDelta)
+        }
+    }
+
+    private fun dispatchQwertyGlideEvents(
+        events: List<QwertyGlideGate.Event>,
+        key: KeyDef,
+        x: Float,
+        y: Float,
+        eventTimeMs: Long,
+        allowPreview: Boolean,
+    ) {
+        if (events.isEmpty()) return
+        for (event in events) {
+            when (event) {
+                is QwertyGlideGate.Event.SwipeUpPreview -> {
+                    val rect = pressedRect ?: continue
+                    val upLabel = upLabelOf(key) ?: continue
+                    cancelTimers()
+                    if (!swipeShown) {
+                        swipeShown = true
+                        popupManager.showSwipeBubble(rect, displayLabel(key), upLabel, y)
+                    }
+                    popupManager.moveSwipeBubble(y)
+                    if (event.armed != swipeArmed) {
+                        swipeArmed = event.armed
+                        popupManager.setSwipeArmed(event.armed)
+                        if (event.armed) KeyHaptics.tap(this)
+                    }
+                }
+                QwertyGlideGate.Event.SwipeUpCancel -> {
+                    swipeShown = false
+                    swipeArmed = false
+                    popupManager.dismissAll()
+                }
+                QwertyGlideGate.Event.SwipeUpCommit -> {
+                    val swipeChar = key.swipeFor(englishMode)
+                    cancelPress()
+                    if (swipeChar != null) {
+                        listener?.onKeyAction(symbolAction(swipeChar), shifted = false)
+                        resetSingleShift(key)
+                    }
+                }
+                QwertyGlideGate.Event.GlideStart -> {
+                    cancelTimers()
+                    popupManager.dismissAll()
+                    clearHexHighlight()
+                    copyGlidePointsFromBuffer(qwertyGlideGate.bufferedCount) { dx, dy, dt ->
+                        qwertyGlideGate.copyBufferedPoints(dx, dy, dt)
+                    }
+                    glideActive = true
+                    if (isGlideOutOfBounds(y)) {
+                        cancelGlideOutOfBounds()
+                        return
+                    }
+                    invalidate()
+                }
+                QwertyGlideGate.Event.GlideMove -> {
+                    appendGlidePoint(x, y, eventTimeMs, force = false)
+                    if (allowPreview && glidePreviewEnabled && glideCount >= 4 &&
+                        eventTimeMs - lastGlidePreviewAt >= GLIDE_PREVIEW_INTERVAL_MS
+                    ) {
+                        lastGlidePreviewAt = eventTimeMs
+                        glideLayoutSpec?.let { spec ->
+                            listener?.onGlidePreview(spec, glideX, glideY, glideT, glideCount, glideShiftMode)
+                        }
+                    }
+                    invalidate()
+                }
+                QwertyGlideGate.Event.GlideCommit -> commitActiveGlide(x, y, eventTimeMs)
+                QwertyGlideGate.Event.TapCommit -> {
+                    val skipTap = longPressFired || popupManager.isPopupShown
+                    cancelPress()
+                    if (!skipTap) handleKey(key)
+                }
+                QwertyGlideGate.Event.CancelTap -> {
+                    cancelTimers()
+                    popupManager.dismissAll()
+                    clearHexHighlight()
+                }
+            }
         }
     }
 
@@ -1917,6 +2136,12 @@ class KeyboardView(context: Context) : View(context) {
         finalY: Float = Float.NaN,
         eventTimeMs: Long = android.os.SystemClock.uptimeMillis(),
     ) {
+        if (glideCancelledOutOfBounds) {
+            glideCancelledOutOfBounds = false
+            resetGlideState(clearTrail = true)
+            cancelPress()
+            return
+        }
         optionsAction?.let { action ->
             val index = popupManager.popupSelectedIndex()?.takeIf { it != optionsInitial }
             optionsAction = null
@@ -1964,7 +2189,12 @@ class KeyboardView(context: Context) : View(context) {
                 cancelPress()
                 return
             }
-            if (events.all { it == HexGestureClassifier.Event.CancelTap || it == HexGestureClassifier.Event.SwipeUpCancel }) {
+            if (events.all {
+                    it == HexGestureClassifier.Event.CancelTap ||
+                        it == HexGestureClassifier.Event.SwipeUpCancel ||
+                        it == HexGestureClassifier.Event.SwipeDownCapCancel
+                }
+            ) {
                 if (wasTapCancelled || events.contains(HexGestureClassifier.Event.CancelTap)) {
                     KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
                 }
@@ -1976,6 +2206,35 @@ class KeyboardView(context: Context) : View(context) {
                 resetGlideState(clearTrail = false)
             }
             dispatchHexEvents(events, key, ux, uy, eventTimeMs, allowPreview = false)
+            if (pressedKey != null) cancelPress()
+            return
+        }
+        if (!isHexActive && key != null && popupManager.isPopupShown && !swipeShown &&
+            qwertyGlideGate.mode != QwertyGlideGate.Mode.IDLE
+        ) {
+            qwertyGlideGate.reset()
+        }
+        if (!isHexActive && key != null && qwertyGlideGate.mode != QwertyGlideGate.Mode.IDLE) {
+            val ux = if (finalX.isNaN()) downX else finalX
+            val uy = if (finalY.isNaN()) downY else finalY
+            val r = pressedRect
+            val margin = TapHit.margin(keyGapPx, touchSlopPx.toFloat())
+            val leftStartKey = r != null && !TapHit.withinTapZone(
+                TapHit.Rect(r.left, r.top, r.right, r.bottom), ux, uy, margin,
+            )
+            val events = qwertyGlideGate.onUp(ux, uy, eventTimeMs, leftStartKey)
+            if (events.all { it == QwertyGlideGate.Event.CancelTap || it == QwertyGlideGate.Event.SwipeUpCancel }) {
+                if (events.contains(QwertyGlideGate.Event.CancelTap)) {
+                    KeyDropStats.global.record(KeyDropStats.Reason.DRIFT_CANCEL)
+                }
+                resetGlideState(clearTrail = false)
+                cancelPress()
+                return
+            }
+            if (!events.contains(QwertyGlideGate.Event.GlideCommit)) {
+                resetGlideState(clearTrail = false)
+            }
+            dispatchQwertyGlideEvents(events, key, ux, uy, eventTimeMs, allowPreview = false)
             if (pressedKey != null) cancelPress()
             return
         }
@@ -2090,8 +2349,11 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun cancelPress() {
+        swipeShown = false
+        swipeArmed = false
         backspaceGesture.cancel()
         hexClassifier.reset()
+        qwertyGlideGate.reset()
         hexTapCancelled = false
         cancelTimers()
         popupManager.dismissAll()
@@ -2104,7 +2366,16 @@ class KeyboardView(context: Context) : View(context) {
      */
     private fun findBounds(x: Float, y: Float): KeyBounds? {
         if (isHexActive) {
-            return keyBounds.getOrNull(HexGeometry.nearestHex(hexCells, x, y, effectiveHexLegalMask))
+            return keyBounds.getOrNull(
+                HexGeometry.nearestHex(
+                    hexCells,
+                    x,
+                    y,
+                    legalMask = effectiveHexLegalMask,
+                    oddTailBrake = effectiveHexOddTailBrake,
+                    letterOffsetsPx = effectiveHexCalibrationOffsetsPx,
+                ),
+            )
         }
         keyBounds.firstOrNull { it.rect.contains(x, y) }?.let { return it }
         val i = TapHit.nearest(tapRects, x, y)
@@ -2137,6 +2408,18 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     /**
+     * If a single-shot auto-shift is active, consume it for a queued post-glide letter replay
+     * whose captured `shifted` flag was `false` before the preceding replayed punctuation ran.
+     */
+    fun consumeAutoShiftForReplay(): Boolean {
+        if (layer != KeyboardLayer.LETTERS || shiftLocked || !shifted || !autoShifted) return false
+        shifted = false
+        autoShifted = false
+        invalidate()
+        return true
+    }
+
+    /**
      * 切换布局层（EditorInfo 场景感知 / 符号键共用入口）。
      * [returnTo]：进数字键盘时记下「←」回哪一层。
      */
@@ -2148,7 +2431,11 @@ class KeyboardView(context: Context) : View(context) {
         cancelPress()
         activePointerId = MotionEvent.INVALID_POINTER_ID
         layer = newLayer
-        if (newLayer != KeyboardLayer.LETTERS) nextKeyLegalMask = 0
+        if (newLayer != KeyboardLayer.LETTERS) {
+            nextKeyLegalMask = 0
+            hexOddTailBrake = false
+        }
+        listener?.onHexCalibrationDiscard()
         resetSideScroll()
         shifted = false
         shiftLocked = false

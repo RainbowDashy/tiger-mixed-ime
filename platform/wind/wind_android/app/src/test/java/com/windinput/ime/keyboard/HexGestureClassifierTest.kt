@@ -131,7 +131,7 @@ class HexGestureClassifierTest {
             if (ch in 'a'..'z') ch to cell else null
         }.toMap()
 
-        for (word in listOf("you", "around", "cool", "world", "hello")) {
+        for (word in listOf("you", "around", "cool", "world", "hello", "good", "look", "moon", "loop", "google")) {
             val c = classifier()
             val pts = word.map { byChar.getValue(it) }
             c.onDown(pts.first().cx, pts.first().cy, 0L, isTopRow = pts.first().row == 0, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR)
@@ -426,5 +426,173 @@ class HexGestureClassifierTest {
         assertTrue("must enter RATCHET after 140deg circle", enteredRatchet)
         assertEquals(HexGestureClassifier.Mode.RATCHET, c.mode)
         assertEquals("buffer must not keep growing after entering GLIDE", copiedAtGlideStart, c.bufferedCount)
+    }
+
+    // ── 任务一：正下滑 ↓ 零 Shift 大写（滑行开启 & 关闭双模式） ──
+
+    @Test
+    fun swipeDownCapInGlideModeValidAngleDistanceDurationAndHandoff() {
+        // 1. 合法正下滑（40dp, 140ms, 0°）-> Preview(false/true) -> Commit，不触发 GlideStart
+        val ok = classifier()
+        ok.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val m1 = ok.onMove(100f, 118f, 40L, leftStartKey = false)
+        assertTrue(m1.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = false)))
+        assertTrue("isGestureActive must be true during swipe-down preview", ok.isGestureActive)
+        val m2 = ok.onMove(100f, 140f, 120L, leftStartKey = true)
+        assertTrue(m2.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = true)))
+        assertFalse(m2.contains(HexGestureClassifier.Event.GlideStart))
+        assertEquals(listOf(HexGestureClassifier.Event.SwipeDownCapCommit), ok.onUp(100f, 140f, 140L, leftStartKey = true))
+
+        // 2. 角度 20°（<=22°）仍命中正下滑；25°（>22°）撤回预览并无缝交接 GlideStart 零丢点
+        val angOk = classifier()
+        angOk.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val dx20 = (40f * kotlin.math.tan(20.0 * PI / 180.0)).toFloat()
+        feedLine(angOk, 100f, 100f, 100f + dx20, 140f, steps = 6, t0 = 0L, t1 = 120L)
+        assertEquals(listOf(HexGestureClassifier.Event.SwipeDownCapCommit), angOk.onUp(100f + dx20, 140f, 130L, leftStartKey = true))
+
+        val angBad = classifier()
+        angBad.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val dx25 = (40f * kotlin.math.tan(25.0 * PI / 180.0)).toFloat()
+        val badMoves = feedLine(angBad, 100f, 100f, 100f + dx25, 140f, steps = 6, t0 = 0L, t1 = 100L)
+        assertTrue(badMoves.contains(HexGestureClassifier.Event.GlideStart))
+        val bx = FloatArray(64)
+        val by = FloatArray(64)
+        val bt = LongArray(64)
+        assertTrue(angBad.copyBufferedPoints(bx, by, bt) >= 2)
+        assertEquals(100f, bx[0], 1e-4f)
+        assertEquals(100f, by[0], 1e-4f)
+        assertEquals(0L, bt[0])
+
+        // 3. 超距（>65dp）-> 撤回预览并无缝交接 GlideStart
+        val tooLong = classifier()
+        tooLong.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val longMoves = feedLine(tooLong, 100f, 100f, 100f, 180f, steps = 10, t0 = 0L, t1 = 130L)
+        assertTrue(longMoves.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(longMoves.contains(HexGestureClassifier.Event.GlideStart))
+        assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), tooLong.onUp(100f, 180f, 140L, leftStartKey = true))
+
+        // 4. 超时（>=220ms）且已出键 -> 撤回预览并交接 GlideStart
+        val tooSlow = classifier()
+        tooSlow.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val slowMoves = feedLine(tooSlow, 100f, 100f, 100f, 140f, steps = 8, t0 = 0L, t1 = 260L)
+        assertTrue(slowMoves.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(slowMoves.contains(HexGestureClassifier.Event.GlideStart))
+
+        // 5. 弯折（直度 < 0.92）-> 撤回预览并交接 GlideStart
+        val bent = classifier()
+        bent.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val b1 = feedLine(bent, 100f, 100f, 100f, 138f, steps = 5, t0 = 0L, t1 = 70L)
+        assertFalse(b1.contains(HexGestureClassifier.Event.GlideStart))
+        val b2 = feedLine(bent, 100f, 138f, 126f, 138f, steps = 5, t0 = 70L, t1 = 130L)
+        assertTrue(b2.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(b2.contains(HexGestureClassifier.Event.GlideStart))
+
+        // 6. hasSwipeDownCap=false（SlotFocus / 非字母）不触发正下滑
+        val off = classifier()
+        off.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = false)
+        val offMoves = feedLine(off, 100f, 100f, 100f, 145f, steps = 6, t0 = 0L, t1 = 100L)
+        assertTrue(offMoves.none { it is HexGestureClassifier.Event.SwipeDownCapPreview })
+        assertTrue(offMoves.contains(HexGestureClassifier.Event.GlideStart))
+    }
+
+    @Test
+    fun swipeDownCapInStandardModeAllowsSlowInspectAndCancelsOnOverDistOrRatchetOrCursor() {
+        // 1. 非滑行态允许慢速查看气泡（500ms > 220ms 仍提交 SwipeDownCapCommit），且 leftStartKey 不误判 CancelTap
+        val slow = classifier()
+        slow.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.DELETE_RESTORE, hasSwipeDownCap = true)
+        val slowMoves = feedLine(slow, 100f, 100f, 100f, 140f, steps = 8, t0 = 0L, t1 = 480L, leftAfterPx = 10f)
+        assertFalse(slowMoves.contains(HexGestureClassifier.Event.CancelTap))
+        assertTrue(slowMoves.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = true)))
+        assertEquals(listOf(HexGestureClassifier.Event.SwipeDownCapCommit), slow.onUp(100f, 140f, 520L, leftStartKey = true))
+
+        // 2. 非滑行态超距（>65dp）立即撤回预览，抬手绝不提交大写
+        val over = classifier()
+        over.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val overMoves = feedLine(over, 100f, 100f, 100f, 175f, steps = 10, t0 = 0L, t1 = 160L)
+        assertTrue(overMoves.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        val overUp = over.onUp(100f, 175f, 180L, leftStartKey = true)
+        assertFalse(overUp.contains(HexGestureClassifier.Event.SwipeDownCapCommit))
+
+        // 3. 棘轮打断先撤回 SwipeDownCapPreview 再发 RatchetStart
+        val rat = classifier()
+        rat.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val r1 = feedLine(rat, 100f, 100f, 100f, 122f, steps = 4, t0 = 0L, t1 = 40L)
+        assertTrue(r1.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = false)))
+        val r2 = feedCircle(rat, cx = 124f, cy = 122f, radius = 24f, startDeg = 180f, sweepDeg = -200f, steps = 24, t0 = 40L)
+        assertTrue(r2.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(r2.any { it is HexGestureClassifier.Event.RatchetStart })
+        assertTrue(r2.indexOf(HexGestureClassifier.Event.SwipeDownCapCancel) < r2.indexOfFirst { it is HexGestureClassifier.Event.RatchetStart })
+
+        // 4. 未 armed 时 90° L 形横拐撤回 SwipeDownCapPreview 且不误触 CURSOR（受 cursorMaxTurnDeg 保护）；直接横滑仍正常进 CURSOR
+        val cur = classifier()
+        cur.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val c1 = cur.onMove(100f, 118f, 30L, leftStartKey = false)
+        assertTrue(c1.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = false)))
+        val c2 = cur.onMove(140f, 118f, 60L, leftStartKey = true)
+        assertTrue(c2.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(c2.none { it is HexGestureClassifier.Event.CursorStep })
+
+        val horiz = classifier()
+        horiz.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val h1 = horiz.onMove(140f, 104f, 60L, leftStartKey = true)
+        assertTrue(h1.none { it is HexGestureClassifier.Event.SwipeDownCapPreview })
+        assertTrue(h1.any { it is HexGestureClassifier.Event.CursorStep })
+    }
+
+    @Test
+    fun standardModeFastSouthFlickOnUpCommitsAndOverDistPullbackStaysCancelled() {
+        // 1. 单帧 move <30dp 后在 onUp 跨过 30dp -> 正常提交 SwipeDownCapCommit
+        val oneMove = classifier()
+        oneMove.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.DELETE_RESTORE, hasSwipeDownCap = true)
+        val m = oneMove.onMove(100f, 122f, 16L, leftStartKey = false)
+        assertTrue(m.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = false)))
+        assertEquals(listOf(HexGestureClassifier.Event.SwipeDownCapCommit), oneMove.onUp(100f, 138f, 32L, leftStartKey = true))
+
+        // 2. 直接 onDown -> onUp 跨过 30dp -> 正常提交 SwipeDownCapCommit
+        val directUp = classifier()
+        directUp.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        assertEquals(listOf(HexGestureClassifier.Event.SwipeDownCapCommit), directUp.onUp(100f, 140f, 25L, leftStartKey = true))
+
+        // 3. 超距取消（>65dp）后拉回 30..65dp 区间 -> 不得复活提交大写
+        val overPull = classifier()
+        overPull.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = false, glideEligible = false, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val o1 = overPull.onMove(100f, 136f, 20L, leftStartKey = true)
+        assertTrue(o1.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = true)))
+        val o2 = overPull.onMove(100f, 175f, 40L, leftStartKey = true)
+        assertTrue(o2.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertTrue(o2.contains(HexGestureClassifier.Event.CancelTap))
+        overPull.onMove(100f, 145f, 60L, leftStartKey = true)
+        val overUp = overPull.onUp(100f, 145f, 80L, leftStartKey = true)
+        assertFalse(overUp.contains(HexGestureClassifier.Event.SwipeDownCapCommit))
+        assertTrue(overUp.contains(HexGestureClassifier.Event.CancelTap))
+    }
+
+    @Test
+    fun glideModePreviewCancelledInKeyLeavesStartKeyIntoGlideAndNorthToSouthHandsOff() {
+        // 1. 滑行态键内正下滑预览撤回（previewCancelledInKey）后移出起始键 -> 无缝进入 GlideStart
+        val southCancel = classifier()
+        southCancel.onDown(100f, 100f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val s1 = southCancel.onMove(100f, 120f, 30L, leftStartKey = false)
+        assertTrue(s1.contains(HexGestureClassifier.Event.SwipeDownCapPreview(armed = false)))
+        val s2 = southCancel.onMove(100f, 120f, 250L, leftStartKey = false)
+        assertTrue(s2.contains(HexGestureClassifier.Event.SwipeDownCapCancel))
+        assertFalse(s2.contains(HexGestureClassifier.Event.GlideStart))
+        val s3 = southCancel.onMove(135f, 120f, 280L, leftStartKey = true)
+        assertTrue(s3.contains(HexGestureClassifier.Event.GlideStart))
+        assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), southCancel.onUp(135f, 120f, 300L, leftStartKey = true))
+
+        // 2. 正北预览撤回后转正南/滑行（交叉路径）：键内不误触发滑行，出键后交接 GlideStart 且不误提交正南大写
+        val northToSouth = classifier()
+        northToSouth.onDown(100f, 150f, 0L, isTopRow = false, hasSwipeUp = true, glideEligible = true, isSpaceKey = false, lrGesture = HexLrGesture.CURSOR, hasSwipeDownCap = true)
+        val n1 = northToSouth.onMove(100f, 130f, 30L, leftStartKey = false)
+        assertTrue(n1.contains(HexGestureClassifier.Event.SwipeUpPreview(armed = false)))
+        // 键内回拉至正南方向 -> 撤回正北预览且留在键内暂不启滑行
+        val n2 = northToSouth.onMove(100f, 160f, 70L, leftStartKey = false)
+        assertTrue(n2.contains(HexGestureClassifier.Event.SwipeUpCancel))
+        assertFalse(n2.contains(HexGestureClassifier.Event.GlideStart))
+        // 继续南向出键 -> 无缝进入 GlideStart，抬手提交 GlideCommit 而非 SwipeDownCapCommit
+        val n3 = northToSouth.onMove(100f, 190f, 110L, leftStartKey = true)
+        assertTrue(n3.contains(HexGestureClassifier.Event.GlideStart))
+        assertEquals(listOf(HexGestureClassifier.Event.GlideCommit), northToSouth.onUp(100f, 190f, 130L, leftStartKey = true))
     }
 }

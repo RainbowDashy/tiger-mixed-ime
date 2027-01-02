@@ -20,6 +20,7 @@ import android.view.inputmethod.InputMethodSubtype
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.windinput.ime.WindInputApp
+import com.windinput.ime.core.AmendPhase
 import com.windinput.ime.core.AmendUiState
 import com.windinput.ime.core.AssetsInstaller
 import com.windinput.ime.core.DeferredSession
@@ -39,9 +40,11 @@ import com.windinput.ime.keyboard.CandidateBarLayout
 import com.windinput.ime.keyboard.CandidateBarView
 import com.windinput.ime.keyboard.CandidateMenuPopup
 import com.windinput.ime.keyboard.CandidateText
+import com.windinput.ime.keyboard.GripPosture
 import com.windinput.ime.keyboard.HardwareKeys
 import com.windinput.ime.keyboard.HexGeometry
 import com.windinput.ime.keyboard.HexLrGesture
+import com.windinput.ime.keyboard.TouchCentroidCalibrator
 import com.windinput.ime.keyboard.IconSet
 import com.windinput.ime.keyboard.InputRootView
 import com.windinput.ime.keyboard.InputWindowManager
@@ -64,11 +67,15 @@ import com.windinput.ime.panels.QuickPanelWindow
 import com.windinput.ime.panels.SymbolPages
 import com.windinput.ime.panels.SymbolWindow
 import com.windinput.ime.settings.SettingsActivity
+import com.windinput.ime.swipe.EnglishCursorTracker
 import com.windinput.ime.swipe.EnglishGlideEngine
+import com.windinput.ime.swipe.EnglishSpaceStateMachine
+import com.windinput.ime.swipe.GlideActionQueue
 import com.windinput.ime.swipe.GlideCommitState
 import com.windinput.ime.swipe.GlideGeometry
 import com.windinput.ime.swipe.GlidePostProcessor
 import com.windinput.ime.swipe.GlideShiftMode
+import com.windinput.ime.swipe.TextMutation
 import java.io.File
 
 /**
@@ -112,11 +119,39 @@ class WindInputImeService :
     /** 英文滑行输入总开关（设置项 ui.android.glide_typing） */
     private var glideTypingEnabled = true
 
-    /** FUTO Swipe 英文滑行引擎（仅在英文模式按需加载，中文模式零常驻开销） */
+    /** 中文态免切换直接英文滑行开关（设置项 ui.android.chinese_glide_typing，默认开） */
+    private var chineseGlideEnabled = true
+
+    /** 核心配置 `tiger.pangu_spacing` 缓存（控制中文态英文滑行与中文之间是否补空格） */
+    private var panguSpacingEnabled = true
+
+    /** 当前是否处于智能改字 SlotFocus 态（SlotFocus 下禁用中文态英文滑行） */
+    private var inSlotFocus = false
+
+    /** 引擎当前是否开启全角模式（来自 UiEvent.Status.fullWidth） */
+    private var fullWidth = false
+
+    /** FUTO 风格英文空格与独立 `i -> I` 状态机（仅英文非直输非全角模式使用） */
+    private val englishSpaceFsm = EnglishSpaceStateMachine()
+
+    /** FUTO Swipe 英文滑行引擎（支持英文态及非 SlotFocus 中文态按需预热与解码） */
     private lateinit var glideEngine: EnglishGlideEngine
+
+    /** 滑行提交防吞词保序队列（确保快点标点/空格/回车/中文码 FIFO 回放，退格精准取消在途提交） */
+    private val glideActionQueue = GlideActionQueue()
+
+    /** 当前是否正在拖拽新一笔滑行手势（避免上一词 commit 回主线程时覆写新一词实时预览） */
+    private var glideDraggingNow = false
+
+    /** 异步 IC 兜底本地尾文同步（WebView/Compose 尚未反映刚落盘滑行词时避免快滑粘连） */
+    private var recentGlideCommittedText = ""
+    private var recentGlideCommittedAtMs = 0L
 
     /** 最近一次滑行直接上屏的词与另外 3 个备选词（一键原位替换 & 立即退格整词撤销） */
     private var glideCommitState: GlideCommitState? = null
+
+    /** 撤回刚滑出的词时记录其原文，重滑同词优先将 #2 提为 #1（下一次非滑行操作即清除） */
+    private var lastRejectedGlideWord: String? = null
 
     /** 候选栏当前展示的是滑行实时预览或滑行备选词（不走核心选词 / 续取 / 长按菜单 / 展开） */
     private var glideCandidatesInBar = false
@@ -124,11 +159,55 @@ class WindInputImeService :
     /** 候选栏当前是否处于滑行拖动实时预览态（点按无效，抬手或取消时清除） */
     private var glidePreviewActive = false
 
-    /** 最近一次滑行上屏/替换后的期望光标绝对位置，用于甄别用户主动挪光标 */
+    /** 最近一次滑行上屏/替换后的期望光标绝对位置，作为 selBefore 不可用时的兜底基准 */
     private var glideCommitAnchor: Int? = null
 
-    /** 正在等待本端滑行上屏/替换引起的那次异步 onUpdateSelection 回报 */
-    private var glideAwaitingOwnSelection = false
+    /** 异步英文/滑行编辑光标轨迹追踪器（动态区间 + 过期快照递推，单一真值裁决） */
+    private val englishCursorTracker = EnglishCursorTracker(GLIDE_AWAITING_SELECTION_TIMEOUT_MS)
+
+    /** 蜂巢大拇指落点亚感知自校准器（纯 JVM，按握姿独立、延迟确认防误触污染） */
+    private val touchCalibrator = TouchCentroidCalibrator()
+    private val calibOffsetsPx = FloatArray(TouchCentroidCalibrator.OFFSETS_ARRAY_SIZE)
+    private var suppressNextCalibConfirm = false
+    private var lastCalibPosture: GripPosture = GripPosture.FULL
+    private var calibLoaded = false
+    private var loadedCalibResetEpoch = -1L
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val calibPrefs by lazy {
+        com.windinput.ime.core.DataDirs.deviceProtectedPrefs(this, TouchCentroidCalibrator.PREFS_NAME)
+    }
+    private val calibPrefsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key != TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY && key != null) return@OnSharedPreferenceChangeListener
+        val applyReset = {
+            val newEpoch = prefs.getLong(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY, 0L)
+            if (calibLoaded && newEpoch != loadedCalibResetEpoch) {
+                touchCalibrator.clearAll()
+                suppressNextCalibConfirm = false
+                loadedCalibResetEpoch = newEpoch
+                syncCalibrationToKeyboard()
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            applyReset()
+        } else {
+            mainHandler.post(applyReset)
+        }
+    }
+
+    /** 临时捕获 `applyEdits` 内 `EditOp.Commit` 的文本（供中文组码态滑行补盘古空格与上下文） */
+    private var commitCapture: StringBuilder? = null
+
+    private val isChineseGlideAllowed: Boolean
+        get() = chineseGlideEnabled && !inSlotFocus
+
+    private val canGlideInCurrentMode: Boolean
+        get() = glideTypingEnabled && !directInput && (latinInput || isChineseGlideAllowed)
+
+    private val effectiveAutoSpace: Boolean
+        get() = autoSpaceEnabled && !isNoAutoSpaceEditor(currentInputEditorInfo)
+
+    private val effectiveAutoCapStandaloneI: Boolean
+        get() = autoCapEnabled && currentInputEditorInfo?.let { !noAutoCapField(it) } == true
 
     private lateinit var layoutRepository: LayoutRepository
     private lateinit var userConfig: UserConfig
@@ -186,6 +265,8 @@ class WindInputImeService :
             onReady = { ready ->
                 if (currentInputConnection != null) ready.focusGained()
                 barView?.setPreparing(false)
+                refreshPanguSpacing()
+                refreshDeveloperPack()
                 refreshSchemaKeys()
                 maybePrewarmGlide()
                 if (isInputViewShown) maybeShowFirstRunPicker()
@@ -196,6 +277,8 @@ class WindInputImeService :
                 } else {
                     switchHandler.removeCallbacks(showSwitching)
                     barView?.setPreparing(false)
+                    refreshPanguSpacing()
+                    refreshDeveloperPack()
                     refreshSchemaKeys()
                     quickPanelWindow?.refresh()
                     keyboardSelectWindow?.refresh()
@@ -204,6 +287,7 @@ class WindInputImeService :
         ).also { it.start() }
         session.listener = ::onUiEvent
         recentSymbolStore = RecentStore(this, "recent_symbol")
+        calibPrefs.registerOnSharedPreferenceChangeListener(calibPrefsListener)
         if (!dirs.isUnlocked) {
             registerDirectBootUnlockReceiver()
         }
@@ -242,7 +326,11 @@ class WindInputImeService :
     }
 
     override fun onDestroy() {
+        discardCalibrationPending()
+        flushTouchCalibration(force = true)
+        calibPrefs.unregisterOnSharedPreferenceChangeListener(calibPrefsListener)
         unregisterDirectBootUnlockReceiver()
+        clearGlideState(cancelCommits = true)
         if (::glideEngine.isInitialized) glideEngine.close()
         super.onDestroy()
     }
@@ -396,9 +484,13 @@ class WindInputImeService :
         const val KEY_CANDIDATE_BAR_MODE = "ui.android.candidate_bar_mode"
         const val KEY_HEX_LAYOUT = "ui.android.hex_layout"
         const val KEY_GLIDE_TYPING = "ui.android.glide_typing"
+        const val KEY_CHINESE_GLIDE_TYPING = "ui.android.chinese_glide_typing"
         const val KEY_GLIDE_TRAIL = "ui.android.glide_trail"
         const val KEY_GLIDE_PREVIEW = "ui.android.glide_preview"
         const val GLIDE_CONTEXT_CHARS = 256
+        const val GLIDE_LOCAL_CONTEXT_CHARS = 160
+        const val RECENT_GLIDE_TAIL_TTL_MS = 250L
+        const val GLIDE_AWAITING_SELECTION_TIMEOUT_MS = 400L
 
         const val KEY_ONE_HAND_LAST = "ui.android.one_hand_last"
 
@@ -532,10 +624,26 @@ class WindInputImeService :
         // 只露条区的模式下空闲时屏幕上什么都没有，但窗口在系统眼里是「显示着」的：
         // 交给基类会把这一下返回当成「收起输入法」吃掉，用户得按两下才退得出页面
         if (keyCode == KeyEvent.KEYCODE_BACK && hardKeyboardOnly && !composing) return false
-        if ((glideCommitState != null || glideCandidatesInBar) &&
-            !KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK
+        if (keyCode == KeyEvent.KEYCODE_DEL && event.repeatCount == 0 &&
+            glideActionQueue.onBackspaceWhilePending { glideEngine.cancelLatestInFlightCommit() }
         ) {
-            clearGlideState()
+            discardCalibrationPending()
+            consumedHardKeys += keyCode
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL) {
+            discardCalibrationPending()
+        } else if (!KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK) {
+            confirmCalibrationPending()
+        }
+        if (!KeyEvent.isModifierKey(keyCode) && keyCode != KeyEvent.KEYCODE_BACK) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+            if (glideCommitState != null || glideCandidatesInBar) {
+                clearGlidePostCommitUi()
+            }
         }
         // 一次按压归谁，在首次按下时定；按住产生的重复按下沿用，不能半途换手——
         // 否则按住退格删完编码后，应用收到的是一串没有首次按下、也没有抬起的重复事件
@@ -630,9 +738,12 @@ class WindInputImeService :
         hasInlineComposition = false // 换了输入框，宿主那边没有我们挂的组合区
         lastInlinePreedit = ""
         currentAmendUi = AmendUiState.NONE
+        setSlotFocusState(false)
         barView?.resetSentenceEditor()
         deleteUndo.invalidate() // 删除记录只对原来那个输入框有效
-        clearGlideState()
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
+        clearGlideState(cancelCommits = true)
         // 先定学习开关再给焦点：焦点一到，引擎就可能开始记东西
         fieldSuspendsLearning = suspendsLearning(attribute?.inputType ?: 0, attribute?.imeOptions ?: 0)
         applyLearningSuspended()
@@ -674,6 +785,7 @@ class WindInputImeService :
         backspaceSwipeOn = userConfig.getBoolean("ui.android.gesture_backspace_select", true)
         longPressDelayMs = userConfig.getInt("ui.android.long_press_delay", 300)
         glideTypingEnabled = userConfig.getBoolean(KEY_GLIDE_TYPING, true)
+        chineseGlideEnabled = userConfig.getBoolean(KEY_CHINESE_GLIDE_TYPING, true)
         keyboardWindow?.keyboardView?.apply {
             soundEnabled = userConfig.getBoolean("ui.android.sound", false)
             previewEnabled = userConfig.getBoolean("ui.android.key_preview", false)
@@ -685,6 +797,8 @@ class WindInputImeService :
             showSwipeHints = userConfig.getBoolean("ui.android.show_swipe_hints", true)
             hexLrGesture = HexLrGesture.fromConfig(userConfig.getString(HexLrGesture.CONFIG_KEY, HexLrGesture.CURSOR.configValue))
             glideTypingEnabled = this@WindInputImeService.glideTypingEnabled && !directInput
+            chineseGlideEnabled = this@WindInputImeService.chineseGlideEnabled
+            inSlotFocus = this@WindInputImeService.inSlotFocus
             glideTrailEnabled = userConfig.getBoolean(KEY_GLIDE_TRAIL, true)
             glidePreviewEnabled = userConfig.getBoolean(KEY_GLIDE_PREVIEW, true)
             enterLabel = enterActionLabel(info)
@@ -702,11 +816,17 @@ class WindInputImeService :
         autoSpaceEnabled = userConfig.getBoolean("ui.android.auto_space", true)
         session.setAutoSpace(autoSpaceEnabled)
         session.setTouchQuickTrigger(userConfig.getBoolean("ui.android.touch_quick_input", false))
+        refreshPanguSpacing()
+        refreshDeveloperPack()
+        clearGlideState(cancelCommits = true)
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         applyGaps()
         windowManager?.showKeyboard()
         applyEditorScene(info)
         refreshSchemaKeys()
         syncHexRuntimeState(forceRefresh = true)
+        loadTouchCalibration()
         maybePrewarmGlide()
         maybeShowFirstRunPicker()
     }
@@ -731,24 +851,122 @@ class WindInputImeService :
      * 读到的总是已含此前全部上屏的正文，即使这次回调是为更早的一次上屏来的。
      * 密码框不读。
      */
-    private fun reportPrecedingText() {
-        val text = if (directInput) null else currentInputConnection?.getTextBeforeCursor(PRECEDING_CHARS, 0)
-        session.setPrecedingText(text?.toString().orEmpty())
+    private fun refreshPanguSpacing() {
+        val raw = session.configGet("tiger.pangu_spacing") ?: return
+        panguSpacingEnabled = when (raw.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> panguSpacingEnabled
+        }
+    }
+
+    private fun refreshDeveloperPack() {
+        if (!::glideEngine.isInitialized) return
+        val ds = session as? DeferredSession
+        if (ds != null && (!ds.ready || ds.busy)) return
+        glideEngine.setDeveloperPackEnabled(session.isPackEnabled("developer"))
+    }
+
+    private fun hasNonEmptySelection(ic: android.view.inputmethod.InputConnection): Boolean =
+        !ic.getSelectedText(0).isNullOrEmpty()
+
+    private fun resetEnglishCursorTracking() {
+        englishCursorTracker.reset()
+    }
+
+    private fun reportPrecedingText(overrideText: String? = null) {
+        val text = overrideText
+            ?: if (directInput) null else currentInputConnection?.getTextBeforeCursor(PRECEDING_CHARS, 0)?.toString()
+        session.setPrecedingText(text.orEmpty())
+    }
+
+    private fun effectiveBeforeCursor(
+        liveBefore: String,
+        nowMs: Long = SystemClock.uptimeMillis(),
+    ): String {
+        if (recentGlideCommittedText.isNotEmpty() &&
+            (nowMs - recentGlideCommittedAtMs) in 0L..RECENT_GLIDE_TAIL_TTL_MS &&
+            !liveBefore.endsWith(recentGlideCommittedText)
+        ) {
+            return liveBefore + recentGlideCommittedText
+        }
+        return liveBefore
+    }
+
+    private fun recordRecentGlideCommit(liveBefore: String, committed: String, nowMs: Long) {
+        if (committed.isEmpty()) return
+        val withinTtl = (nowMs - recentGlideCommittedAtMs) in 0L..RECENT_GLIDE_TAIL_TTL_MS
+        recentGlideCommittedText = if (withinTtl &&
+            recentGlideCommittedText.isNotEmpty() &&
+            !liveBefore.endsWith(recentGlideCommittedText)
+        ) {
+            (recentGlideCommittedText + committed).takeLast(64)
+        } else {
+            committed.takeLast(64)
+        }
+        recentGlideCommittedAtMs = nowMs
+    }
+
+    private fun setSlotFocusState(focused: Boolean) {
+        inSlotFocus = focused
+        keyboardWindow?.keyboardView?.inSlotFocus = focused
     }
 
     /**
      * 句首自动大写：英文模式、没在打字、输入框声明了大写（`CAP_*` 标志，由
-     * `getCursorCapsMode` 结合光标前文判定句首）时给键盘一个单次 Shift。
+     * `getCursorCapsMode` 或 `englishSpaceFsm` 待补空格状态结合光标前文判定句首）时给键盘一个单次 Shift。
      * 网址、邮箱、密码框不给——这几类本就不带 `CAP_*`，这里再明确排除一次。
      */
-    private fun updateAutoCaps() {
+    private fun updateAutoCaps(overrideBefore: String? = null) {
         val kv = keyboardWindow?.keyboardView ?: return
         val info = currentInputEditorInfo
         val ic = currentInputConnection
-        val on = autoCapEnabled && latinInput && !directInput && !composing &&
-            info != null && ic != null && !noAutoCapField(info) &&
-            ic.getCursorCapsMode(info.inputType) != 0
-        kv.setAutoCaps(on)
+        val eligible = autoCapEnabled && latinInput && !directInput && !composing &&
+            info != null && ic != null && !noAutoCapField(info)
+        if (!eligible) {
+            kv.setAutoCaps(false)
+            return
+        }
+        val capsMode = ic.getCursorCapsMode(info.inputType)
+        val pendingSpaceCaps = if (capsMode == 0 && englishSpaceFsm.hasPendingAutoSpaceForCaps()) {
+            val inputType = info.inputType
+            val capSentences = (inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
+            val capWords = (inputType and InputType.TYPE_TEXT_FLAG_CAP_WORDS) != 0
+            val capChars = (inputType and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0
+            if (capChars) {
+                true
+            } else if (capSentences || capWords) {
+                val before = overrideBefore
+                    ?: effectiveBeforeCursor(ic.getTextBeforeCursor(GLIDE_LOCAL_CONTEXT_CHARS, 0)?.toString().orEmpty())
+                GlidePostProcessor.effectiveShiftMode(
+                    requested = GlideShiftMode.NONE,
+                    textBeforeCursor = before,
+                    leadingSpace = true,
+                    capSentences = capSentences,
+                    capWords = capWords,
+                ) != GlideShiftMode.NONE
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        kv.setAutoCaps(capsMode != 0 || pendingSpaceCaps)
+    }
+
+    private fun isNoAutoSpaceEditor(info: EditorInfo?): Boolean {
+        if (info == null) return false
+        val inputType = info.inputType
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return (inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT &&
+            variation in setOf(
+                InputType.TYPE_TEXT_VARIATION_URI,
+                InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            )
     }
 
     private fun noAutoCapField(info: EditorInfo): Boolean {
@@ -775,6 +993,8 @@ class WindInputImeService :
         activeDragWidthPercent = null
         candidateMenu?.dismiss()
         schemaPicker?.dismiss()
+        discardCalibrationPending()
+        flushTouchCalibration(force = true)
         abandonComposition()
         super.onFinishInputView(finishingInput)
     }
@@ -804,9 +1024,16 @@ class WindInputImeService :
      * 否则那串灰字会留在正文里。空组合时两步都是空操作，随便调。
      */
     private fun abandonComposition() {
-        clearGlideState()
+        clearGlideState(cancelCommits = true)
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         currentAmendUi = AmendUiState.NONE
-        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
+        setSlotFocusState(false)
+        keyboardWindow?.keyboardView?.let { kv ->
+            kv.nextKeyLegalMask = 0
+            kv.hexOddTailBrake = false
+        }
+        discardCalibrationPending()
         barView?.resetSentenceEditor()
         session.reset()
         currentInputConnection?.let(::clearInlineComposition)
@@ -877,9 +1104,17 @@ class WindInputImeService :
 
     override fun onFinishInput() {
         consumedHardKeys.clear()
-        clearGlideState()
+        clearGlideState(cancelCommits = true)
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         currentAmendUi = AmendUiState.NONE
-        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
+        setSlotFocusState(false)
+        keyboardWindow?.keyboardView?.let { kv ->
+            kv.nextKeyLegalMask = 0
+            kv.hexOddTailBrake = false
+        }
+        discardCalibrationPending()
+        flushTouchCalibration(force = true)
         barView?.resetSentenceEditor()
         session.focusLost()
         super.onFinishInput()
@@ -902,9 +1137,16 @@ class WindInputImeService :
 
         directInput = isPasswordField(info)
         if (directInput) {
-            clearGlideState()
+            clearGlideState(cancelCommits = true)
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
             currentAmendUi = AmendUiState.NONE
-            keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
+            setSlotFocusState(false)
+            keyboardWindow?.keyboardView?.let { kv ->
+                kv.nextKeyLegalMask = 0
+                kv.hexOddTailBrake = false
+            }
+            discardCalibrationPending()
             barView?.resetSentenceEditor()
             session.reset()
         }
@@ -993,6 +1235,7 @@ class WindInputImeService :
                 )
                 candidateRevision = if (page.revision != 0L) page.revision else event.revision
                 currentAmendUi = event.amendUi
+                setSlotFocusState(event.composing && event.amendUi.phase == AmendPhase.SLOT_FOCUS)
                 candidateTotal = page.total
                 val composingChanged = composing != event.composing
                 composing = event.composing
@@ -1011,8 +1254,17 @@ class WindInputImeService :
                 }
                 if (hardKeyboardOnly && composingChanged) updateInputViewShown()
                 keyboardWindow?.keyboardView?.let { kv ->
+                    val legalMask = if (event.composing && !latinInput) event.nextKeyLegalMask else 0
                     kv.composing = composing
-                    kv.nextKeyLegalMask = if (event.composing && !latinInput) event.nextKeyLegalMask else 0
+                    kv.nextKeyLegalMask = legalMask
+                    kv.hexOddTailBrake = HexGeometry.isOddTailBrakeActive(
+                        composing = event.composing,
+                        englishMode = latinInput,
+                        inSlotFocus = this@WindInputImeService.inSlotFocus,
+                        preedit = event.preedit,
+                        preeditSegmentDisplays = event.preeditSegments.map { it.display },
+                        nextKeyLegalMask = legalMask,
+                    )
                     if (composingChanged && composing && !latinInput) kv.splitChar = session.separatorKey()
                 }
                 updateAutoCaps()
@@ -1038,11 +1290,30 @@ class WindInputImeService :
             is UiEvent.Status -> {
                 modeLabel = event.iconLabel.ifEmpty { if (event.chineseMode) "虎" else "英" }
                 val wasLatin = latinInput
+                val wasFullWidth = fullWidth
                 latinInput = event.latinInput
-                if (latinInput) keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
-                if (wasLatin && !latinInput) clearGlideState()
+                fullWidth = event.fullWidth
+                if (latinInput) {
+                    keyboardWindow?.keyboardView?.let { kv ->
+                        kv.nextKeyLegalMask = 0
+                        kv.hexOddTailBrake = false
+                    }
+                }
+                if (wasLatin != latinInput || wasFullWidth != fullWidth) {
+                    englishSpaceFsm.onCursorMovedOrReset()
+                    resetEnglishCursorTracking()
+                }
+                if (wasLatin != latinInput) {
+                    lastRejectedGlideWord = null
+                    val stillGlideEligible = glideTypingEnabled && !directInput && (latinInput || isChineseGlideAllowed)
+                    if (stillGlideEligible) {
+                        clearGlideState(cancelCommits = false)
+                    } else {
+                        clearGlideState(cancelCommits = true)
+                    }
+                }
                 refreshSchemaKeys()
-                if (latinInput && !directInput && glideTypingEnabled) maybePrewarmGlide()
+                if (canGlideInCurrentMode) maybePrewarmGlide()
                 // 键面标点形态跟引擎的真值走：英文模式或关了中文标点，键面就显示 ASCII
                 keyboardWindow?.keyboardView?.chinesePunct = event.chineseMode && event.chinesePunct
                 quickPanelWindow?.updateStatus(event)
@@ -1071,6 +1342,8 @@ class WindInputImeService :
                     is EditOp.Commit -> {
                         // commitText 会顶掉组合区里的内联编码
                         ic.commitText(op.text, 1)
+                        commitCapture?.append(op.text)
+                        if (::glideEngine.isInitialized) glideEngine.clearWorkerContext()
                         hasInlineComposition = false
                         lastInlinePreedit = ""
                         wroteText = true
@@ -1210,16 +1483,57 @@ class WindInputImeService :
     override fun onKeyAction(action: KeyAction, shifted: Boolean) {
         when (action) {
             KeyAction.Backspace -> {
+                discardCalibrationPending()
+                if (glideActionQueue.onBackspaceWhilePending { glideEngine.cancelLatestInFlightCommit() }) {
+                    return
+                }
+                if (glideActionQueue.hasPendingCommits) {
+                    glideActionQueue.enqueueOrRun { onKeyAction(action, shifted) }
+                    return
+                }
                 if (tryUndoGlidedWord()) return
-                clearGlideState()
+                clearGlidePostCommitUi()
+                if (latinInput && !directInput && !fullWidth && !composing) {
+                    handleEnglishBackspace(action, shifted)
+                    return
+                }
                 recordBackwardDelete { performKeyAction(action, shifted) }
             }
             else -> {
-                clearGlideState()
-                // 输入任何字符都让「恢复刚删的」作废：之后再恢复会插到新字后面
-                if (action is KeyAction.Text || action is KeyAction.Commit ||
+                if (glideActionQueue.hasPendingCommits) {
+                    glideActionQueue.enqueueOrRun {
+                        val effShifted = if (latinInput &&
+                            !directInput &&
+                            !composing &&
+                            action is KeyAction.Text &&
+                            action.char.isLetterOrDigit()
+                        ) {
+                            val consumedAuto = keyboardWindow?.keyboardView?.consumeAutoShiftForReplay() == true
+                            shifted || (action.char.isLowerCase() && consumedAuto)
+                        } else {
+                            shifted
+                        }
+                        onKeyAction(action, effShifted)
+                    }
+                    return
+                }
+                val consumeSuppress = suppressNextCalibConfirm
+                val isConfirmingInput = action is KeyAction.Text || action is KeyAction.Commit ||
                     action == KeyAction.Space || action == KeyAction.Enter
-                ) {
+                when {
+                    action == KeyAction.SwitchLang || action == KeyAction.SwitchScheme -> {
+                        discardCalibrationPending()
+                    }
+                    isConfirmingInput -> {
+                        suppressNextCalibConfirm = false
+                        if (!consumeSuppress) {
+                            confirmCalibrationPending()
+                        }
+                    }
+                }
+                clearGlidePostCommitUi()
+                // 输入任何字符都让「恢复刚删的」作废：之后再恢复会插到新字后面
+                if (isConfirmingInput) {
                     deleteUndo.invalidate()
                 }
                 performKeyAction(action, shifted)
@@ -1240,11 +1554,44 @@ class WindInputImeService :
             symbolWindow?.let { windowManager?.show(it) }
             return
         }
+        val useEnglishFsm = latinInput && !directInput && !fullWidth
         if (action is KeyAction.Commit) {
+            if (useEnglishFsm && !composing && action.text.length == 1) {
+                applyEnglishTapChar(action.text[0])
+                return
+            }
             // 快捷输入等文本缓冲模式下数字页的数字、算符要进缓冲（`;12+3`），由核心判定；
             // 其余情况核心不收，照旧原样上屏（中文下句点不变「。」，有编码时数字不选词）
             if (!engineKey(action, shifted)) commitDirect(action.text)
             return
+        }
+        if (useEnglishFsm && !composing) {
+            when (action) {
+                is KeyAction.Text -> {
+                    val effChar = if (shifted && action.char.isLowerCase()) {
+                        action.char.uppercaseChar()
+                    } else {
+                        action.char
+                    }
+                    applyEnglishTapChar(effChar)
+                    return
+                }
+                KeyAction.Space -> {
+                    applyEnglishSpace()
+                    return
+                }
+                KeyAction.Enter -> {
+                    if (enterPerformsAction(currentInputEditorInfo)) {
+                        englishSpaceFsm.onCursorMovedOrReset()
+                        resetEnglishCursorTracking()
+                        sendDefaultEditorAction(true)
+                    } else {
+                        applyEnglishEnter()
+                    }
+                    return
+                }
+                else -> Unit
+            }
         }
         if (engineKey(action, shifted)) return
         val ic = currentInputConnection
@@ -1273,30 +1620,207 @@ class WindInputImeService :
         }
     }
 
+    private fun handleEnglishBackspace(action: KeyAction, shifted: Boolean) {
+        val ic = currentInputConnection
+        if (ic == null) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recordBackwardDelete { performKeyAction(action, shifted) }
+            return
+        }
+        if (hasNonEmptySelection(ic)) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recordBackwardDelete { performKeyAction(action, shifted) }
+            updateAutoCaps()
+            return
+        }
+        val nowMs = SystemClock.uptimeMillis()
+        val liveBefore = ic.getTextBeforeCursor(PRECEDING_CHARS, 0)?.toString().orEmpty()
+        val textBefore = effectiveBeforeCursor(liveBefore, nowMs)
+        val mut = englishSpaceFsm.onEnglishBackspace(consumedByGlideUndo = false, textBeforeCursor = textBefore)
+        if (mut.swallowKey) {
+            if (mut.commitText.isNotEmpty()) {
+                deleteUndo.invalidate()
+                applyEnglishMutation(mut, textBefore, liveBefore, nowMs)
+            } else {
+                recordBackwardDelete {
+                    applyEnglishMutation(mut, textBefore, liveBefore, nowMs)
+                }
+            }
+            return
+        }
+        val selBefore = selectionOf(ic)
+        recordBackwardDelete { performKeyAction(action, shifted) }
+        if (selBefore != null && selBefore[0] == selBefore[1]) {
+            englishCursorTracker.recordEdit(
+                selStart = selBefore[0],
+                selEnd = selBefore[1],
+                deleteBefore = 1,
+                insertLen = 0,
+                nowMs = nowMs,
+            )
+        } else {
+            resetEnglishCursorTracking()
+        }
+        if (mut.needsAutoCapsRefresh) updateAutoCaps()
+    }
+
+    private fun applyEnglishTapChar(ch: Char) {
+        val ic = currentInputConnection ?: return
+        val nowMs = SystemClock.uptimeMillis()
+        val hasSelection = hasNonEmptySelection(ic)
+        if (hasSelection) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+        }
+        val liveBefore = ic.getTextBeforeCursor(PRECEDING_CHARS, 0)?.toString().orEmpty()
+        val textBefore = if (hasSelection) "" else effectiveBeforeCursor(liveBefore, nowMs)
+        val mut = englishSpaceFsm.onEnglishTapChar(
+            ch = ch,
+            textBeforeCursor = textBefore,
+            autoSpaceEnabled = effectiveAutoSpace,
+            nowMs = nowMs,
+            autoCapStandaloneI = effectiveAutoCapStandaloneI,
+        )
+        applyEnglishMutation(mut, textBefore, liveBefore, nowMs)
+    }
+
+    private fun applyEnglishSpace() {
+        val ic = currentInputConnection ?: return
+        val nowMs = SystemClock.uptimeMillis()
+        val hasSelection = hasNonEmptySelection(ic)
+        if (hasSelection) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+        }
+        val liveBefore = ic.getTextBeforeCursor(PRECEDING_CHARS, 0)?.toString().orEmpty()
+        val textBefore = if (hasSelection) "" else effectiveBeforeCursor(liveBefore, nowMs)
+        val allowAutoSpace = effectiveAutoSpace
+        val mut = englishSpaceFsm.onEnglishSpace(
+            textBeforeCursor = textBefore,
+            autoSpaceEnabled = allowAutoSpace,
+            doubleSpacePeriodEnabled = allowAutoSpace,
+            nowMs = nowMs,
+            autoCapStandaloneI = effectiveAutoCapStandaloneI,
+        )
+        applyEnglishMutation(mut, textBefore, liveBefore, nowMs)
+        if (!mut.needsAutoCapsRefresh) updateAutoCaps()
+    }
+
+    private fun applyEnglishEnter() {
+        val ic = currentInputConnection ?: return
+        val nowMs = SystemClock.uptimeMillis()
+        val hasSelection = hasNonEmptySelection(ic)
+        if (hasSelection) {
+            englishSpaceFsm.onCursorMovedOrReset()
+            resetEnglishCursorTracking()
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+        }
+        val liveBefore = ic.getTextBeforeCursor(PRECEDING_CHARS, 0)?.toString().orEmpty()
+        val textBefore = if (hasSelection) "" else effectiveBeforeCursor(liveBefore, nowMs)
+        val mut = englishSpaceFsm.onEnglishEnter(
+            textBeforeCursor = textBefore,
+            autoCapStandaloneI = effectiveAutoCapStandaloneI,
+        )
+        applyEnglishMutation(mut, textBefore, liveBefore, nowMs)
+    }
+
+    private fun applyEnglishMutation(
+        mut: TextMutation,
+        textBefore: String,
+        liveBefore: String = textBefore,
+        nowMs: Long = SystemClock.uptimeMillis(),
+    ) {
+        val ic = currentInputConnection ?: return
+        val kept = if (mut.deleteBefore > 0) {
+            textBefore.dropLast(mut.deleteBefore.coerceAtMost(textBefore.length))
+        } else {
+            textBefore
+        }
+        val afterText = kept + mut.commitText
+        if (mut.deleteBefore > 0 || mut.commitText.isNotEmpty()) {
+            val selBefore = selectionOf(ic)
+            ic.beginBatchEdit()
+            try {
+                if (mut.deleteBefore > 0) {
+                    ic.deleteSurroundingTextInCodePoints(mut.deleteBefore, 0)
+                }
+                if (mut.commitText.isNotEmpty()) {
+                    ic.commitText(mut.commitText, 1)
+                }
+            } finally {
+                ic.endBatchEdit()
+            }
+            if (::glideEngine.isInitialized) {
+                glideEngine.clearWorkerContext()
+            }
+            if (selBefore != null) {
+                englishCursorTracker.recordEdit(
+                    selStart = selBefore[0],
+                    selEnd = selBefore[1],
+                    deleteBefore = mut.deleteBefore,
+                    insertLen = mut.commitText.length,
+                    nowMs = nowMs,
+                )
+            } else {
+                resetEnglishCursorTracking()
+            }
+            if (recentGlideCommittedText.isNotEmpty() &&
+                (nowMs - recentGlideCommittedAtMs) in 0L..RECENT_GLIDE_TAIL_TTL_MS &&
+                !liveBefore.endsWith(recentGlideCommittedText)
+            ) {
+                val base = if (mut.deleteBefore > 0) {
+                    recentGlideCommittedText.dropLast(mut.deleteBefore.coerceAtMost(recentGlideCommittedText.length))
+                } else {
+                    recentGlideCommittedText
+                }
+                recentGlideCommittedText = (base + mut.commitText).takeLast(64)
+                recentGlideCommittedAtMs = nowMs
+            } else {
+                recentGlideCommittedText = ""
+                recentGlideCommittedAtMs = 0L
+            }
+            if (mut.deleteBefore == 0 && mut.commitText.length == 1) {
+                session.notePassthroughChar(mut.commitText[0])
+            } else {
+                reportPrecedingText(overrideText = afterText.takeLast(96))
+            }
+        }
+        if (mut.needsAutoCapsRefresh) {
+            updateAutoCaps(overrideBefore = afterText)
+        }
+    }
+
     private var candidateMenu: CandidateMenuPopup? = null
 
     override fun onTriggerAmend() {
         if (directInput || !composing) return
-        clearGlideState()
+        clearGlidePostCommitUi()
         session.triggerAmend()
     }
 
     override fun onAmendSegmentTapped(spanIndex: Int) {
         if (directInput || !composing) return
-        clearGlideState()
+        clearGlidePostCommitUi()
         session.focusAmendSpan(spanIndex)
     }
 
     override fun onExitAmendCapsule() {
         if (directInput || !composing) return
-        clearGlideState()
+        clearGlidePostCommitUi()
         barView?.notifyAmendConfirm(currentAmendUi.isAmending)
         session.exitAmendCapsule()
     }
 
     override fun onCancelAmend() {
         if (directInput || !composing) return
-        clearGlideState()
+        clearGlidePostCommitUi()
         barView?.notifyAmendCancel()
         session.cancelAmend()
     }
@@ -1393,6 +1917,12 @@ class WindInputImeService :
                     kv.invalidate()
                 }
             }
+            val newPosture = GripPosture.fromOneHandMode(mode)
+            if (newPosture != lastCalibPosture) {
+                discardCalibrationPending()
+                lastCalibPosture = newPosture
+            }
+            syncCalibrationToKeyboard()
         } finally {
             applyingOneHand = false
         }
@@ -1532,6 +2062,7 @@ class WindInputImeService :
         }
         if (symbolHistoryInBar) {
             loadedCandidates.getOrNull(index)?.let {
+                confirmCalibrationPending()
                 recentSymbolStore.record(it)
                 commitDirect(it)
                 // 与点符号格子一致：没锁定就退回键盘，锁定则停在本页继续点
@@ -1539,6 +2070,7 @@ class WindInputImeService :
             }
             return
         }
+        confirmCalibrationPending()
         barView?.notifyCandidateTapped(currentAmendUi.isAmending)
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
     }
@@ -1846,7 +2378,11 @@ class WindInputImeService :
                 ?.let { statePrefs.edit().putString(KEY_LAST_CHINESE, it.id).apply() }
         }
         if (settle) settleBeforeSwitch()
-        keyboardWindow?.keyboardView?.nextKeyLegalMask = 0
+        keyboardWindow?.keyboardView?.let { kv ->
+            kv.nextKeyLegalMask = 0
+            kv.hexOddTailBrake = false
+        }
+        discardCalibrationPending()
         session.runCommand(EngineCmd.SelectSchema(target.index))
     }
 
@@ -1875,7 +2411,11 @@ class WindInputImeService :
     /** 空格 / 蜂巢网格横向滑动：组码态移动句中改字游标并展开编辑器，空闲态移动宿主文本光标 */
     override fun onCursorMove(delta: Int) {
         if (delta == 0) return
-        clearGlideState()
+        clearGlidePostCommitUi()
+        recentGlideCommittedText = ""
+        recentGlideCommittedAtMs = 0L
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         if (composing && !directInput) {
             val action = if (delta > 0) KeyAction.Right else KeyAction.Left
             repeat(kotlin.math.abs(delta)) {
@@ -1889,17 +2429,125 @@ class WindInputImeService :
     }
 
     override fun onHexDeleteLeft() {
+        discardCalibrationPending()
+        if (glideActionQueue.onBackspaceWhilePending { glideEngine.cancelLatestInFlightCommit() }) {
+            return
+        }
+        if (glideActionQueue.hasPendingCommits) {
+            glideActionQueue.enqueueOrRun { onHexDeleteLeft() }
+            return
+        }
         if (tryUndoGlidedWord()) return
-        clearGlideState()
+        clearGlidePostCommitUi()
         if (composing && !directInput) {
             engineKey(KeyAction.Backspace, shifted = false, source = KeySource.TOUCH)
+            return
+        }
+        if (latinInput && !directInput && !fullWidth) {
+            handleEnglishBackspace(KeyAction.Backspace, shifted = false)
             return
         }
         recordBackwardDelete { performKeyAction(KeyAction.Backspace, shifted = false) }
     }
 
     override fun onHexRestoreRight() {
+        discardCalibrationPending()
         onBackspaceRestore()
+    }
+
+    override fun onHexLetterTapSample(
+        ch: Char,
+        touchX: Float,
+        touchY: Float,
+        cellCx: Float,
+        cellCy: Float,
+        cellRx: Float,
+        cellRy: Float,
+        eventTimeMs: Long,
+    ) {
+        if (glideActionQueue.hasPendingCommits || directInput || inSlotFocus ||
+            manualIncognito || fieldSuspendsLearning
+        ) return
+        val kv = keyboardWindow?.keyboardView ?: return
+        if (!kv.hexMode) return
+        val posture = GripPosture.fromOneHandMode(oneHandMode())
+        touchCalibrator.stageTap(
+            posture = posture,
+            ch = ch,
+            touchX = touchX,
+            touchY = touchY,
+            cellCx = cellCx,
+            cellCy = cellCy,
+            cellRx = cellRx,
+            cellRy = cellRy,
+            density = resources.displayMetrics.density,
+            nowMs = eventTimeMs,
+        )
+        suppressNextCalibConfirm = true
+        syncCalibrationToKeyboard()
+        flushTouchCalibration(force = false)
+    }
+
+    override fun onHexCalibrationDiscard() {
+        discardCalibrationPending()
+    }
+
+    private fun loadTouchCalibration() {
+        val enabled = userConfig.getBoolean(TouchCentroidCalibrator.CONFIG_KEY, true)
+        val epoch = calibPrefs.getLong(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY, 0L)
+        if (!calibLoaded) {
+            touchCalibrator.decode(calibPrefs.getString(TouchCentroidCalibrator.PREFS_DATA_KEY, null))
+            loadedCalibResetEpoch = epoch
+            calibLoaded = true
+        } else if (epoch != loadedCalibResetEpoch) {
+            touchCalibrator.clearAll()
+            suppressNextCalibConfirm = false
+            touchCalibrator.decode(calibPrefs.getString(TouchCentroidCalibrator.PREFS_DATA_KEY, null))
+            loadedCalibResetEpoch = epoch
+        }
+        touchCalibrator.enabled = enabled
+        lastCalibPosture = GripPosture.fromOneHandMode(oneHandMode())
+        syncCalibrationToKeyboard()
+    }
+
+    private fun syncCalibrationToKeyboard() {
+        val kv = keyboardWindow?.keyboardView ?: return
+        if (!touchCalibrator.enabled) {
+            kv.hexCalibrationOffsetsPx = null
+            return
+        }
+        val posture = GripPosture.fromOneHandMode(oneHandMode())
+        touchCalibrator.fillOffsetsPx(posture, resources.displayMetrics.density, calibOffsetsPx)
+        kv.hexCalibrationOffsetsPx = calibOffsetsPx
+    }
+
+    private fun flushTouchCalibration(force: Boolean) {
+        val currentEpoch = calibPrefs.getLong(TouchCentroidCalibrator.PREFS_RESET_EPOCH_KEY, 0L)
+        if (calibLoaded && currentEpoch != loadedCalibResetEpoch) {
+            touchCalibrator.clearAll()
+            suppressNextCalibConfirm = false
+            loadedCalibResetEpoch = currentEpoch
+            syncCalibrationToKeyboard()
+            return
+        }
+        if (!calibLoaded || !touchCalibrator.dirty) return
+        if (!force && touchCalibrator.updatesSinceFlush < TouchCentroidCalibrator.FLUSH_EVERY_UPDATES) return
+        val encoded = touchCalibrator.encode()
+        touchCalibrator.markFlushed()
+        calibPrefs.edit().putString(TouchCentroidCalibrator.PREFS_DATA_KEY, encoded).apply()
+    }
+
+    private fun confirmCalibrationPending(nowMs: Long = SystemClock.uptimeMillis()) {
+        suppressNextCalibConfirm = false
+        if (touchCalibrator.confirmPending(nowMs)) {
+            syncCalibrationToKeyboard()
+            flushTouchCalibration(force = false)
+        }
+    }
+
+    private fun discardCalibrationPending() {
+        suppressNextCalibConfirm = false
+        touchCalibrator.discardPending()
     }
 
     /**
@@ -1910,6 +2558,7 @@ class WindInputImeService :
      * 有编码时整个手势等价于清空编码（抬手时做，见 [onBackspaceSwipeDelete]）。
      */
     override fun onBackspaceSelect(count: Int) {
+        discardCalibrationPending()
         clearGlideState()
         if (composing || count <= 0) return
         val ic = currentInputConnection ?: return
@@ -1923,6 +2572,7 @@ class WindInputImeService :
 
     /** 退格滑动抬手：有编码 → 清空编码；否则删除选区 */
     override fun onBackspaceSwipeDelete() {
+        discardCalibrationPending()
         clearGlideState()
         if (composing) {
             abandonComposition()
@@ -1941,6 +2591,7 @@ class WindInputImeService :
      * 有选区先删选区。同样包在批处理里，文本框撤销栈可整体找回
      */
     override fun onBackspaceDeleteBeforeCursor() {
+        discardCalibrationPending()
         clearGlideState()
         if (composing) {
             abandonComposition()
@@ -1960,6 +2611,7 @@ class WindInputImeService :
     private fun panelBackspace(delete: () -> Unit) = object : BackspaceGesture.Listener {
         // 有编码（符号页保留条区，编码仍可见）时先交引擎退格，和键盘退格键一致；引擎不接再走面板自己的删除
         override fun onDelete() {
+            discardCalibrationPending()
             if (composing && engineKey(KeyAction.Backspace, false)) return
             recordBackwardDelete(delete)
         }
@@ -1979,6 +2631,7 @@ class WindInputImeService :
      * 退格上滑后左移抬手：有编码 → 清空编码；否则清空整个输入框。
      */
     override fun onBackspaceClearAll() {
+        discardCalibrationPending()
         clearGlideState()
         if (composing) {
             abandonComposition()
@@ -2069,6 +2722,10 @@ class WindInputImeService :
 
     override fun onQuickCommand(cmd: EngineCmd) {
         session.runCommand(cmd)
+        if (cmd == EngineCmd.ReloadConfig) {
+            refreshPanguSpacing()
+            refreshDeveloperPack()
+        }
     }
 
     override fun quickSchemas(): List<SchemaEntry> = session.schemas()
@@ -2137,6 +2794,8 @@ class WindInputImeService :
 
     private fun sendLeadKey(key: Char) {
         if (directInput) return
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         if (composing) commitDirect("")
         // 工具栏按钮必须进模式：用 PHYSICAL 绕开「触摸 `;` 不是引导键」的开关
         engineKey(KeyAction.Text(key), shifted = false, source = KeySource.PHYSICAL)
@@ -2163,6 +2822,7 @@ class WindInputImeService :
 
     private fun applyLearningSuspended() {
         val suspended = manualIncognito || fieldSuspendsLearning
+        if (suspended) discardCalibrationPending()
         session.setLearningSuspended(suspended)
         recentSymbolStore.paused = suspended
         barView?.setIncognito(suspended)
@@ -2247,6 +2907,7 @@ class WindInputImeService :
     }
 
     override fun onExpandedCandidateSelected(index: Int, expectedText: String) {
+        confirmCalibrationPending()
         barView?.notifyCandidateTapped(currentAmendUi.isAmending)
         session.candidateSelectedMatching(index, expectedText, candidateRevision, autoSpace = true)
         windowManager?.showKeyboard()
@@ -2259,6 +2920,7 @@ class WindInputImeService :
     // ── 分类符号页 ───────────────────────────────────────────────
 
     override fun onSymbolSelected(symbol: String) {
+        confirmCalibrationPending()
         commitDirect(symbol)
     }
 
@@ -2303,7 +2965,12 @@ class WindInputImeService :
      * 有编码时先把首选上屏，再接这个字符；补码态下按 Space 整句上屏后再接符号。
      */
     private fun commitDirect(text: String) {
-        clearGlideState()
+        clearGlidePostCommitUi()
+        recentGlideCommittedText = ""
+        recentGlideCommittedAtMs = 0L
+        if (::glideEngine.isInitialized) glideEngine.clearWorkerContext()
+        englishSpaceFsm.onCursorMovedOrReset()
+        resetEnglishCursorTracking()
         deleteUndo.invalidate()
         if (composing && !directInput) {
             if (currentAmendUi.isAmending) {
@@ -2320,9 +2987,35 @@ class WindInputImeService :
     // ── 英文滑行输入（FUTO Swipe）─────────────────────────────────
 
     private fun maybePrewarmGlide() {
-        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled) return
+        if (!::glideEngine.isInitialized || !canGlideInCurrentMode) return
         if ((session as? DeferredSession)?.ready == false) return
         glideEngine.prewarm(keyboardWindow?.keyboardView?.currentGlideLayout())
+    }
+
+    private fun endsWithCjkOrSentencePunct(text: String): Boolean {
+        if (text.isEmpty()) return false
+        var idx = text.length
+        while (idx > 0) {
+            val cp = text.codePointBefore(idx)
+            val ch = if (Character.charCount(cp) == 1) cp.toChar() else '\u0000'
+            if (ch.isWhitespace()) {
+                idx -= Character.charCount(cp)
+                continue
+            }
+            return GlidePostProcessor.isCjkCodePoint(cp) ||
+                (ch != '\u0000' && ch in ".!?，。！？；：、（）【】《》「」『』—…")
+        }
+        return false
+    }
+
+    private fun shouldAllowWorkerCarryover(
+        beforeCursor: String,
+        nowMs: Long = SystemClock.uptimeMillis(),
+    ): Boolean {
+        if (endsWithCjkOrSentencePunct(beforeCursor)) return false
+        if (glideActionQueue.hasPendingCommits) return true
+        return recentGlideCommittedText.isNotEmpty() &&
+            (nowMs - recentGlideCommittedAtMs) in 0L..RECENT_GLIDE_TAIL_TTL_MS
     }
 
     override fun onGlideLayoutChanged(spec: GlideGeometry.LayoutSpec) {
@@ -2339,20 +3032,43 @@ class WindInputImeService :
         count: Int,
         shiftMode: GlideShiftMode,
     ) {
-        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled || composing) return
+        if (!::glideEngine.isInitialized || !canGlideInCurrentMode) return
+        glideDraggingNow = true
+        // 中文组码态拖动预览不覆盖中文候选栏（取消或画圈进棘轮时中文预编辑毫发无伤）
+        if (composing) return
         val previewEditorSession = editorSession
-        val beforeCursor = currentInputConnection
-            ?.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val previewLatin = latinInput
+        val liveBefore = currentInputConnection
+            ?.getTextBeforeCursor(GLIDE_LOCAL_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val beforeCursor = effectiveBeforeCursor(liveBefore)
+        val allowCarryover = shouldAllowWorkerCarryover(beforeCursor)
         val contextWords = if (manualIncognito || fieldSuspendsLearning) {
             emptyList()
         } else {
             GlidePostProcessor.extractContextWords(beforeCursor)
         }
-        val leadingSpace = GlidePostProcessor.needsLeadingSpace(beforeCursor, autoSpaceEnabled)
+        val leadingSpace = GlidePostProcessor.needsLeadingSpace(
+            textBeforeCursor = beforeCursor,
+            autoSpaceEnabled = effectiveAutoSpace,
+            panguSpacingEnabled = panguSpacingEnabled,
+        )
         val effShift = computeEffectiveGlideShift(shiftMode, beforeCursor, leadingSpace)
 
-        glideEngine.requestPreview(spec, x, y, t, count, contextWords) { word ->
-            if (previewEditorSession != editorSession || directInput || !latinInput || !glideTypingEnabled || composing) {
+        glideEngine.requestPreview(
+            layout = spec,
+            rawX = x,
+            rawY = y,
+            rawT = t,
+            pointCount = count,
+            contextWords = contextWords,
+            allowWorkerCarryover = allowCarryover,
+        ) { word ->
+            if (previewEditorSession != editorSession ||
+                !canGlideInCurrentMode ||
+                previewLatin != latinInput ||
+                composing ||
+                !glideDraggingNow
+            ) {
                 return@requestPreview
             }
             if (word.isNullOrBlank()) return@requestPreview
@@ -2369,66 +3085,189 @@ class WindInputImeService :
         count: Int,
         shiftMode: GlideShiftMode,
     ) {
-        if (!::glideEngine.isInitialized || directInput || !latinInput || !glideTypingEnabled || composing) {
+        glideDraggingNow = false
+        if (!::glideEngine.isInitialized || !canGlideInCurrentMode) {
+            clearGlideBarOnly()
+            return
+        }
+        if (!latinInput && inSlotFocus) {
             clearGlideBarOnly()
             return
         }
         val commitEditorSession = editorSession
+        val commitLatin = latinInput
         val icAtStart = currentInputConnection ?: run {
             clearGlideBarOnly()
             return
         }
-        val beforeCursor = icAtStart.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val liveStartBefore = icAtStart.getTextBeforeCursor(GLIDE_LOCAL_CONTEXT_CHARS, 0)?.toString().orEmpty()
+        val beforeCursor = effectiveBeforeCursor(liveStartBefore)
+        val allowCarryover = shouldAllowWorkerCarryover(beforeCursor)
         val contextWords = if (manualIncognito || fieldSuspendsLearning) {
             emptyList()
         } else {
             GlidePostProcessor.extractContextWords(beforeCursor)
         }
 
-        glideEngine.requestCommit(spec, x, y, t, count, contextWords) { rawWords ->
-            if (commitEditorSession != editorSession || directInput || !latinInput || !glideTypingEnabled || composing) {
-                clearGlideState(cancelEngine = false)
-                return@requestCommit
+        glideActionQueue.onCommitStarted()
+        glideEngine.requestCommit(
+            layout = spec,
+            rawX = x,
+            rawY = y,
+            rawT = t,
+            pointCount = count,
+            contextWords = contextWords,
+            allowWorkerCarryover = allowCarryover,
+        ) { rawWords ->
+            try {
+                if (commitEditorSession != editorSession || !canGlideInCurrentMode) {
+                    clearGlidePostCommitUi()
+                    return@requestCommit
+                }
+                if (!latinInput && inSlotFocus) {
+                    clearGlideBarOnly()
+                    return@requestCommit
+                }
+                val ic = currentInputConnection ?: run {
+                    clearGlidePostCommitUi()
+                    return@requestCommit
+                }
+                if (rawWords.isEmpty()) {
+                    if (!glideDraggingNow) clearGlideBarOnly()
+                    updateAutoCaps()
+                    return@requestCommit
+                }
+                // 中文组码态抬手提交：先安全落定当前中文候选（走 Space 保证 Stage-2 Top-1 一致且零丢字）
+                val flushedChinese = if (composing && !latinInput) {
+                    val capture = StringBuilder()
+                    commitCapture = capture
+                    try {
+                        engineKey(KeyAction.Space, shifted = false, source = KeySource.TOUCH)
+                        if (composing) {
+                            if (loadedCandidates.isNotEmpty()) {
+                                engineKey(KeyAction.Space, shifted = false, source = KeySource.TOUCH)
+                            } else {
+                                engineKey(KeyAction.Enter, shifted = false, source = KeySource.TOUCH)
+                            }
+                        }
+                    } finally {
+                        commitCapture = null
+                    }
+                    recentGlideCommittedText = ""
+                    recentGlideCommittedAtMs = 0L
+                    capture.toString()
+                } else {
+                    ""
+                }
+                val nowMs = SystemClock.uptimeMillis()
+                val rawLiveBefore = ic.getTextBeforeCursor(GLIDE_LOCAL_CONTEXT_CHARS, 0)?.toString().orEmpty()
+                var beforeForSpace = effectiveBeforeCursor(rawLiveBefore, nowMs)
+                if (flushedChinese.isNotEmpty() && !beforeForSpace.endsWith(flushedChinese)) {
+                    beforeForSpace += flushedChinese
+                }
+                if (commitLatin && latinInput && !fullWidth) {
+                    val preMut = englishSpaceFsm.onBeforeGlideCommit(
+                        beforeForSpace,
+                        autoCapStandaloneI = effectiveAutoCapStandaloneI,
+                    )
+                    if (preMut.deleteBefore > 0 || preMut.commitText.isNotEmpty()) {
+                        applyEnglishMutation(preMut, beforeForSpace, rawLiveBefore, nowMs)
+                        val kept = if (preMut.deleteBefore > 0) {
+                            beforeForSpace.dropLast(preMut.deleteBefore.coerceAtMost(beforeForSpace.length))
+                        } else {
+                            beforeForSpace
+                        }
+                        beforeForSpace = kept + preMut.commitText
+                    }
+                }
+                val leadingSpace = GlidePostProcessor.needsLeadingSpace(
+                    textBeforeCursor = beforeForSpace,
+                    autoSpaceEnabled = effectiveAutoSpace,
+                    panguSpacingEnabled = panguSpacingEnabled,
+                )
+                val effShift = computeEffectiveGlideShift(shiftMode, beforeForSpace, leadingSpace)
+                val rejected = lastRejectedGlideWord
+                lastRejectedGlideWord = null
+                val state = GlidePostProcessor.buildCommitState(
+                    rawCandidates = rawWords,
+                    shiftMode = effShift,
+                    leadingSpace = leadingSpace,
+                    rejectedTopWord = rejected,
+                )
+                if (state == null) {
+                    if (!glideDraggingNow) clearGlideBarOnly()
+                    updateAutoCaps()
+                    return@requestCommit
+                }
+                val originalTop = rawWords.firstOrNull()?.trim()
+                if (!rejected.isNullOrEmpty() &&
+                    !originalTop.isNullOrEmpty() &&
+                    !state.committedWord.equals(originalTop, ignoreCase = true)
+                ) {
+                    glideEngine.notifyWordReplaced(originalTop, state.committedWord)
+                }
+                deleteUndo.invalidate()
+                val textToCommit = state.committedTextWithSpace
+                confirmCalibrationPending(nowMs)
+                val selBefore = selectionOf(ic)
+                ic.commitText(textToCommit, 1)
+                recordRecentGlideCommit(rawLiveBefore, textToCommit, nowMs)
+                if (latinInput) {
+                    englishSpaceFsm.onGlideCommitted(hadTrailingSpace = false)
+                }
+                if (selBefore != null) {
+                    englishCursorTracker.recordEdit(
+                        selStart = selBefore[0],
+                        selEnd = selBefore[1],
+                        deleteBefore = 0,
+                        insertLen = textToCommit.length,
+                        nowMs = nowMs,
+                    )
+                    glideCommitAnchor = englishCursorTracker.expectedCursor
+                } else {
+                    val fallbackAnchor = selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
+                    glideCommitAnchor = fallbackAnchor
+                    if (fallbackAnchor != null) {
+                        englishCursorTracker.recordAbsolute(
+                            expected = fallbackAnchor,
+                            nowMs = nowMs,
+                            base = (fallbackAnchor - textToCommit.length).coerceAtLeast(0),
+                        )
+                    } else {
+                        englishCursorTracker.reset()
+                    }
+                }
+                glideCommitState = state
+                // 连续快滑时词 2 已在拖动预览：照常落盘词 1，但绝不覆写词 2 的实时预览
+                if (!glideDraggingNow) {
+                    if (state.alternatives.isNotEmpty()) {
+                        showGlideBar(state.alternatives, preview = false)
+                    } else {
+                        clearGlideBarOnly()
+                    }
+                }
+                val afterText = beforeForSpace + textToCommit
+                reportPrecedingText(overrideText = afterText.takeLast(96))
+                updateAutoCaps(overrideBefore = afterText)
+            } finally {
+                glideActionQueue.onCommitFinished()
             }
-            val ic = currentInputConnection ?: run {
-                clearGlideState(cancelEngine = false)
-                return@requestCommit
-            }
-            // Re-read editor text at commit time so FIFO back-to-back glides see the just-committed previous word.
-            val liveBefore = ic.getTextBeforeCursor(GLIDE_CONTEXT_CHARS, 0)?.toString().orEmpty()
-            val leadingSpace = GlidePostProcessor.needsLeadingSpace(liveBefore, autoSpaceEnabled)
-            val effShift = computeEffectiveGlideShift(shiftMode, liveBefore, leadingSpace)
-            val state = GlidePostProcessor.buildCommitState(rawWords, effShift, leadingSpace)
-            if (state == null) {
-                clearGlideBarOnly()
-                updateAutoCaps()
-                return@requestCommit
-            }
-            deleteUndo.invalidate()
-            val textToCommit = state.committedTextWithSpace
-            val selBefore = selectionOf(ic)
-            ic.commitText(textToCommit, 1)
-            // Compute expected anchor from selBefore first: async InputConnections (WebView/Compose)
-            // may return stale pre-commit offsets from a synchronous post-edit selectionOf(ic).
-            glideCommitAnchor = if (selBefore != null) {
-                minOf(selBefore[0], selBefore[1]) + textToCommit.length
-            } else {
-                selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
-            }
-            glideAwaitingOwnSelection = glideCommitAnchor != null
-            glideCommitState = state
-            if (state.alternatives.isNotEmpty()) {
-                showGlideBar(state.alternatives, preview = false)
-            } else {
-                clearGlideBarOnly()
-            }
-            reportPrecedingText()
-            updateAutoCaps()
         }
     }
 
     override fun onGlideCancel() {
-        clearGlideState(cancelEngine = true)
+        glideDraggingNow = false
+        if (::glideEngine.isInitialized) {
+            glideEngine.cancelPreviewOnly()
+        }
+        if (glidePreviewActive || glideCandidatesInBar || glideCommitState != null) {
+            val commitState = glideCommitState
+            if (commitState != null && !composing && !symbolHistoryInBar && commitState.alternatives.isNotEmpty()) {
+                showGlideBar(commitState.alternatives, preview = false)
+            } else {
+                clearGlideBarOnly()
+            }
+        }
     }
 
     private fun computeEffectiveGlideShift(
@@ -2436,9 +3275,14 @@ class WindInputImeService :
         beforeCursor: String,
         leadingSpace: Boolean,
     ): GlideShiftMode {
+        // 中文态滑行仅尊重用户显式 Shift/CapsLock，不走英文句首自动大写
+        if (!latinInput) return requested
         val info = currentInputEditorInfo
         val allowAutoCap = autoCapEnabled && info != null && !noAutoCapField(info)
         val inputType = info?.inputType ?: 0
+        if (allowAutoCap && (inputType and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0) {
+            return GlideShiftMode.LOCKED
+        }
         val capSentences = allowAutoCap && (inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
         val capWords = allowAutoCap && (inputType and InputType.TYPE_TEXT_FLAG_CAP_WORDS) != 0
         return GlidePostProcessor.effectiveShiftMode(
@@ -2452,21 +3296,24 @@ class WindInputImeService :
 
     private fun onGlideAlternativeSelected(index: Int) {
         val state = glideCommitState ?: run {
-            clearGlideState(cancelEngine = false)
+            clearGlidePostCommitUi()
             return
         }
+        val oldWord = state.committedWord
         val (picked, deleteCp, nextState) = state.pickAlternative(index) ?: return
         val ic = currentInputConnection ?: run {
-            clearGlideState(cancelEngine = false)
+            clearGlidePostCommitUi()
             return
         }
-        val before = ic.getTextBeforeCursor(state.committedWord.length, 0)?.toString()
-        if (before != null && before != state.committedWord) {
-            clearGlideState(cancelEngine = false)
+        val before = ic.getTextBeforeCursor(oldWord.length, 0)?.toString()
+        if (before != null && before != oldWord) {
+            clearGlidePostCommitUi()
             return
         }
+        val nowMs = SystemClock.uptimeMillis()
+        val liveFullBefore = ic.getTextBeforeCursor(GLIDE_LOCAL_CONTEXT_CHARS, 0)?.toString().orEmpty()
         val selBefore = selectionOf(ic)
-        val oldLen = state.committedWord.length
+        val oldLen = oldWord.length
         deleteUndo.invalidate()
         ic.beginBatchEdit()
         try {
@@ -2475,54 +3322,107 @@ class WindInputImeService :
         } finally {
             ic.endBatchEdit()
         }
-        val baseCursor = selBefore?.takeIf { it[0] == it[1] }?.get(0) ?: glideCommitAnchor
-        glideCommitAnchor = if (baseCursor != null) {
-            (baseCursor - oldLen + picked.length).coerceAtLeast(0)
-        } else {
-            selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
+        lastRejectedGlideWord = null
+        glideEngine.notifyWordReplaced(oldWord, picked)
+        if (latinInput) {
+            englishSpaceFsm.onGlideAlternativePicked(hasTrailingSpace = false)
         }
-        glideAwaitingOwnSelection = glideCommitAnchor != null
+        val replacedTail = if (nextState.leadingSpaceCount > 0) " $picked" else picked
+        recentGlideCommittedText = replacedTail.takeLast(64)
+        recentGlideCommittedAtMs = nowMs
+        val baseCursor = selBefore?.takeIf { it[0] == it[1] }?.get(0) ?: glideCommitAnchor
+        if (selBefore != null) {
+            englishCursorTracker.recordEdit(
+                selStart = selBefore[0],
+                selEnd = selBefore[1],
+                deleteBefore = oldLen,
+                insertLen = picked.length,
+                nowMs = nowMs,
+            )
+            glideCommitAnchor = englishCursorTracker.expectedCursor
+        } else {
+            val fallbackAnchor = baseCursor?.let { (it - oldLen + picked.length).coerceAtLeast(0) }
+                ?: selectionOf(ic)?.takeIf { it[0] == it[1] }?.get(0)
+            glideCommitAnchor = fallbackAnchor
+            if (fallbackAnchor != null) {
+                englishCursorTracker.recordAbsolute(
+                    expected = fallbackAnchor,
+                    nowMs = nowMs,
+                    base = baseCursor ?: fallbackAnchor,
+                )
+            } else {
+                englishCursorTracker.reset()
+            }
+        }
         glideCommitState = nextState
         showGlideBar(nextState.alternatives, preview = false)
-        reportPrecedingText()
-        updateAutoCaps()
+        val prefix = liveFullBefore.dropLast(oldLen.coerceAtMost(liveFullBefore.length))
+        val afterText = prefix + picked
+        reportPrecedingText(overrideText = afterText.takeLast(96))
+        updateAutoCaps(overrideBefore = afterText)
     }
 
     /**
      * 滑行后立即按退格（或蜂巢左滑首步）：整词删除刚上屏的滑行词（含自动补出的前导空格），
-     * 并写入 [deleteUndo] 以便退格下滑一键恢复。
+     * 并写入 [deleteUndo] 以便退格下滑一键恢复；同时记录被撤回词，重滑同词优先升 #2。
      */
     private fun tryUndoGlidedWord(): Boolean {
         val state = glideCommitState ?: return false
         if (composing || directInput) {
-            clearGlideState()
+            clearGlidePostCommitUi()
             return false
         }
         val ic = currentInputConnection ?: return false
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
-            clearGlideState()
+            clearGlidePostCommitUi()
             return false
         }
         val expected = state.committedTextWithSpace
         val before = ic.getTextBeforeCursor(expected.length, 0)?.toString()
         if (before != null && before != expected) {
-            clearGlideState()
+            clearGlidePostCommitUi()
             return false
         }
         val selBefore = selectionOf(ic)
-        val expectedAnchor = selBefore?.takeIf { it[0] == it[1] }?.get(0)
-            ?.let { (it - expected.length).coerceAtLeast(0) }
-            ?: glideCommitAnchor?.let { (it - expected.length).coerceAtLeast(0) }
-        clearGlideState()
+        val undoBase = selBefore?.takeIf { it[0] == it[1] }?.get(0) ?: glideCommitAnchor
+        val expectedAnchor = undoBase?.let { (it - expected.length).coerceAtLeast(0) }
+        val undoneWord = state.committedWord
+        clearGlidePostCommitUi(keepRejectedWord = true)
+        recentGlideCommittedText = ""
+        lastRejectedGlideWord = undoneWord
+        glideEngine.notifyWordUndone(undoneWord)
+        if (latinInput) {
+            englishSpaceFsm.onEnglishBackspace(consumedByGlideUndo = true, textBeforeCursor = expected)
+        }
         ic.beginBatchEdit()
         try {
             ic.deleteSurroundingTextInCodePoints(state.totalUndoCodePoints, 0)
         } finally {
             ic.endBatchEdit()
         }
-        if (expectedAnchor != null) {
-            if (!directInput) deleteUndo.record(expected, "", expectedAnchor)
+        val undoNowMs = SystemClock.uptimeMillis()
+        val resolvedUndoAnchor = if (selBefore != null) {
+            englishCursorTracker.recordEdit(
+                selStart = selBefore[0],
+                selEnd = selBefore[1],
+                deleteBefore = expected.length,
+                insertLen = 0,
+                nowMs = undoNowMs,
+            )
+        } else if (expectedAnchor != null) {
+            englishCursorTracker.recordAbsolute(
+                expected = expectedAnchor,
+                nowMs = undoNowMs,
+                base = undoBase,
+            )
+            expectedAnchor
+        } else {
+            englishCursorTracker.reset()
+            null
+        }
+        if (resolvedUndoAnchor != null) {
+            if (!directInput) deleteUndo.record(expected, "", resolvedUndoAnchor)
         } else {
             recordDeleted(ic, expected, "")
         }
@@ -2532,15 +3432,13 @@ class WindInputImeService :
     }
 
     private fun onGlideSelectionUpdate(newSelStart: Int, newSelEnd: Int) {
-        if (glideCommitState == null) return
-        val anchor = glideCommitAnchor ?: return
-        val atAnchor = newSelStart == anchor && newSelEnd == anchor
-        if (glideAwaitingOwnSelection) {
-            if (atAnchor) glideAwaitingOwnSelection = false
-            return
-        }
-        if (!atAnchor) {
-            clearGlideState(cancelEngine = false)
+        if (englishCursorTracker.onSelectionUpdate(newSelStart, newSelEnd, SystemClock.uptimeMillis())) {
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+            if (glideCommitState != null) {
+                clearGlidePostCommitUi()
+            }
+            englishSpaceFsm.onCursorMovedOrReset()
         }
     }
 
@@ -2559,6 +3457,7 @@ class WindInputImeService :
             page = 1,
             totalPages = 1,
             allowExpand = false,
+            highlightFirst = preview,
         )
     }
 
@@ -2586,16 +3485,27 @@ class WindInputImeService :
         glidePreviewActive = false
         glideCommitState = null
         glideCommitAnchor = null
-        glideAwaitingOwnSelection = false
     }
 
-    private fun clearGlideState(cancelEngine: Boolean = true) {
-        if (cancelEngine && ::glideEngine.isInitialized) {
-            glideEngine.cancelPending()
-        }
+    private fun clearGlidePostCommitUi(keepRejectedWord: Boolean = false) {
         glideCommitState = null
         glideCommitAnchor = null
-        glideAwaitingOwnSelection = false
+        if (!keepRejectedWord) {
+            lastRejectedGlideWord = null
+        }
         clearGlideBarOnly()
+    }
+
+    private fun clearGlideState(cancelCommits: Boolean = true) {
+        if (cancelCommits) {
+            if (::glideEngine.isInitialized) {
+                glideEngine.cancelPending()
+            }
+            glideActionQueue.clearAll()
+            glideDraggingNow = false
+            recentGlideCommittedText = ""
+            recentGlideCommittedAtMs = 0L
+        }
+        clearGlidePostCommitUi()
     }
 }

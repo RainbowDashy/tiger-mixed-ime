@@ -161,6 +161,14 @@ class DeferredSession(
 
     override fun setPrecedingText(text: String) = call("setPrecedingText") { it.setPrecedingText(text) }
 
+    override fun notePassthroughChar(ch: Char) = call("notePassthroughChar") { it.notePassthroughChar(ch) }
+
+    override fun configGet(key: String): String? =
+        if (busy) null else delegate?.configGet(key)
+
+    override fun isPackEnabled(packId: String): Boolean =
+        if (busy) false else delegate?.isPackEnabled(packId) ?: false
+
     /** 未就绪 / 切方案中 → 交还宿主（字母直接上屏），绝不吞键、绝不等锁 */
     override fun keyPressed(action: KeyAction, shifted: Boolean, source: KeySource): Boolean {
         val d = delegate

@@ -322,6 +322,17 @@ class RustSession(
     override fun setPrecedingText(text: String) =
         guard.run("setPrecedingText", Unit) { core.setPrecedingText(text) }
 
+    override fun notePassthroughChar(ch: Char) =
+        guard.run("notePassthroughChar", Unit) { core.notePassthroughChar(ch.toString()) }
+
+    override fun configGet(key: String): String? =
+        guard.run<String?>("configGet($key)", null) { core.configGet(key) }
+
+    override fun isPackEnabled(packId: String): Boolean =
+        guard.run("isPackEnabled($packId)", false) {
+            core.schemaDicts("tiger").any { it.id == packId && it.enabled }
+        }
+
     override fun separatorKey(): Char? =
         guard.run<String?>("separatorKey", null) { core.separatorKey() }?.firstOrNull()
 

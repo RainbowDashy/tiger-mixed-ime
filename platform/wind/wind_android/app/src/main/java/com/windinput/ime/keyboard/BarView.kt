@@ -758,8 +758,9 @@ class BarView(
         allowExpand: Boolean = true,
         preeditSegments: List<PreeditSegment> = emptyList(),
         amendUi: AmendUiState = AmendUiState.NONE,
+        highlightFirst: Boolean = true,
     ) {
-        candidateBar.setCandidates(items, comments, segments)
+        candidateBar.setCandidates(items, comments, segments, highlightFirst = highlightFirst)
         hasCandidates = items.isNotEmpty()
         expandButton.visibility = if (allowExpand) VISIBLE else GONE
 
@@ -771,7 +772,7 @@ class BarView(
         updateAmendControls(preedit.isNotEmpty(), amendUi, hasCandidates)
         if (showEditor) {
             sentenceTileStrip.update(preedit, preeditSegments, amendUi)
-            editorCandidateBar.setCandidates(items, comments, segments)
+            editorCandidateBar.setCandidates(items, comments, segments, highlightFirst = true)
             updateEditorActions(amendUi, hasCandidates)
         } else {
             editorCandidateBar.setCandidates(emptyList())

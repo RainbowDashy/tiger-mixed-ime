@@ -517,4 +517,280 @@ class HexGeometryTest {
         assertTrue(HexGeometry.withinTapZone(cell, cell.cx, cell.bounds.bottom + margin - 0.5f, margin))
         assertFalse(HexGeometry.withinTapZone(cell, cell.cx, cell.bounds.bottom + margin + 2f, margin))
     }
+
+    // ── 奇键残码防误触刹车 & 亚感知落点校准 ──
+
+    @Test
+    fun isOddTailBrakeActiveHandlesMultiSegmentSingleCodeSlotFocusAndMohuMask() {
+        // 多段奇键残码 -> true
+        assertTrue(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "wf j",
+                preeditSegmentDisplays = listOf("wf", "j"),
+                nextKeyLegalMask = 0,
+            ),
+        )
+        assertTrue(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "wf j",
+                preeditSegmentDisplays = listOf("wf", " j ", ""),
+                nextKeyLegalMask = 0,
+            ),
+        )
+        // 单字一简（a + Space）-> false
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "a",
+                preeditSegmentDisplays = listOf("a"),
+                nextKeyLegalMask = 0,
+            ),
+        )
+        // 含空白占位段的单字残码（["", "a"]）-> 非空段数 < 2，返回 false
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "a",
+                preeditSegmentDisplays = listOf("", "a"),
+                nextKeyLegalMask = 0,
+            ),
+        )
+        // 偶键满码段 -> false
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "wf jk",
+                preeditSegmentDisplays = listOf("wf", "jk"),
+                nextKeyLegalMask = 0,
+            ),
+        )
+        // SlotFocus / 英文态 / 非 composing -> false
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = true,
+                preedit = "wf j",
+                preeditSegmentDisplays = listOf("wf", "j"),
+                nextKeyLegalMask = 1,
+            ),
+        )
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = true,
+                inSlotFocus = false,
+                preedit = "wf j",
+                preeditSegmentDisplays = listOf("wf", "j"),
+                nextKeyLegalMask = 1,
+            ),
+        )
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = false,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "wf j",
+                preeditSegmentDisplays = listOf("wf", "j"),
+                nextKeyLegalMask = 1,
+            ),
+        )
+        // 魔虎 legalMask 兜底：>=3 个字母且 mask 非零 -> true；2 个字母 -> false
+        assertTrue(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "nih",
+                preeditSegmentDisplays = listOf("nih"),
+                nextKeyLegalMask = 1 shl ('a' - 'a'),
+            ),
+        )
+        assertFalse(
+            HexGeometry.isOddTailBrakeActive(
+                composing = true,
+                englishMode = false,
+                inSlotFocus = false,
+                preedit = "ni",
+                preeditSegmentDisplays = listOf("ni"),
+                nextKeyLegalMask = 1 shl ('a' - 'a'),
+            ),
+        )
+    }
+
+    @Test
+    fun oddTailBrakeShiftsSpaceAndSwitchSchemeInFullRightAndLeftMirroredLayouts() {
+        val layouts = listOf(
+            Triple("full", HexGeometry.layout(KeyboardLayouts.hex, 1080f, 3f, 12f, 6f, 9f), "k" to "n"),
+            Triple("right", HexGeometry.layout(KeyboardLayouts.hex, 810f, 3f, 12f, 6f, 9f, refWidthPx = 1080f), "k" to "n"),
+            Triple("left", HexGeometry.layout(HexGeometry.mirrorRowsForLeftHand(KeyboardLayouts.hex), 810f, 3f, 12f, 6f, 9f, refWidthPx = 1080f), "s" to "x"),
+        )
+        val expectedRatio = sqrt(HexGeometry.DEFAULT_ODD_TAIL_BRAKE_WEIGHT) /
+            (1f + sqrt(HexGeometry.DEFAULT_ODD_TAIL_BRAKE_WEIGHT))
+        assertEquals(0.5585f, expectedRatio, 0.002f)
+
+        for ((name, grid, neighbors) in layouts) {
+            val (spaceNeighborId, schemeNeighborId) = neighbors
+            val spaceIdx = grid.cells.indexOfFirst { it.key.action == KeyAction.Space }
+            val kIdx = grid.cells.indexOfFirst { it.key.id == spaceNeighborId }
+            val space = grid.cells[spaceIdx]
+            val k = grid.cells[kIdx]
+            val dirToSpace = if (space.cx > k.cx) 1f else -1f
+            val dist = kotlin.math.abs(space.cx - k.cx)
+
+            // 刹车关闭：中点两侧分别归属各自键
+            val mid = (k.cx + space.cx) / 2f
+            assertEquals("$name space unbraked", spaceIdx, HexGeometry.nearestHex(grid.cells, mid + dirToSpace * 2f, space.cy, oddTailBrake = false))
+            assertEquals("$name $spaceNeighborId unbraked", kIdx, HexGeometry.nearestHex(grid.cells, mid - dirToSpace * 2f, space.cy, oddTailBrake = false))
+
+            // 刹车开启：靠邻键的约 12% 共享边丝带让给邻键，但 Space 键心 75%+ 照常触发
+            val yieldedPoint = k.cx + dirToSpace * dist * 0.54f
+            val keptPoint = k.cx + dirToSpace * dist * 0.58f
+            assertEquals("$name space yields edge ribbon", kIdx, HexGeometry.nearestHex(grid.cells, yieldedPoint, space.cy, oddTailBrake = true))
+            assertEquals("$name space keeps body", spaceIdx, HexGeometry.nearestHex(grid.cells, keptPoint, space.cy, oddTailBrake = true))
+            assertEquals("$name space center intact", spaceIdx, HexGeometry.nearestHex(grid.cells, space.cx, space.cy, oddTailBrake = true))
+
+            // SwitchScheme 同样受刹车保护（满宽/右手邻键 n，左手镜像邻键 x）
+            val schemeIdx = grid.cells.indexOfFirst { it.key.action == KeyAction.SwitchScheme }
+            val nIdx = grid.cells.indexOfFirst { it.key.id == schemeNeighborId }
+            val scheme = grid.cells[schemeIdx]
+            val n = grid.cells[nIdx]
+            val dirToScheme = if (scheme.cx > n.cx) 1f else -1f
+            val nsDist = kotlin.math.abs(scheme.cx - n.cx)
+            assertEquals("$name scheme yields edge ribbon", nIdx, HexGeometry.nearestHex(grid.cells, n.cx + dirToScheme * nsDist * 0.54f, scheme.cy, oddTailBrake = true))
+            assertEquals("$name scheme keeps center", schemeIdx, HexGeometry.nearestHex(grid.cells, scheme.cx, scheme.cy, oddTailBrake = true))
+        }
+    }
+
+    @Test
+    fun nearestHexAppliesCalibrationOffsetDirectionAndClampsRadiusRatio() {
+        val grid = HexGeometry.layout(KeyboardLayouts.hex, 1080f, 3f, 12f, 6f, 9f)
+        val qIdx = grid.cells.indexOfFirst { it.key.id == "q" }
+        val eIdx = grid.cells.indexOfFirst { it.key.id == "e" }
+        val q = grid.cells[qIdx]
+        val e = grid.cells[eIdx]
+        val midX = (q.cx + e.cx) / 2f
+
+        val offsets = FloatArray(TouchCentroidCalibrator.OFFSETS_ARRAY_SIZE)
+        // 把 q 的隐形中心右移超大值（100px），验证钳制到 <= 0.12 * min(rx, ry)
+        offsets[('q' - 'a') * 2] = 100f
+        val maxShift = kotlin.math.min(q.rx, q.ry) * TouchCentroidCalibrator.MAX_CELL_RADIUS_RATIO
+
+        // 右移后，原中点右侧 maxShift*0.4 处应归 q
+        assertEquals(qIdx, HexGeometry.nearestHex(grid.cells, midX + maxShift * 0.4f, q.cy, letterOffsetsPx = offsets))
+        // 超出钳制上限的一半（maxShift*0.6）仍应归 e（证明被钳制在 <= 0.12 * minR）
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, midX + maxShift * 0.6f, q.cy, letterOffsetsPx = offsets))
+
+        // 非法 NaN 偏移安全忽略
+        offsets[('q' - 'a') * 2] = Float.NaN
+        assertEquals(eIdx, HexGeometry.nearestHex(grid.cells, midX + 2f, q.cy, letterOffsetsPx = offsets))
+    }
+
+    @Test
+    fun oddTailBrakeLegalMaskAndMaxCalibrationOffsetsComposeSafelyForSpace() {
+        val grid = HexGeometry.layout(KeyboardLayouts.hex, 1080f, 3f, 12f, 6f, 9f)
+        val kIdx = grid.cells.indexOfFirst { it.key.id == "k" }
+        val spaceIdx = grid.cells.indexOfFirst { it.key.action == KeyAction.Space }
+        val k = grid.cells[kIdx]
+        val space = grid.cells[spaceIdx]
+        // 假设 k 为非法死键（仅有 q 合法），同时启用奇键刹车
+        val legalMask = 1 shl ('q' - 'a')
+        val midX = (k.cx + space.cx) / 2f
+
+        // 无校准偏移时，1.8(非法死键) > 1.6(奇键刹车)，非法邻键 k 不得抢占 Space（中点归 Space）
+        assertEquals(
+            spaceIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                midX,
+                space.cy,
+                legalMask = legalMask,
+                oddTailBrake = true,
+                letterOffsetsPx = null,
+            ),
+        )
+
+        // 叠加朝 Space 方向拉满的校准偏移（会被钳制到 <= 0.12 * min(rx, ry)）
+        val offsets = FloatArray(TouchCentroidCalibrator.OFFSETS_ARRAY_SIZE)
+        offsets[('k' - 'a') * 2] = 100f
+        val maxShift = kotlin.math.min(k.rx, k.ry) * TouchCentroidCalibrator.MAX_CELL_RADIUS_RATIO
+        val wK = sqrt(HexGeometry.DEFAULT_ILLEGAL_WEIGHT)
+        val wS = sqrt(HexGeometry.DEFAULT_ODD_TAIL_BRAKE_WEIGHT)
+        val effKCx = k.cx + maxShift
+        val expectedBoundary = (wK * effKCx + wS * space.cx) / (wK + wS)
+
+        // 精确验证三重权重叠加后的边界位置（且非法 k 的边界严格左于合法 k 的边界）
+        assertEquals(
+            spaceIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                expectedBoundary + 1f,
+                space.cy,
+                legalMask = legalMask,
+                oddTailBrake = true,
+                letterOffsetsPx = offsets,
+            ),
+        )
+        assertEquals(
+            kIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                expectedBoundary - 1f,
+                space.cy,
+                legalMask = legalMask,
+                oddTailBrake = true,
+                letterOffsetsPx = offsets,
+            ),
+        )
+        // 合法 k（legalMask = 0）在同一偏移下会向右多占约 0.05 * span；非法 k 在该点已被压回 Space
+        val legalOnlyMask = 0
+        val legalBoundary = (effKCx + wS * space.cx) / (1f + wS)
+        val between = (expectedBoundary + legalBoundary) / 2f
+        assertEquals(
+            kIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                between,
+                space.cy,
+                legalMask = legalOnlyMask,
+                oddTailBrake = true,
+                letterOffsetsPx = offsets,
+            ),
+        )
+        assertEquals(
+            spaceIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                between,
+                space.cy,
+                legalMask = legalMask,
+                oddTailBrake = true,
+                letterOffsetsPx = offsets,
+            ),
+        )
+        // Space 键心在三重叠加下仍稳归 Space
+        assertEquals(
+            spaceIdx,
+            HexGeometry.nearestHex(
+                grid.cells,
+                space.cx,
+                space.cy,
+                legalMask = legalMask,
+                oddTailBrake = true,
+                letterOffsetsPx = offsets,
+            ),
+        )
+    }
 }

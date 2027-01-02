@@ -18,6 +18,7 @@ class SettingsResetTest {
     fun keyboardTierIsUiAndroidOnly() {
         assertTrue(SettingsReset.isKeyboardKey("ui.android.row_height_portrait"))
         assertTrue(SettingsReset.isKeyboardKey("ui.android.toolbar_pins"))
+        assertTrue(SettingsReset.isKeyboardKey("ui.android.hex_touch_calibration"))
         assertFalse(SettingsReset.isKeyboardKey("ui.candidate.font_size"))
         assertFalse(SettingsReset.isKeyboardKey("ui.androidx"))
     }
@@ -86,8 +87,10 @@ class SettingsResetTest {
         val cfg = UserConfig(f)
         cfg.put("ui.android.vibrate", false)
         cfg.put("ui.android.row_height_portrait", 50)
+        cfg.put("ui.android.chinese_glide_typing", false)
+        cfg.put("ui.android.hex_touch_calibration", false)
         cfg.put("other.flag", true)
-        assertEquals(2, SettingsReset.resetKeyboard(cfg))
+        assertEquals(4, SettingsReset.resetKeyboard(cfg))
         assertEquals(mapOf<String, Any>("other.flag" to true), UserConfig(f).readAll())
     }
 
